@@ -193,6 +193,7 @@ def inspect_installation(local_appdata: Path, appdata: Path, *,
     if expected_port is not None:
         # Explicit profile overrides could otherwise hide a stale plugin descriptor.
         descriptor = root.parent / "connection.json"
+        installed_files[descriptor] = _installation_file_signature(descriptor)
         current = _authenticated_status_for_profile(status_check, {"YMM4_CONNECTION_FILE": str(descriptor)})
         if not isinstance(current, dict) or current.get("status") != "running" or \
                 type(current.get("port")) is not int or current["port"] != expected_port:

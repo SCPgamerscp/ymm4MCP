@@ -227,6 +227,7 @@ class InstallationAcceptanceTests(unittest.TestCase):
         self.write_config(self.classic, env={"YMM4_API_BASE": "http://127.0.0.1:8766/api",
                                             "YMM4_API_TOKEN": "profile-token"})
         descriptor = self.local / "YMM4MCP" / "connection.json"
+        descriptor.write_text("{}", encoding="utf-8")
         with patch.dict(os.environ, {"YMM4_CONNECTION_FILE": "unrelated.json",
                                      "YMM4_API_BASE": "http://127.0.0.1:9999/api",
                                      "YMM4_API_TOKEN": "terminal-token"}):
@@ -249,6 +250,28 @@ class InstallationAcceptanceTests(unittest.TestCase):
                         self.assertEqual(self.inspect(expected_port=8766)["port"], 8766)
                     self.assertEqual(self.status.call_count, 2)
                     self.assertEqual(os.environ["YMM4_CONNECTION_FILE"], "unrelated.json")
+
+    def test_default_descriptor_change_during_port_check_is_not_accepted(self):
+        descriptor = self.local / "YMM4MCP" / "connection.json"
+        for remove in (False, True):
+            with self.subTest(remove=remove):
+                descriptor.write_text('{"port":8765}', encoding="utf-8")
+
+                def authenticate():
+                    if os.environ.get("YMM4_CONNECTION_FILE") == str(descriptor):
+                        if remove:
+                            descriptor.unlink()
+                        else:
+                            original = descriptor.stat()
+                            replacement = descriptor.with_suffix(".new")
+                            replacement.write_text('{"port":8766}', encoding="utf-8")
+                            os.utime(replacement, ns=(original.st_atime_ns, original.st_mtime_ns))
+                            replacement.replace(descriptor)
+                    return {"status": "running", "port": 8765}
+
+                self.status.side_effect = authenticate
+                with self.assertRaisesRegex(InstallationError, "changed.*connection.json"):
+                    self.inspect(expected_port=8765)
 
     def test_external_api_url_rejected_before_network(self):
         self.write_config(self.classic, env={"YMM4_API_BASE": "http://example.org:8765/api"})
