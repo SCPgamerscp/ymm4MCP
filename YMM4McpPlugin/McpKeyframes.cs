@@ -154,12 +154,6 @@ namespace YMM4McpPlugin
                 throw new ArgumentException("value must be a finite number");
             return Application.Current.Dispatcher.Invoke(() =>
             {
-                if (expectedDuckingProject != null &&
-                    !EditCheckpointSafety.SameProject(expectedDuckingProject, CurrentProjectPath()))
-                    return Failure("BGM_DUCKING_PROJECT_CONFLICT",
-                        "バックアップ作成前と現在のプロジェクトが異なるため、打刻を中止しました");
-                var located = LocateTimelineItem(itemId, tf, tl);
-                if (located.error != null) return located.error;
                 if (expectedTimelineId != null)
                 {
                     // Keep the check in the same dispatcher operation as
@@ -170,7 +164,13 @@ namespace YMM4McpPlugin
                         !IsCurrentTimeline(activeVm, activeTimeline, expectedTimelineId))
                         return Failure("KEYFRAME_TIMELINE_CHANGED", "キーフレーム編集対象のタイムラインが切り替わりました");
                 }
+                var located = LocateTimelineItem(itemId, tf, tl);
+                if (located.error != null) return located.error;
                 var item = located.item!;
+                if (expectedDuckingProject != null &&
+                    !EditCheckpointSafety.SameProject(expectedDuckingProject, CurrentProjectPath()))
+                    return Failure("BGM_DUCKING_PROJECT_CONFLICT",
+                        "バックアップ作成前と現在のプロジェクトが異なるため、打刻を中止しました");
                 var conflict = RevisionConflict(item, expectedRevision);
                 if (conflict != null) return conflict;
                 var anim = ResolveAnimation(item, prop);
