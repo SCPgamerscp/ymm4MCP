@@ -211,6 +211,7 @@ class InstallationAcceptanceTests(unittest.TestCase):
             self.inspect(expected_port=8766)
         self.status.assert_not_called()
         self.write_config(self.classic)
+        (self.server.parent / "connection.json").write_text("{}", encoding="utf-8")
         with self.assertRaisesRegex(InstallationError, "Running YMM4 port differs"):
             self.inspect(expected_port=8766)
         self.status.assert_called_once()
@@ -272,6 +273,20 @@ class InstallationAcceptanceTests(unittest.TestCase):
                 self.status.side_effect = authenticate
                 with self.assertRaisesRegex(InstallationError, "changed.*connection.json"):
                     self.inspect(expected_port=8765)
+
+    def test_default_descriptor_change_during_profile_probe_is_not_accepted(self):
+        descriptor = self.server.parent / "connection.json"
+        descriptor.write_text('{"port":8765}', encoding="utf-8")
+
+        def probe(_python, _server, *, env, expected_port):
+            replacement = descriptor.with_suffix(".new")
+            replacement.write_text('{"port":8765}', encoding="utf-8")
+            replacement.replace(descriptor)
+            return {"tool_count": 4, "status_port": expected_port}
+
+        self.mcp.side_effect = probe
+        with self.assertRaisesRegex(InstallationError, "changed.*connection.json"):
+            self.inspect(expected_port=8765)
 
     def test_external_api_url_rejected_before_network(self):
         self.write_config(self.classic, env={"YMM4_API_BASE": "http://example.org:8765/api"})

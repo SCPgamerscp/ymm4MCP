@@ -159,6 +159,12 @@ def inspect_installation(local_appdata: Path, appdata: Path, *,
         raise InstallationError("Claude Desktop profiles disagree on the configured port")
     if expected_port is not None and configured_ports - {expected_port}:
         raise InstallationError("Claude Desktop configured port differs from the expected port")
+    descriptor = root.parent / "connection.json"
+    if expected_port is not None:
+        # Default-profile probes may already use this descriptor. Capture it
+        # before any probes so a restart midway cannot satisfy the old check
+        # with status from two different generations of the installation.
+        installed_files[descriptor] = _installation_file_signature(descriptor)
     # An MCP stdio handshake only proves the child starts. It does not prove
     # that each Claude profile can authenticate to the YMM4 HTTP endpoint.
     # Check every profile with its own token, descriptor and base URL, rather
@@ -192,8 +198,6 @@ def inspect_installation(local_appdata: Path, appdata: Path, *,
         mcp_tool_counts.append(report["tool_count"])
     if expected_port is not None:
         # Explicit profile overrides could otherwise hide a stale plugin descriptor.
-        descriptor = root.parent / "connection.json"
-        installed_files[descriptor] = _installation_file_signature(descriptor)
         current = _authenticated_status_for_profile(status_check, {"YMM4_CONNECTION_FILE": str(descriptor)})
         if not isinstance(current, dict) or current.get("status") != "running" or \
                 type(current.get("port")) is not int or current["port"] != expected_port:
