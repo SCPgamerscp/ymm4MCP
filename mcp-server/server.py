@@ -1776,6 +1776,7 @@ async def _load_edit_binding(key: str | None) -> dict | None:
     state = await ymm4_get("/edits/state")
     if (not isinstance(state, dict) or ("success" in state and state["success"] is not True)
             or "error" in state or "error_code" in state
+            or state.get("outcome_unknown", False) is not False
             or not isinstance(state.get("bindings"), list)):
         raise ValueError("EditPlan bindings are unavailable")
     return editplan.pick_binding(state.get("bindings"), key)
@@ -1814,7 +1815,8 @@ async def _persist_edit_bindings(plan: dict, bindings: list[dict]) -> dict | Non
         return {"error_code": "BINDINGS_NOT_SAVED", "error": str(exc)}
     if isinstance(saved, dict):
         if saved.get("success") is True and "error" not in saved and "error_code" not in saved:
-            expected = {"idempotency_key": key, "plan_hash": plan_hash, "item_count": len(bindings)}
+            expected = {"idempotency_key": key, "plan_hash": plan_hash,
+                        "item_count": len(bindings), "outcome_unknown": False}
             # Older hosts may return only success. Any supplied receipt field
             # must still describe this write, including an actual integer count.
             mismatches = [field for field, value in expected.items() if field in saved and

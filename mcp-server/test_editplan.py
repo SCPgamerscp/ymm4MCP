@@ -732,6 +732,8 @@ class EditPlanDispatchTests(unittest.IsolatedAsyncioTestCase):
         for state in (
             {"success": False, "error": "disk error"},
             {"success": True, "bindings": [], "error_code": "DISK_ERROR"},
+            {"success": True, "bindings": [], "outcome_unknown": True},
+            {"success": True, "bindings": [], "outcome_unknown": 0},
             {"success": 1, "bindings": []},
             {"success": True, "bindings": [record, record]},
             {"success": True, "bindings": [{**record, "items": None}]},
@@ -753,6 +755,9 @@ class EditPlanDispatchTests(unittest.IsolatedAsyncioTestCase):
                    "plan_hash": record["plan_hash"], "item_count": 1}
         for changes, mismatches in (
             ({}, []),
+            ({"outcome_unknown": False}, []),
+            ({"outcome_unknown": True}, ["outcome_unknown"]),
+            ({"outcome_unknown": 0}, ["outcome_unknown"]),
             ({"idempotency_key": "another-edit"}, ["idempotency_key"]),
             ({"plan_hash": "f" * 64}, ["plan_hash"]),
             ({"item_count": 0}, ["item_count"]),
