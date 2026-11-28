@@ -99,6 +99,36 @@ class RealFfmpegExportQaTests(unittest.TestCase):
                             for event in scanned["black_frames"]), scanned)
 
 
+    def test_full_signal_scan_checks_peak_outside_sample_windows(self):
+        video = Path(self.directory.name) / "peak-between-samples.mp4"
+        subprocess.run([
+            "ffmpeg", "-hide_banner", "-loglevel", "error", "-nostdin", "-y",
+            "-f", "lavfi", "-i", "color=c=white:s=64x64:r=10:d=16",
+            "-f", "lavfi", "-i",
+            "aevalsrc='if(between(t,4,6),0.8,0.05)*sin(2*PI*440*t)':s=48000:d=16",
+            "-c:v", "mpeg4", "-q:v", "5", "-c:a", "aac", str(video),
+        ], check=True, capture_output=True, timeout=30)
+        options = dict(sample_seconds=2, full_decode=True, max_audio_peak_dbfs=-6)
+        sampled = qa.inspect(str(video), **options)
+        self.assertTrue(sampled["passed"], sampled)
+        self.assertLess(sampled["audio_peak_db"], -6)
+
+        scanned = qa.inspect(str(video), full_signal_scan=True, **options)
+        self.assertFalse(scanned["passed"], scanned)
+        failures = [issue for issue in scanned["issues"]
+                    if issue["code"] == "EXPORT_FULL_AUDIO_PEAK_TOO_HIGH"]
+        self.assertEqual(len(failures), 1, scanned)
+        self.assertEqual(failures[0]["stream_ordinal"], 0)
+        self.assertGreater(failures[0]["peak_dbfs"], -6)
+        self.assertEqual(scanned["full_audio_peaks"],
+                         [{"stream_ordinal": 0, "peak_dbfs": failures[0]["peak_dbfs"]}])
+
+    def test_full_signal_scan_accepts_silence_under_a_peak_ceiling(self):
+        report = self.inspect(full_decode=True, full_signal_scan=True, max_audio_peak_dbfs=-6)
+        self.assertTrue(report["passed"], report)
+        self.assertEqual(report["full_audio_peaks"],
+                         [{"stream_ordinal": 0, "peak_dbfs": None}])
+
     def test_strict_black_limit_includes_last_frames_display_time(self):
         # The final six frames are black. Their timestamps span 0.5s at
         # 10 FPS, but the last frame remains visible up to the 3.0s EOF.

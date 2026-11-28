@@ -1788,6 +1788,7 @@ def inspect(path, *, require_audio=True, sample_seconds=8, full_decode=False,
                                "stream_ordinal": ordinal})
     full_decode_ok = False
     full_signal_scan_ok = False
+    full_audio_peaks = []
     if full_decode and videos:
         full_decode_ok = True
         # -map 0:v / 0:a checks every video/audio stream, not only stream 0.
@@ -1870,6 +1871,9 @@ def inspect(path, *, require_audio=True, sample_seconds=8, full_decode=False,
                     if kind == "video" else
                     "asetpts=PTS-STARTPTS,"
                     f"silencedetect=noise=-50dB:d={silence_detect_seconds:.6f}")
+                if kind == "audio" and max_audio_peak_dbfs is not None:
+                    filters += (",astats=metadata=0:reset=0:"
+                                "measure_overall=none:measure_perchannel=Peak_level")
                 selector = (f"0:{stream['index']}" if kind == "video" and has_cover_art
                             else f"0:v:{ordinal}" if kind == "video"
                             else f"0:a:{ordinal}")
@@ -1907,6 +1911,25 @@ def inspect(path, *, require_audio=True, sample_seconds=8, full_decode=False,
                 offset = track_start - container_start
                 active_duration = track_duration
                 diagnostics = (scanned.stderr or "")
+                if kind == "audio" and max_audio_peak_dbfs is not None:
+                    channels = audio_details[ordinal]["channels"]
+                    peaks = _audio_channel_peaks(diagnostics)
+                    headers, invalid_headers = _audio_channel_headers(diagnostics)
+                    if (channels is None or not peaks or invalid_headers or
+                            _invalid_audio_peak_metrics(diagnostics) or
+                            headers != set(range(1, channels + 1)) or headers != peaks.keys()):
+                        full_signal_scan_ok = False
+                        issues.append({"code": "EXPORT_FULL_AUDIO_PEAK_UNVERIFIABLE",
+                                       "severity": "error", "stream_ordinal": ordinal})
+                    else:
+                        peak = max(peaks.values())
+                        measured = {"stream_ordinal": ordinal,
+                                    "peak_dbfs": peak if math.isfinite(peak) else None}
+                        full_audio_peaks.append(measured)
+                        if peak > max_audio_peak_dbfs:
+                            issues.append({"code": "EXPORT_FULL_AUDIO_PEAK_TOO_HIGH",
+                                           "severity": "error",
+                                           "max_dbfs": max_audio_peak_dbfs, **measured})
                 definitions = ([("black_start", "black_end", "video",
                                  "EXPORT_SAMPLE_BLACK_FRAMES", black_frames),
                                 ("freeze_start", "freeze_end", "freeze",
@@ -2072,6 +2095,7 @@ def inspect(path, *, require_audio=True, sample_seconds=8, full_decode=False,
                            else None),
             "fps": video_details[0]["fps"] if video_details else None,
             "long_silences": long_silences, "audio_peaks": audio_peaks,
+            "full_audio_peaks": full_audio_peaks,
             "integrated_loudness": integrated_loudness,
             "true_peaks": true_peaks,
             # Highest observed sample peak across every audio track/window.

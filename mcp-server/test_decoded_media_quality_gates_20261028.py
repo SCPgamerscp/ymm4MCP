@@ -18,7 +18,7 @@ class ExportQualityGateTests(unittest.TestCase):
 
     def inspect(self, *, video_codec="h264", audio_codec="aac", include_audio=True,
                 video_log="", audio_log="", video_frames=None,
-                audio_channels=2, **options):
+                audio_channels=2, full_audio_log=None, **options):
         streams = [{"codec_type": "video", "start_time": "0",
                     "duration": "4"}]
         if video_frames is not None:
@@ -40,6 +40,8 @@ class ExportQualityGateTests(unittest.TestCase):
             if command[0] == "ffprobe":
                 return subprocess.CompletedProcess(command, 0, json.dumps(metadata), "")
             is_audio = "0:a:0" in command
+            if is_audio and "-ss" not in command and full_audio_log is not None:
+                return subprocess.CompletedProcess(command, 0, "", full_audio_log)
             return subprocess.CompletedProcess(
                 command, 0, "", audio_log if is_audio else video_log)
 
@@ -51,6 +53,19 @@ class ExportQualityGateTests(unittest.TestCase):
         report = self.inspect(expected_video_codec="h264")
         self.assertTrue(report["passed"], report)
         self.assertEqual(report["video_details"][0]["codec"], "h264")
+
+    def test_full_audio_peak_requires_every_declared_channel(self):
+        sample = "Channel: 1\nPeak level dB: -9\nChannel: 2\nPeak level dB: -10"
+        for incomplete in ("", "Channel: 1\nPeak level dB: -9",
+                           sample + "\nPeak level dB: nan"):
+            with self.subTest(log=incomplete):
+                report = self.inspect(audio_log=sample, full_audio_log=incomplete,
+                                      max_audio_peak_dbfs=-6,
+                                      full_decode=True, full_signal_scan=True)
+                self.assertFalse(report["passed"], report)
+                self.assertIn("EXPORT_FULL_AUDIO_PEAK_UNVERIFIABLE",
+                              {issue["code"] for issue in report["issues"]})
+                self.assertEqual(report["full_audio_peaks"], [])
 
     def test_expected_video_codec_rejects_mismatch_and_missing(self):
         for codec, code in (("hevc", "EXPORT_VIDEO_CODEC_MISMATCH"),
