@@ -132,8 +132,6 @@ namespace YMM4McpPlugin
                 throw new ArgumentException("value must be a finite number");
             return Application.Current.Dispatcher.Invoke(() =>
             {
-                var located = LocateTimelineItem(itemId, tf, tl);
-                if (located.error != null) return located.error;
                 if (expectedTimelineId != null)
                 {
                     // Keep the check in the same dispatcher operation as
@@ -144,6 +142,8 @@ namespace YMM4McpPlugin
                         !IsCurrentTimeline(activeVm, activeTimeline, expectedTimelineId))
                         return Failure("KEYFRAME_TIMELINE_CHANGED", "キーフレーム編集対象のタイムラインが切り替わりました");
                 }
+                var located = LocateTimelineItem(itemId, tf, tl);
+                if (located.error != null) return located.error;
                 var item = located.item!;
                 var conflict = RevisionConflict(item, expectedRevision);
                 if (conflict != null) return conflict;
