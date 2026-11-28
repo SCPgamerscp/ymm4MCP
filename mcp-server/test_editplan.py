@@ -705,6 +705,31 @@ class EditPlanDispatchTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(applied["error_code"], "SOURCE_MISSING")
             post.assert_not_awaited()
 
+    async def test_unverified_media_receipt_stops_before_adding(self):
+        for receipt in (
+            {"success": True, "exists": True, "path": "C:/Videos/other.mp4"},
+            {"success": True, "exists": False, "path": "C:/Videos/other.mp4"},
+            {"success": True, "exists": True, "path": None},
+            {"success": True, "exists": True, "error_code": "MEDIA_INFO_UNAVAILABLE"},
+            {"success": True, "exists": True, "outcome_unknown": True},
+            ValueError("Malformed media response"),
+        ):
+            with self.subTest(receipt=receipt), patch.object(server, "ymm4_get", AsyncMock(side_effect=[
+                {"characters": []}, {"items": []}, receipt,
+            ])), patch.object(server, "ymm4_post", new_callable=AsyncMock) as post:
+                result = await server.dispatch({"action": "apply_edit", **one_video_plan()})
+                self.assertEqual(result["error_code"], "SOURCE_CHECK_UNAVAILABLE")
+                post.assert_not_awaited()
+
+    async def test_media_receipt_accepts_the_same_windows_path(self):
+        with patch.object(server, "ymm4_get", AsyncMock(side_effect=[
+            {"characters": []}, {"items": []},
+            {"success": True, "exists": True, "path": r"c:\VIDEOS\PLAY.MP4"},
+        ])):
+            result = await server.dispatch({"action": "plan_edit", **one_video_plan()})
+        self.assertTrue(result["passed"])
+        self.assertEqual(result["warnings"], [])
+
     async def test_unknown_character_is_rejected_before_add(self):
         get, post = self._patches([], [{"name": "ゆっくり魔理沙"}], {"success": True})
         with get, post as posted:

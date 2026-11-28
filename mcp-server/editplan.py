@@ -311,14 +311,19 @@ def add_payload(item):
     return payload
 
 
+def media_path_identity(path: str) -> str:
+    if ntpath.splitdrive(path)[0] and is_absolute_media_path(path):
+        return ntpath.normcase(path)
+    return path
+
+
 def _fingerprint(kind, layer, text=None, character=None, source=None):
     if kind == "voice":
         return ("voice", layer, character, text)
     if kind in {"video", "audio", "image"}:
         path = source or text
-        if (isinstance(path, str) and ntpath.splitdrive(path)[0] and
-                is_absolute_media_path(path)):
-            path = ntpath.normcase(path)
+        if isinstance(path, str):
+            path = media_path_identity(path)
         return (kind, layer, path)
     if kind == "text":
         return ("text", layer, text)

@@ -1921,18 +1921,24 @@ async def run_edit_plan(args: dict, dry_run: bool) -> dict:
     for logical_id, source in media.items():
         try:
             info = await ymm4_get(f"/media/info?path={quote(source, safe='')}")
-        except httpx.HTTPError:
+        except (httpx.HTTPError, ValueError):
             info = None
         preview["warnings"] = [w for w in preview["warnings"]
                                if not (w.get("id") == logical_id and w.get("code") == "SOURCE_UNVERIFIED")]
-        if isinstance(info, dict) and info.get("success") is True and info.get("exists") is True:
+        exists = None
+        if (isinstance(info, dict) and info.get("success") is True and
+                "error" not in info and "error_code" not in info and
+                info.get("outcome_unknown", False) is False and type(info.get("exists")) is bool):
+            # Older responses can omit path. Reject inconsistent evidence when supplied.
+            reported_path = info.get("path", source)
+            if (is_absolute_media_path(reported_path) and
+                    editplan.media_path_identity(reported_path) == editplan.media_path_identity(source)):
+                exists = info["exists"]
+        if exists is True:
             continue
-        preview["warnings"].append({"code": "SOURCE_MISSING" if isinstance(info, dict) and
-                                    info.get("success") is True and info.get("exists") is False
-                                    else "SOURCE_CHECK_UNAVAILABLE",
-                                    "severity": "error" if isinstance(info, dict) and
-                                    info.get("success") is True and info.get("exists") is False
-                                    else "warning", "id": logical_id, "source": source,
+        preview["warnings"].append({"code": "SOURCE_MISSING" if exists is False else "SOURCE_CHECK_UNAVAILABLE",
+                                    "severity": "error" if exists is False else "warning",
+                                    "id": logical_id, "source": source,
                                     "message": "YMM4側で素材ファイルの存在を確認できません"})
     preview["passed"] = not any(w.get("severity") == "error" for w in preview["warnings"])
     if check_project:
