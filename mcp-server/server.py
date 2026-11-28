@@ -578,9 +578,17 @@ async def _verify_template_destination_project(destination: str) -> dict | None:
 
 
 def _same_project_path(a: str, b: str) -> bool:
-    if len(a) >= 2 and a[1] == ":" or a.startswith("\\\\"):
+    if ntpath.splitdrive(a)[0]:
         return ntpath.normcase(ntpath.normpath(a)) == ntpath.normcase(ntpath.normpath(b))
     return os.path.normpath(a) == os.path.normpath(b)
+
+
+def _template_media_matches(receipt: object, path: str, exists: bool) -> bool:
+    if (not isinstance(receipt, dict) or _template_receipt_outcome(receipt) is not True or
+            receipt.get("exists") is not exists):
+        return False
+    reported = receipt.get("path")
+    return isinstance(reported, str) and is_absolute_media_path(reported) and _same_project_path(path, reported)
 
 
 async def create_from_template(args: dict) -> dict:
@@ -594,9 +602,9 @@ async def create_from_template(args: dict) -> dict:
     source = await ymm4_get(f"/media/info?path={quote(template, safe='')}")
     destination_info_path = f"/media/info?path={quote(destination, safe='')}"
     target = await ymm4_get(destination_info_path)
-    if _template_receipt_outcome(source) is not True or source.get("exists") is not True:
+    if not _template_media_matches(source, template, True):
         return {"success": False, "error_code": "TEMPLATE_NOT_FOUND", "details": source}
-    if _template_receipt_outcome(target) is not True or target.get("exists") is not False:
+    if not _template_media_matches(target, destination, False):
         return {"success": False, "error_code": "TEMPLATE_DESTINATION_UNAVAILABLE", "details": target}
     current = await ymm4_get("/project")
     if not _template_project_is_saved(current):
@@ -660,11 +668,8 @@ async def create_from_template(args: dict) -> dict:
         return {"success": False, "error_code": "TEMPLATE_VERIFY_OUTCOME_UNKNOWN",
                 "outcome_unknown": True, "check": "destination_file",
                 "error": str(exc), "destination_path": destination}
-    if (_template_receipt_outcome(written) is not True or
-            written.get("exists") is not True or
-            type(written.get("bytes")) is not int or written["bytes"] <= 0 or
-            not isinstance(written.get("path"), str) or
-            not _same_project_path(destination, written["path"])):
+    if (not _template_media_matches(written, destination, True) or
+            type(written.get("bytes")) is not int or written["bytes"] <= 0):
         return {"success": False, "error_code": "TEMPLATE_VERIFY_FAILED", "outcome_unknown": True,
                 "check": "destination_file", "details": written, "destination_path": destination}
     # The file probe can complete after the editor has switched projects again.
