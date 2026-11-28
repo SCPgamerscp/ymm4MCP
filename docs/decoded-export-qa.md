@@ -38,6 +38,8 @@ MCPの `get_info/decoded_export_qa` は、Python MCPサーバーが動いてい�
 
 `max_black_seconds` / `max_silence_seconds` / `max_freeze_seconds` を指定すると、**実際に観測した**各黒画面・無音・静止区間が閾値を超えた場合、`EXPORT_BLACK_DURATION_EXCEEDED` / `EXPORT_SILENCE_DURATION_EXCEEDED` / `EXPORT_FREEZE_DURATION_EXCEEDED`（error）として不合格にします。閾値は0〜900秒です。未指定時は従来どおり警告のみです。複数のサンプル窓で重複観測した同一区間は結合後に判定します。 `max_black_seconds` 指定時は、黒画面のまま終了した映像について、最後のフレームの表示時間も判定に含めます。**サンプル検証だけでは未観測区間の品質を保証できません**。全尺の品質条件を検証したい場合は `full_decode:true` と `full_signal_scan:true` を併用してください。
 
+`max_freeze_seconds` を指定してサンプル検証を行う場合、隣り合うサンプルの重なりが短い箇所では、境界をまたぐサンプルを追加します。境界をまたいで同じ静止画が続くことを観測できた場合は1区間として判定し、画面が切り替わる場合は別々に測定します。
+
 さらに `expected_video_frames`（1〜1,000,000,000）を指定すると、全映像トラックのFFprobe `nb_frames` と照合します。フレーム数不明なら `EXPORT_VIDEO_FRAME_COUNT_UNKNOWN`、不一致なら `EXPORT_VIDEO_FRAME_COUNT_MISMATCH`（error）です。VFRやコンテナによっては `nb_frames` が得られないため、必須の場合のみ指定してください。
 
 `min_audio_peak_dbfs` / `max_audio_peak_dbfs`（各 -120〜12dBFS）を指定すると、**各サンプル**の最大サンプルピークが下限未満・上限超過の場合に `EXPORT_SAMPLE_AUDIO_PEAK_TOO_LOW` / `EXPORT_SAMPLE_AUDIO_PEAK_TOO_HIGH`（error）にします。ピークが測定不能な場合は `EXPORT_SAMPLE_AUDIO_PEAK_UNVERIFIABLE`（error）で、完全無音の `-inf` は下限を下回るものとして扱います。ピーク値はLUFS/True Peakではなく、音量感や歪みの確定診断ではありません。

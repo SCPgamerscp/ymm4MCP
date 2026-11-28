@@ -848,13 +848,17 @@ def inspect(path, *, require_audio=True, sample_seconds=8, full_decode=False,
                               min(2.0, max(0.001, max_silence_seconds)))
     freeze_detect_seconds = (2.0 if max_freeze_seconds is None else
                              min(2.0, max(0.001, max_freeze_seconds)))
-    video_signal_filters = (
-        f"blackdetect=d={black_detect_seconds:.6f}:pix_th=0.10:pic_th=0.98,"
-        f"freezedetect=n=-60dB:d={freeze_detect_seconds:.6f}")
-    black_tail_minimum = None
-    if max_black_seconds is not None:
-        video_signal_filters += "," + _BLACK_METADATA_FILTERS
-        black_tail_minimum = black_detect_seconds
+    black_tail_minimum = black_detect_seconds if max_black_seconds is not None else None
+    black_filter = f"blackdetect=d={black_detect_seconds:.6f}:pix_th=0.10:pic_th=0.98"
+    black_metadata = "," + _BLACK_METADATA_FILTERS if black_tail_minimum is not None else ""
+
+    def video_filters(freeze_seconds):
+        return f"{black_filter},freezedetect=n=-60dB:d={freeze_seconds:.6f}{black_metadata}"
+
+    check_sample_continuity = max_freeze_seconds is not None and not full_signal_scan
+    sample_freeze_seconds = (min(freeze_detect_seconds, sample_seconds / 2)
+                             if check_sample_continuity else freeze_detect_seconds)
+    sample_video_filters = video_filters(sample_freeze_seconds)
     target = Path(path)
     try:
         exists = target.is_file()
@@ -1332,6 +1336,11 @@ def inspect(path, *, require_audio=True, sample_seconds=8, full_decode=False,
         starts.append((duration - sample_seconds) / 2)
     if duration > sample_seconds:
         starts.append(max(0.0, duration - sample_seconds))
+    if videos and check_sample_continuity:
+        # A window across a nearly touching pair can prove a freeze crosses
+        # the seam. Merging solely on adjacent timestamps would also join cuts.
+        starts.extend((left + right) / 2 for left, right in zip(starts, starts[1:])
+                      if sample_seconds / 2 < right - left <= sample_seconds)
     # A brief secondary track can fall entirely between the three regular
     # windows. When its validated timing is known, add one bounded targeted
     # window rather than falsely certifying a track that was never decoded.
@@ -1463,7 +1472,7 @@ def inspect(path, *, require_audio=True, sample_seconds=8, full_decode=False,
             # Keep the decode check and add non-blocking signal hints. The
             # filters emit bounded info logs for the sampled windows only.
             signal_filter = (
-                video_signal_filters if kind == "video" else
+                sample_video_filters if kind == "video" else
                 f"silencedetect=noise=-50dB:d={silence_detect_seconds:.6f},"
                 "astats=metadata=0:reset=0")
             command = ["ffmpeg", "-hide_banner", "-nostdin", "-nostats",
@@ -1857,7 +1866,7 @@ def inspect(path, *, require_audio=True, sample_seconds=8, full_decode=False,
                 # The original track start is restored in public video-time
                 # coordinates below (late-starting audio is not at t=0).
                 filters = (
-                    f"setpts=PTS-STARTPTS,{video_signal_filters}"
+                    f"setpts=PTS-STARTPTS,{video_filters(freeze_detect_seconds)}"
                     if kind == "video" else
                     "asetpts=PTS-STARTPTS,"
                     f"silencedetect=noise=-50dB:d={silence_detect_seconds:.6f}")

@@ -179,6 +179,29 @@ class RealFfmpegExportQaTests(unittest.TestCase):
         self.assertTrue(report["passed"], report)
         self.assertFalse(report["black_frames"], report)
 
+    def test_sampled_freeze_limit_verifies_continuity_across_window_boundaries(self):
+        for sample_seconds, limit, scene_changes in ((8, 10, False), (8, 10, True), (1, 2, False)):
+            with self.subTest(sample_seconds=sample_seconds, scene_changes=scene_changes):
+                duration = 3 * sample_seconds
+                video = Path(self.directory.name) / f"freeze-{sample_seconds}-{scene_changes}.mp4"
+                filters = []
+                if scene_changes:
+                    filters = ["-vf", "drawbox=c=red:t=fill:enable='gte(t,8)',"
+                                      "drawbox=c=blue:t=fill:enable='gte(t,16)'"]
+                subprocess.run([
+                    "ffmpeg", "-hide_banner", "-loglevel", "error", "-nostdin", "-y",
+                    "-f", "lavfi", "-i", f"color=c=white:s=64x64:r=10:d={duration}",
+                    *filters, "-c:v", "mpeg4", "-q:v", "5", str(video),
+                ], check=True, capture_output=True, timeout=30)
+                report = qa.inspect(str(video), require_audio=False,
+                                    sample_seconds=sample_seconds, max_freeze_seconds=limit)
+                self.assertEqual(report["signal_scope"], "sampled_only")
+                self.assertEqual(report["passed"], scene_changes, report)
+                spans = [(event["video_start_seconds"], event["video_end_seconds"])
+                         for event in report["frozen_frames"]]
+                self.assertEqual(spans, [(0, 8), (8, 16), (16, 24)] if scene_changes
+                                 else [(0, duration)])
+
     def test_freeze_limit_counts_different_adjacent_still_scenes_separately(self):
         video = Path(self.directory.name) / "adjacent-still-scenes.mp4"
         subprocess.run([
