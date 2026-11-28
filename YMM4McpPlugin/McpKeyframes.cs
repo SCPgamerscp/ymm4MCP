@@ -207,6 +207,9 @@ namespace YMM4McpPlugin
                 {
                     try
                     {
+                        var bgm = ReadItemInfo(item);
+                        if (!voiceGuard.MatchesBgmRange(bgm.frame, bgm.length))
+                            return Failure("BGM_DUCKING_VOICE_CONFLICT", "BGMの位置または長さが変更されています");
                         if (!voiceGuard.Matches(ReadDuckingVoiceTiming(voiceGuard)))
                             return Failure("BGM_DUCKING_VOICE_CONFLICT", "発話の位置、長さ、または対象が変更されています");
                         if (expectedBaseVolume.HasValue && !DuckingVoiceGuard.MatchesBaseVolume(

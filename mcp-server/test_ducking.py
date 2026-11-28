@@ -171,6 +171,30 @@ class DuckingDispatchTests(unittest.IsolatedAsyncioTestCase):
         get.assert_awaited_once_with("/items")
         post.assert_not_awaited()
 
+    async def test_automatic_ducking_scopes_long_timelines_to_the_bgm_range(self):
+        items = {"items": [*ITEMS["items"], *[
+            {"item_id": f"voice:outside-{i}", "type": "VoiceItem", "frame": 100 + i, "length": 1}
+            for i in range(501)
+        ]]}
+        args = {"action": "duck_bgm", "bgm_item_id": "bgm:1"}
+        with patch.object(server, "ymm4_get", AsyncMock(side_effect=[items, KEYS])):
+            preview = await server.dispatch(args)
+        self.assertEqual(preview["voice_count"], 1)
+        self.assertEqual(len(preview["keyframes"]), 4)
+
+        project = {"success": True, "isSaved": True, "projectPath": "C:/Projects/episode.ymmp"}
+        backup = {"success": True, "backup_path": "C:/backup/cp.ymmp", "project_path": project["projectPath"]}
+        conflict = {"success": False, "error_code": "BGM_DUCKING_VOICE_CONFLICT", "outcome_unknown": False}
+        with patch.object(server, "ymm4_get", AsyncMock(side_effect=[items, KEYS, project, items, KEYS])), \
+             patch.object(server, "ymm4_post", AsyncMock(side_effect=[backup, conflict])) as post:
+            applied = await server.dispatch({**args, "dry_run": False,
+                                            "expected_snapshot_hash": preview["snapshot_hash"]})
+        self.assertEqual(applied["error_code"], "BGM_DUCKING_VOICE_CONFLICT")
+        self.assertEqual(applied["applied"], [])
+        self.assertEqual(post.await_args.args[1]["expected_ducking_voices"], {
+            "all_voices": True, "overlap_range": {"start_frame": 0, "end_frame": 100},
+            "items": [{"item_id": "voice:1", "frame": 20, "length": 10}]})
+
     async def test_voice_selection_is_fail_closed(self):
         with patch.object(server, "ymm4_get", AsyncMock(return_value=ITEMS)) as get, \
              patch.object(server, "ymm4_post", new_callable=AsyncMock) as post:
@@ -235,7 +259,8 @@ class DuckingDispatchTests(unittest.IsolatedAsyncioTestCase):
     async def test_voice_conflict_at_host_stops_writes_and_preserves_backup(self):
         backup = {"success": True, "backup_path": "C:/backup/cp.ymmp", "project_path": "C:/Projects/episode.ymmp"}
         gets = [ITEMS, KEYS, {"success": True, "isSaved": True, "projectPath": "C:/Projects/episode.ymmp"}, ITEMS, KEYS]
-        expected = {"all_voices": True, "items": [{"item_id": "voice:1", "frame": 20, "length": 10}]}
+        expected = {"all_voices": True, "overlap_range": {"start_frame": 0, "end_frame": 100},
+                    "items": [{"item_id": "voice:1", "frame": 20, "length": 10}]}
         for completed in (0, 1):
             for code in ("BGM_DUCKING_VOICE_CONFLICT", "BGM_DUCKING_PROJECT_CONFLICT",
                          "BGM_DUCKING_GUARD_UNAVAILABLE"):

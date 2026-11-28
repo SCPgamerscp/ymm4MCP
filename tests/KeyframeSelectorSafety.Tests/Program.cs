@@ -37,6 +37,20 @@ Check(!automaticDucking.Matches(new[] { firstVoice, ("voice:2", (int?)40, (int?)
     "Trimming a voice item must invalidate ducking");
 Check(!automaticDucking.Matches(new[] { firstVoice, ("voice:2", (int?)null, (int?)5) }),
     "Unreadable voice timing cannot authorize an edit");
+var scopedDucking = ReadVoiceGuard(voices.Replace("\"items\"",
+    "\"overlap_range\":{\"start_frame\":20,\"end_frame\":45},\"items\""));
+var beforeBgm = ("voice:before", (int?)10, (int?)10);
+var afterBgm = ("voice:after", (int?)45, (int?)5);
+Check(scopedDucking.MatchesBgmRange(20, 25) && !scopedDucking.MatchesBgmRange(20, 26)
+    && !scopedDucking.MatchesBgmRange(21, 24), "Moving or resizing the BGM must invalidate its overlap range");
+Check(scopedDucking.Matches(new[] { beforeBgm, firstVoice, secondVoice, afterBgm }),
+    "Voices wholly outside the BGM, including both boundaries, must not affect the scoped guard");
+Check(!scopedDucking.Matches(new[] { ("voice:before", (int?)11, (int?)10), firstVoice, secondVoice }),
+    "Extending a voice into the BGM range must invalidate the scoped guard");
+Check(!scopedDucking.Matches(new[] { firstVoice, ("voice:2", (int?)45, (int?)5) }),
+    "Moving a planned voice out of the BGM range must invalidate the scoped guard");
+Check(!scopedDucking.Matches(new[] { firstVoice, secondVoice, ("voice:unknown", (int?)null, (int?)10) }),
+    "Unreadable timing cannot prove that a voice is outside the BGM range");
 foreach (var invalid in new[] { voices.Replace("voice:2", "voice:1"),
     voices.Replace("true", "0"), voices.Replace("40", "-1"), voices.Replace("40", "2147483647") })
 {

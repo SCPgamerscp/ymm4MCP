@@ -723,19 +723,6 @@ async def run_bgm_ducking(args: dict) -> dict:
             return {"success": False, "error_code": "VOICE_ITEM_NOT_FOUND",
                     "missing_item_ids": [value for value in selected if value not in found]}
         voices = [voice for voice in voices if voice.get("item_id") in selected]
-        try:
-            bgm_start = integer(bgm.get("frame"), "bgm.frame")
-            bgm_end = integer(bgm_start + integer(bgm.get("length"), "bgm.length", 1), "bgm.end")
-            outside = []
-            for voice in voices:
-                start = integer(voice.get("frame"), "voice.frame")
-                end = integer(start + integer(voice.get("length"), "voice.length", 1), "voice.end")
-                if start >= bgm_end or end <= bgm_start:
-                    outside.append(voice["item_id"])
-        except ValueError as exc:
-            return {"success": False, "error_code": "VOICE_TIMING_UNAVAILABLE", "error": str(exc)}
-        if outside:
-            return {"success": False, "error_code": "VOICE_OUTSIDE_BGM", "item_ids": outside}
     # A stable ID must identify one item across the *whole* timeline, not
     # merely within the selected VoiceItem/AudioItem type.
     relevant_ids = {item_id, *(voice["item_id"] for voice in voices)}
@@ -748,6 +735,23 @@ async def run_bgm_ducking(args: dict) -> dict:
             if key in seen_ids:
                 return {"success": False, "error_code": "ITEM_ID_AMBIGUOUS", "item_id": key}
             seen_ids.add(key)
+    try:
+        bgm_start = integer(bgm.get("frame"), "bgm.frame")
+        bgm_end = integer(bgm_start + integer(bgm.get("length"), "bgm.length", 1), "bgm.end")
+        overlapping_voices = []
+        outside = []
+        for voice in voices:
+            start = integer(voice.get("frame"), "voice.frame")
+            end = integer(start + integer(voice.get("length"), "voice.length", 1), "voice.end")
+            if start < bgm_end and end > bgm_start:
+                overlapping_voices.append(voice)
+            elif selected is not None:
+                outside.append(voice["item_id"])
+    except ValueError as exc:
+        return {"success": False, "error_code": "VOICE_TIMING_UNAVAILABLE", "error": str(exc)}
+    if outside:
+        return {"success": False, "error_code": "VOICE_OUTSIDE_BGM", "item_ids": outside}
+    voices = overlapping_voices
     try:
         snapshot_hash = editplan.snapshot_hash(snapshot["items"])
     except (ValueError, RecursionError) as exc:
@@ -841,6 +845,8 @@ async def run_bgm_ducking(args: dict) -> dict:
                 "backup_path": backup, "applied": []}
     voice_timing = {"all_voices": selected is None, "items": [
         {field: voice[field] for field in ("item_id", "frame", "length")} for voice in voices]}
+    if selected is None:
+        voice_timing["overlap_range"] = {"start_frame": bgm_start, "end_frame": bgm_end}
     applied = []
     seen_revisions = {revision}
     for point in points:

@@ -8,12 +8,15 @@ namespace YMM4McpPlugin
     {
         private readonly bool _allVoices;
         private readonly Dictionary<string, (int frame, int length)> _expected;
+        private readonly (int start, int end)? _overlapRange;
 
         private DuckingVoiceGuard(bool allVoices,
-            Dictionary<string, (int frame, int length)> expected)
+            Dictionary<string, (int frame, int length)> expected,
+            (int start, int end)? overlapRange)
         {
             _allVoices = allVoices;
             _expected = expected;
+            _overlapRange = overlapRange;
         }
 
         internal static DuckingVoiceGuard Parse(JsonElement selection)
@@ -24,6 +27,18 @@ namespace YMM4McpPlugin
                 !selection.TryGetProperty("items", out var items) ||
                 items.ValueKind != JsonValueKind.Array || items.GetArrayLength() is < 1 or > 500)
                 throw new ArgumentException("expected_ducking_voices must specify all_voices and 1..500 items");
+
+            (int start, int end)? overlapRange = null;
+            if (selection.TryGetProperty("overlap_range", out var range))
+            {
+                if (!allVoices.GetBoolean() || range.ValueKind != JsonValueKind.Object ||
+                    !range.TryGetProperty("start_frame", out var startFrame) || startFrame.ValueKind != JsonValueKind.Number ||
+                    !startFrame.TryGetInt32(out int start) || start < 0 ||
+                    !range.TryGetProperty("end_frame", out var endFrame) || endFrame.ValueKind != JsonValueKind.Number ||
+                    !endFrame.TryGetInt32(out int end) || end <= start)
+                    throw new ArgumentException("overlap_range must be a nonempty frame range for automatic ducking");
+                overlapRange = (start, end);
+            }
 
             var expected = new Dictionary<string, (int frame, int length)>(StringComparer.Ordinal);
             foreach (var item in items.EnumerateArray())
@@ -39,10 +54,14 @@ namespace YMM4McpPlugin
                 if (!expected.TryAdd(itemId, (frame, length)))
                     throw new ArgumentException("expected_ducking_voices contains duplicate item IDs");
             }
-            return new DuckingVoiceGuard(allVoices.GetBoolean(), expected);
+            return new DuckingVoiceGuard(allVoices.GetBoolean(), expected, overlapRange);
         }
 
         internal bool Tracks(string itemId) => _allVoices || _expected.ContainsKey(itemId);
+
+        internal bool MatchesBgmRange(int frame, int length)
+            => _overlapRange is not { } range ||
+                (frame == range.start && (long)frame + length == range.end);
 
         internal bool Matches(IEnumerable<(string id, int? frame, int? length)> observed)
         {
@@ -50,6 +69,14 @@ namespace YMM4McpPlugin
             foreach (var (id, frame, length) in observed)
             {
                 if (!Tracks(id)) continue;
+                if (_overlapRange is { } range)
+                {
+                    if (frame is not int start || length is not int duration || start < 0 || duration <= 0 ||
+                        (long)start + duration > int.MaxValue)
+                        return false;
+                    if (start >= range.end || (long)start + duration <= range.start)
+                        continue;
+                }
                 if (!_expected.TryGetValue(id, out var expected) || !seen.Add(id) ||
                     frame != expected.frame || length != expected.length)
                     return false;
