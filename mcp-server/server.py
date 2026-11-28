@@ -283,6 +283,7 @@ TOOLS = [
                 "length": {"type": "integer", "minimum": 1, "maximum": 2147483647},
                 "item_id": {"type": "string", "description": "items/add_itemで返された安定ID。property/delete/select/keyframeではframe+layerより優先"},
                 "expected_revision": {"type": "string", "description": "property/delete/keyframe時の楽観ロック。最新itemsのrevisionと不一致なら変更しない"},
+                "expected_timeline_id": {"type": "string", "pattern": "^timeline:[0-9a-f]{32}$", "description": "set_expression: プレビューで確認したtimeline_id。不一致なら表情を変更しない"},
                 "prop": {"type": "string", "description": "property/keyframe: X, Y, Opacity, Zoom などのプロパティ名"},
                 "value": {"description": "propertyでは文字列。keyframeでは数値"},
                 "at": {"type": "integer", "minimum": 0, "description": "keyframe: アイテム開始からの相対フレーム"},
@@ -857,6 +858,11 @@ async def set_expression(args: dict) -> dict:
     expected = args.get("expected_revision")
     if expected is not None and not ducking.valid_identifier(expected, max_length=256):
         raise ValueError("expected_revision must be a valid revision identifier")
+    timeline_pattern = r"timeline:[0-9a-f]{32}"
+    expected_timeline = args.get("expected_timeline_id")
+    if expected_timeline is not None and (not isinstance(expected_timeline, str) or
+                                          re.fullmatch(timeline_pattern, expected_timeline) is None):
+        raise ValueError("expected_timeline_id must be a valid live timeline identifier")
     snapshot = await ymm4_get("/items")
     if (not isinstance(snapshot, dict) or
             ("success" in snapshot and snapshot["success"] is not True) or
@@ -873,8 +879,12 @@ async def set_expression(args: dict) -> dict:
         return {"success": False, "error_code": "FACE_ITEM_NOT_FOUND", "item_id": item_id}
     timeline_id = snapshot.get("timeline_id")
     if "timeline_id" in snapshot and (not isinstance(timeline_id, str)
-                                       or re.fullmatch(r"timeline:[0-9a-f]{32}", timeline_id) is None):
+                                       or re.fullmatch(timeline_pattern, timeline_id) is None):
         return {"success": False, "error_code": "FACE_TIMELINE_UNAVAILABLE", "item_id": item_id}
+    if expected_timeline is not None and expected_timeline != timeline_id:
+        return {"success": False,
+                "error_code": "FACE_TIMELINE_UNAVAILABLE" if timeline_id is None else "FACE_TIMELINE_CHANGED",
+                "item_id": item_id}
     revision = matches[0].get("revision")
     if not ducking.valid_identifier(revision, max_length=256):
         return {"success": False, "error_code": "FACE_REVISION_UNAVAILABLE", "item_id": item_id}
@@ -882,6 +892,8 @@ async def set_expression(args: dict) -> dict:
         return {"success": False, "error_code": "REVISION_CONFLICT", "item_id": item_id}
     result = {"success": True, "dry_run": dry_run, "item_id": item_id,
               "expression": expression, "face_path": mapping[expression], "revision": revision}
+    if timeline_id is not None:
+        result["timeline_id"] = timeline_id
     if dry_run:
         return result
     unknown = {"success": False, "error_code": "EXPRESSION_OUTCOME_UNKNOWN",

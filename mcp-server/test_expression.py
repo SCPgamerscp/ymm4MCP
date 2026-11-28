@@ -59,6 +59,37 @@ class ExpressionTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result["details"]["error_code"], "FACE_TIMELINE_CHANGED")
         post.assert_awaited_once()
 
+    async def test_expression_apply_uses_the_reviewed_timeline_identity(self):
+        reviewed = "timeline:" + "a" * 32
+        with patch.object(server, "ymm4_get", AsyncMock(return_value={**ITEMS, "timeline_id": reviewed})):
+            preview = await server.dispatch(ARGS)
+        self.assertEqual(preview.get("timeline_id"), reviewed)
+
+        options = {**ARGS, "dry_run": False, "expected_revision": preview["revision"],
+                   "expected_timeline_id": reviewed}
+        for snapshot, code in (
+            ({**ITEMS, "timeline_id": "timeline:" + "b" * 32}, "FACE_TIMELINE_CHANGED"),
+            (ITEMS, "FACE_TIMELINE_UNAVAILABLE"),
+        ):
+            with self.subTest(code=code), \
+                 patch.object(server, "ymm4_get", AsyncMock(return_value=snapshot)), \
+                 patch.object(server, "ymm4_post", AsyncMock(return_value=VERIFIED)) as post:
+                result = await server.dispatch(options)
+            self.assertEqual(result["error_code"], code)
+            post.assert_not_awaited()
+
+        with patch.object(server, "ymm4_get", AsyncMock(return_value={**ITEMS, "timeline_id": reviewed})), \
+             patch.object(server, "ymm4_post", AsyncMock(return_value=VERIFIED)) as post:
+            result = await server.dispatch(options)
+        self.assertTrue(result["verified"])
+        self.assertEqual(post.await_args.args[1]["expected_timeline_id"], reviewed)
+
+    async def test_invalid_expected_expression_timeline_rejects_host_access(self):
+        with patch.object(server, "ymm4_get", new_callable=AsyncMock) as get:
+            with self.assertRaisesRegex(ValueError, "expected_timeline_id"):
+                await server.dispatch({**ARGS, "expected_timeline_id": 52})
+        get.assert_not_awaited()
+
     async def test_unidentified_live_timeline_stops_before_expression_write(self):
         for invalid in (None, "", "garbled"):
             with self.subTest(timeline_id=invalid):
