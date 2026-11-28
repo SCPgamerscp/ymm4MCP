@@ -558,6 +558,14 @@ def _template_receipt_outcome(receipt: object) -> bool | None:
     return receipt["success"]
 
 
+def _template_media_matches(receipt: object, path: str, exists: bool) -> bool:
+    if (not isinstance(receipt, dict) or _template_receipt_outcome(receipt) is not True or
+            receipt.get("exists") is not exists):
+        return False
+    reported = receipt.get("path")
+    return isinstance(reported, str) and is_absolute_media_path(reported) and _same_project_path(path, reported)
+
+
 def _template_project_is_saved(state: object, path: str | None = None) -> bool:
     return (isinstance(state, dict) and _template_receipt_outcome(state) is True and
             state.get("isSaved") is True and
@@ -581,14 +589,6 @@ def _same_project_path(a: str, b: str) -> bool:
     if ntpath.splitdrive(a)[0]:
         return ntpath.normcase(ntpath.normpath(a)) == ntpath.normcase(ntpath.normpath(b))
     return os.path.normpath(a) == os.path.normpath(b)
-
-
-def _template_media_matches(receipt: object, path: str, exists: bool) -> bool:
-    if (not isinstance(receipt, dict) or _template_receipt_outcome(receipt) is not True or
-            receipt.get("exists") is not exists):
-        return False
-    reported = receipt.get("path")
-    return isinstance(reported, str) and is_absolute_media_path(reported) and _same_project_path(path, reported)
 
 
 async def create_from_template(args: dict) -> dict:
