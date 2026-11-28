@@ -10,7 +10,7 @@ BGM = {"item_id": "bgm:1", "revision": "r1", "type": "AudioItem",
        "frame": 0, "length": 100}
 VOICE = {"item_id": "voice:1", "revision": "v1", "type": "VoiceItem",
          "frame": 20, "length": 10}
-ITEMS = {"items": [BGM, VOICE]}
+ITEMS = {"timeline_id": "timeline:" + "a" * 32, "items": [BGM, VOICE]}
 KEYS = {"success": True, "revision": "r1", "item_id": "bgm:1",
         "animations": [{"prop": "Volume", "keyframes": [{"at": 0, "value": 100.0}]}]}
 BACKUP = {"success": True, "backup_path": "C:/backup/cp.ymmp", "project_path": "C:/Projects/episode.ymmp"}
@@ -108,7 +108,7 @@ class DuckingHostIdentityTests(unittest.IsolatedAsyncioTestCase):
         post.assert_not_awaited()
 
     async def test_initial_keyframe_wrong_layer_is_rejected(self):
-        items = {"items": [{**BGM, "layer": 3}, VOICE]}
+        items = {**ITEMS, "items": [{**BGM, "layer": 3}, VOICE]}
         wrong = {**KEYS, "layer": 4}
         with (patch.object(server, "ymm4_get", AsyncMock(side_effect=[items, wrong])),
               patch.object(server, "ymm4_post", new_callable=AsyncMock) as post):

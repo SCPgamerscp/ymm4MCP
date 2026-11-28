@@ -5,7 +5,7 @@ from unittest.mock import AsyncMock, patch
 import server
 
 
-ITEMS = {"items": [
+ITEMS = {"timeline_id": "timeline:" + "a" * 32, "items": [
     {"item_id": "bgm:1", "revision": "r1", "type": "AudioItem", "frame": 0, "length": 100},
     {"item_id": "voice:1", "type": "VoiceItem", "frame": 20, "length": 10},
 ]}

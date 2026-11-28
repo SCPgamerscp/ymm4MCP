@@ -9,7 +9,7 @@ import server
 BGM = {"item_id": "bgm:1", "revision": "r1", "type": "AudioItem",
        "frame": 0, "length": 100}
 VOICE = {"item_id": "voice:1", "type": "VoiceItem", "frame": 20, "length": 10}
-ITEMS = {"items": [BGM, VOICE]}
+ITEMS = {"timeline_id": "timeline:" + "a" * 32, "items": [BGM, VOICE]}
 KEYS = {"success": True, "revision": "r1", "animations": [
     {"prop": "Volume", "keyframes": [{"at": 0, "value": 100.0}]}]}
 

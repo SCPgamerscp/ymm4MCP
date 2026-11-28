@@ -6,7 +6,8 @@ import ducking
 import server
 
 
-ITEMS = {"items": [
+LIVE_TIMELINE_ID = "timeline:" + "a" * 32
+ITEMS = {"timeline_id": LIVE_TIMELINE_ID, "items": [
     {"item_id": "bgm:1", "revision": "r1", "type": "AudioItem", "frame": 0, "length": 100},
     {"item_id": "voice:1", "type": "VoiceItem", "frame": 20, "length": 10},
 ]}
@@ -42,11 +43,34 @@ class DuckingPlanTests(unittest.TestCase):
 
 
 class DuckingDispatchTests(unittest.IsolatedAsyncioTestCase):
+    async def test_apply_rejects_another_timeline_with_the_same_reviewed_item_rows(self):
+        args = {"action": "duck_bgm", "bgm_item_id": "bgm:1"}
+        with patch.object(server, "ymm4_get", AsyncMock(side_effect=[ITEMS, KEYS])):
+            preview = await server.dispatch(args)
+        changed = {**ITEMS, "timeline_id": "timeline:" + "b" * 32}
+        with patch.object(server, "ymm4_get", AsyncMock(return_value=changed)) as get, \
+                patch.object(server, "ymm4_post", new_callable=AsyncMock) as post:
+            result = await server.dispatch({**args, "dry_run": False,
+                                            "expected_snapshot_hash": preview["snapshot_hash"]})
+        self.assertEqual(result["error_code"], "BGM_DUCKING_SNAPSHOT_CONFLICT")
+        get.assert_awaited_once_with("/items")
+        post.assert_not_awaited()
+
+    async def test_apply_refuses_a_missing_timeline_before_creating_a_backup(self):
+        legacy = {"items": ITEMS["items"]}
+        args = {"action": "duck_bgm", "bgm_item_id": "bgm:1", "dry_run": False}
+        with patch.object(server, "ymm4_get", AsyncMock(return_value=legacy)) as get, \
+                patch.object(server, "ymm4_post", new_callable=AsyncMock) as post:
+            result = await server.dispatch(args)
+        self.assertEqual(result["error_code"], "BGM_DUCKING_TIMELINE_ID_UNAVAILABLE")
+        get.assert_awaited_once_with("/items")
+        post.assert_not_awaited()
+
     async def test_apply_rejects_voice_changes_since_the_reviewed_preview(self):
         args = {"action": "duck_bgm", "bgm_item_id": "bgm:1"}
         with patch.object(server, "ymm4_get", AsyncMock(side_effect=[ITEMS, KEYS])):
             preview = await server.dispatch(args)
-        changed = {"items": [ITEMS["items"][0], {**ITEMS["items"][1], "frame": 22}]}
+        changed = {**ITEMS, "items": [ITEMS["items"][0], {**ITEMS["items"][1], "frame": 22}]}
         with patch.object(server, "ymm4_get", AsyncMock(return_value=changed)) as get, \
                 patch.object(server, "ymm4_post", new_callable=AsyncMock) as post:
             result = await server.dispatch({**args, "dry_run": False,
@@ -105,7 +129,7 @@ class DuckingDispatchTests(unittest.IsolatedAsyncioTestCase):
                   "project_path": project["projectPath"]}
         for current, code in (
             ({**initial, "timeline_id": "timeline:" + "b" * 32}, "BGM_DUCKING_TIMELINE_CHANGED"),
-            ({**ITEMS, "count": 2}, "BGM_DUCKING_TIMELINE_ID_UNAVAILABLE"),
+            ({"items": ITEMS["items"], "count": 2}, "BGM_DUCKING_TIMELINE_ID_UNAVAILABLE"),
             ({**initial, "count": 3}, "BGM_DUCKING_ITEMS_INVENTORY_INCOMPLETE"),
         ):
             with self.subTest(code=code):
@@ -172,7 +196,7 @@ class DuckingDispatchTests(unittest.IsolatedAsyncioTestCase):
         post.assert_not_awaited()
 
     async def test_automatic_ducking_scopes_long_timelines_to_the_bgm_range(self):
-        items = {"items": [*ITEMS["items"], *[
+        items = {**ITEMS, "items": [*ITEMS["items"], *[
             {"item_id": f"voice:outside-{i}", "type": "VoiceItem", "frame": 100 + i, "length": 1}
             for i in range(501)
         ]]}
@@ -242,6 +266,8 @@ class DuckingDispatchTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(result["verified"])
         self.assertEqual([call.args[1]["expected_revision"] for call in post.await_args_list[1:]],
                          ["r1", "r2", "r3", "r4"])
+        for mutation in post.await_args_list[1:]:
+            self.assertEqual(mutation.args[1]["expected_timeline_id"], LIVE_TIMELINE_ID)
 
     async def test_partial_failure_exposes_backup_and_applied_points(self):
         with patch.object(server, "ymm4_get", AsyncMock(side_effect=[
@@ -262,7 +288,7 @@ class DuckingDispatchTests(unittest.IsolatedAsyncioTestCase):
         expected = {"all_voices": True, "overlap_range": {"start_frame": 0, "end_frame": 100},
                     "items": [{"item_id": "voice:1", "frame": 20, "length": 10}]}
         for completed in (0, 1):
-            for code in ("BGM_DUCKING_VOICE_CONFLICT", "BGM_DUCKING_PROJECT_CONFLICT",
+            for code in ("KEYFRAME_TIMELINE_CHANGED", "BGM_DUCKING_VOICE_CONFLICT", "BGM_DUCKING_PROJECT_CONFLICT",
                          "BGM_DUCKING_GUARD_UNAVAILABLE"):
                 conflict = {"success": False, "error_code": code, "outcome_unknown": False}
                 posts = [backup, *([{"success": True, "revision": "r2"}] * completed), conflict]
@@ -284,7 +310,7 @@ class DuckingDispatchTests(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual(payload.get("expected_base_volume"), 100.0 if i == 0 else None)
 
     async def test_native_guard_sends_only_explicit_voice_selection(self):
-        items = {"items": [*ITEMS["items"],
+        items = {**ITEMS, "items": [*ITEMS["items"],
                            {"item_id": "voice:2", "type": "VoiceItem", "frame": 40, "length": 10}]}
         gets = [items, KEYS, {"success": True, "isSaved": True, "projectPath": "C:/Projects/episode.ymmp"}, items, KEYS]
         backup = {"success": True, "backup_path": "C:/backup/cp.ymmp", "project_path": "C:/Projects/episode.ymmp"}

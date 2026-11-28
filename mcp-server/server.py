@@ -21,6 +21,7 @@ YMM4(ゆっくりMovieMaker4)をMCP経由でClaudeから操作するサーバー
 import asyncio
 import asset_qa
 import script_guard
+import hashlib
 import json
 import math
 import os
@@ -752,8 +753,15 @@ async def run_bgm_ducking(args: dict) -> dict:
     if outside:
         return {"success": False, "error_code": "VOICE_OUTSIDE_BGM", "item_ids": outside}
     voices = overlapping_voices
+    timeline_id = snapshot.get("timeline_id")
+    if not isinstance(timeline_id, str) or re.fullmatch(r"timeline:[0-9a-f]{32}", timeline_id) is None:
+        if "timeline_id" in snapshot or (not dry_run and voices):
+            return {"success": False, "error_code": "BGM_DUCKING_TIMELINE_ID_UNAVAILABLE", "applied": []}
+        timeline_id = None
     try:
         snapshot_hash = editplan.snapshot_hash(snapshot["items"])
+        if timeline_id is not None:
+            snapshot_hash = hashlib.sha256(f"{timeline_id}:{snapshot_hash}".encode("ascii")).hexdigest()
     except (ValueError, RecursionError) as exc:
         return {"success": False, "error_code": "BGM_DUCKING_SNAPSHOT_UNKNOWN", "error": str(exc)}
     if expected_snapshot is not None and snapshot_hash != expected_snapshot:
@@ -814,6 +822,8 @@ async def run_bgm_ducking(args: dict) -> dict:
         return {"success": False, "error_code": "BGM_DUCKING_PROJECT_CONFLICT",
                 "backup_path": backup, "applied": []}
     try:
+        # The initial live ID was required before the backup. Comparison
+        # with that ID also rejects a missing or malformed readback ID.
         conflict = await quality_guard.verify_snapshot(
             ymm4_get, snapshot["items"], initial_inventory=snapshot)
     except Exception as exc:
@@ -852,6 +862,7 @@ async def run_bgm_ducking(args: dict) -> dict:
     for point in points:
         # Old hosts reject this action instead of silently ignoring the guard.
         payload = {"item_id": item_id, "expected_revision": revision,
+                   "expected_timeline_id": timeline_id,
                    "prop": "Volume", "action": "set_ducking",
                    "expected_project_path": active_path,
                    "expected_ducking_voices": voice_timing, **point}
@@ -869,7 +880,7 @@ async def run_bgm_ducking(args: dict) -> dict:
                     "outcome_unknown": True}
         if (isinstance(changed, dict) and changed.get("success") is False and
                 changed.get("outcome_unknown") is False and
-                changed.get("error_code") in ("BGM_DUCKING_VOICE_CONFLICT",
+                changed.get("error_code") in ("KEYFRAME_TIMELINE_CHANGED", "BGM_DUCKING_VOICE_CONFLICT",
                     "BGM_DUCKING_PROJECT_CONFLICT", "BGM_DUCKING_VOLUME_CONFLICT",
                     "BGM_DUCKING_GUARD_UNAVAILABLE")):
             return {**changed, "applied": applied, "backup_path": backup}
