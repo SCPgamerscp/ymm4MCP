@@ -552,6 +552,39 @@ class LiveProbeProtocolTests(unittest.TestCase):
             probe(fake)
         self.assertEqual(len(fake.frames["Zoom"]), 2)
 
+    def test_cleanup_requires_the_revision_acknowledged_by_remove(self):
+        for remove_response in ("missing revision", "changed revision"):
+            with self.subTest(remove_response=remove_response):
+                fake = FakeYmm4()
+
+                def handler(request):
+                    response = fake(request)
+                    if request.method == "POST" and json.loads(request.content)["action"] == "remove":
+                        if remove_response == "missing revision":
+                            return httpx.Response(200, json={"success": True})
+                        fake.revision += 1  # An edit outside the animation readback.
+                    return response
+
+                with self.assertRaisesRegex(ProbeError, "CLEANUP FAILED.*revision"):
+                    probe(handler)
+                self.assertEqual([p["action"] for p in fake.posts], ["set", "set", "remove"])
+                self.assertEqual(fake.frames["Zoom"], [{"at": 0, "value": 1.0}])
+
+    def test_contradictory_animation_inventory_stops_before_writes(self):
+        for marker in ({"error_code": "INVENTORY_UNAVAILABLE"}, {"outcome_unknown": True}):
+            with self.subTest(marker=marker):
+                fake = FakeYmm4()
+
+                def handler(request):
+                    response = fake(request)
+                    if request.url.params.get("strict_inventory") == "1":
+                        return httpx.Response(200, json={**response.json(), **marker})
+                    return response
+
+                with self.assertRaisesRegex(ProbeError, "contradictory response"):
+                    probe(handler)
+                self.assertEqual(fake.posts, [])
+
     def test_cleanup_rejects_corruption_of_original_keyframe(self):
         fake = FakeYmm4()
         fake.corrupt_original_on_remove = "Zoom"

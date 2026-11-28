@@ -35,6 +35,9 @@ def api(client: httpx.Client, base: str, headers: dict[str, str],
         code = result.get("error_code") if isinstance(result, dict) else "INVALID_RESPONSE"
         raise ProbeError(f"{method} {path}: plugin rejected request ({code})",
                          code if isinstance(code, str) else None)
+    if ("error" in result or "error_code" in result or
+            result.get("outcome_unknown", False) is not False):
+        raise ProbeError(f"{method} {path}: contradictory response")
     return result
 
 
@@ -313,11 +316,16 @@ def run_probe(client: httpx.Client, base: str, headers: dict[str, str],
                             raise ProbeError(
                                 f"{prop}: item changed after readback; refusing cleanup")
                         verify_active_item(prop, revision)
-                        mutate(prop, cleanup_revision or revision, "remove")
+                        removed = mutate(prop, cleanup_revision or revision, "remove")
+                        revision = removed.get("revision")
+                        if not isinstance(revision, str) or not revision:
+                            raise ProbeError(f"{prop}: removal response is missing its revision")
                     # Removing a shared frame may silently alter unrelated
                     # Animation values or pre-existing frames. Verify the
                     # entire inventory, including added/removed properties.
                     restored, restored_revision = snapshot_all_animations(client, base, headers, item_id)
+                    if restored_revision != revision:
+                        raise ProbeError(f"{prop}: revision changed before cleanup readback")
                     verify_active_item(prop, restored_revision)
                     if restored != baseline:
                         changed = sorted(set(restored) ^ set(baseline))
