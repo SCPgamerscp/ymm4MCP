@@ -1798,6 +1798,12 @@ def _rollback_unverified(item_ids, verification):
             "verification": verification, "outcome_unknown": True, "item_ids": item_ids}
 
 
+def _edit_receipt_succeeded(receipt):
+    return (isinstance(receipt, dict) and receipt.get("success") is True and
+            "error" not in receipt and "error_code" not in receipt and
+            receipt.get("outcome_unknown", False) is False)
+
+
 async def _delete_item_ids(item_ids: list[str], timeline_id: str | None) -> dict:
     ids = [item_id for item_id in item_ids if isinstance(item_id, str) and item_id]
     if not ids:
@@ -1812,11 +1818,14 @@ async def _delete_item_ids(item_ids: list[str], timeline_id: str | None) -> dict
                 "outcome_unknown": True, "item_ids": ids}
     if isinstance(res, dict) and res.get("error_code") in ("ROLLBACK_TIMELINE_CHANGED", "ITEMS_UNAVAILABLE"):
         return _rollback_unverified(ids, res)
-    if not isinstance(res, dict) or res.get("success") is not True:
+    if not _edit_receipt_succeeded(res):
+        if isinstance(res, dict) and res.get("success") is True:
+            return _rollback_unverified(ids, {"error_code": "ROLLBACK_RECEIPT_INVALID"})
         return {"success": False, "error_code": "ROLLBACK_FAILED",
                 "error": "失敗シーンの追加分を削除できませんでした",
                 "failure": res, "item_ids": ids,
-                "outcome_unknown": isinstance(res, dict) and res.get("outcome_unknown") is True}
+                "outcome_unknown": (not isinstance(res, dict) or res.get("success") is not False or
+                                    res.get("outcome_unknown", False) is not False)}
     try:
         snapshot = await ymm4_get("/items")
         inventory, error = read_item_inventory(snapshot,
@@ -2099,7 +2108,7 @@ async def run_edit_plan(args: dict, dry_run: bool) -> dict:
                     added=added, details=details, bindings=bindings, committed=committed,
                     scenes=scene_reports, scene_added_ids=scene_added_ids, atomic=atomic, timeline_id=timeline_id,
                     scene_details=scene_details, scene_bindings=scene_bindings, outcome_unknown=True)
-            if not isinstance(res, dict) or res.get("success") is not True:
+            if not _edit_receipt_succeeded(res):
                 timeline_changed = isinstance(res, dict) and res.get("error_code") == "TIMELINE_CHANGED"
                 outcome_unknown = (timeline_changed or not isinstance(res, dict) or res.get("success") is not False
                                    or res.get("outcome_unknown", False) is not False)

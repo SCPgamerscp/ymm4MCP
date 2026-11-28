@@ -628,6 +628,8 @@ class EditPlanDispatchTests(unittest.IsolatedAsyncioTestCase):
                                   for item in body["items"]], expected_ids)
 
     async def test_uncertain_add_after_prior_success_keeps_scene_for_inspection(self):
+        unconfirmed = {"success": True, "item_id": "native:voice", "revision": "r2",
+                       "frame": 0, "layer": 7, "length": 10}
         for failure, expected_code, saves_bindings in (
             ({"success": False, "error_code": "ADD_OUTCOME_UNKNOWN", "outcome_unknown": True},
              "EDIT_PARTIAL_FAILURE", True),
@@ -635,6 +637,8 @@ class EditPlanDispatchTests(unittest.IsolatedAsyncioTestCase):
              "EDIT_PARTIAL_FAILURE", False),
             (None, "EDIT_PARTIAL_FAILURE", True),
             (ValueError("invalid JSON"), "EDIT_REQUEST_FAILED", True),
+            ({**unconfirmed, "outcome_unknown": True}, "EDIT_PARTIAL_FAILURE", True),
+            ({**unconfirmed, "error_code": "TIMELINE_CHANGED"}, "EDIT_PARTIAL_FAILURE", False),
         ):
             with self.subTest(failure=failure):
                 async def post(path, body=None, timeout=10.0):
@@ -677,6 +681,20 @@ class EditPlanDispatchTests(unittest.IsolatedAsyncioTestCase):
         get.assert_not_awaited()
         self.assertTrue(result["outcome_unknown"])
         self.assertEqual(result["verification"], refused)
+
+    async def test_rollback_rejects_contradictory_success_receipts(self):
+        for marker in ({"error_code": "DELETE_FAILED"}, {"outcome_unknown": True}):
+            with self.subTest(marker=marker):
+                receipt = {"success": True, "removed": 1, **marker}
+                snapshot = {"count": 0, "items": [], "timeline_id": ROLLBACK_TIMELINE_ID}
+                with patch.object(server, "ymm4_post", AsyncMock(return_value=receipt)) as post, \
+                     patch.object(server, "ymm4_get", AsyncMock(return_value=snapshot)) as get:
+                    result = await server._delete_item_ids(["native:a"], ROLLBACK_TIMELINE_ID)
+                self.assertFalse(result["success"])
+                self.assertTrue(result["outcome_unknown"])
+                self.assertEqual(result["verification"]["error_code"], "ROLLBACK_RECEIPT_INVALID")
+                post.assert_awaited_once()
+                get.assert_not_awaited()
 
     async def test_failed_scene_saves_bindings_only_if_delete_failure_is_known(self):
         for unknown in (True, False):
