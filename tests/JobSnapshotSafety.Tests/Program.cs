@@ -79,6 +79,7 @@ Directory.CreateDirectory(directory);
 try
 {
     McpHttpServer.CheckAcceptance(Path.Combine(directory, "acceptance"), originalExport, Check);
+    McpHttpServer.CheckSnapshotRetention(Path.Combine(directory, "retention"), originalExport, Check);
     var path = Path.Combine(directory, "jobs.json");
     JobSnapshotSafety.WriteAtomic(path, "{\"version\":1}");
     JobSnapshotSafety.WriteAtomic(path, "{\"version\":2}");

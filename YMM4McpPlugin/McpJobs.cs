@@ -12,6 +12,7 @@ namespace YMM4McpPlugin
 {
     public partial class McpHttpServer
     {
+        private const int PersistedJobHistoryLimit = 30;
         private static readonly Regex JobIdPattern = new("^job_[A-Za-z0-9]{8,64}$", RegexOptions.Compiled);
         private static readonly JsonSerializerOptions JobJson = new()
         {
@@ -123,7 +124,7 @@ namespace YMM4McpPlugin
                 if (snapshots == null) return;
                 lock (_jobsLock)
                 {
-                    foreach (var snap in snapshots.TakeLast(30))
+                    foreach (var snap in snapshots)
                     {
                         // A corrupt entry must not prevent restoring valid jobs.
                         if (snap == null || !JobSnapshotSafety.IsRestorable(
@@ -177,7 +178,7 @@ namespace YMM4McpPlugin
             {
                 lock (_jobsLock)
                 {
-                    TryWriteJobsSnapshot(_jobs.Values.OrderByDescending(j => j.UpdatedAt));
+                    TryWriteJobsSnapshot(_jobs.Values);
                 }
             }
         }
@@ -187,7 +188,11 @@ namespace YMM4McpPlugin
             try
             {
                 McpSettings.PrepareDirectory();
-                var snapshots = jobs.Take(30).Select(JobSnapshot.From).ToArray();
+                // Retention for finished history must not evict recoverable work.
+                var ordered = jobs.OrderByDescending(job => job.UpdatedAt, StringComparer.Ordinal).ToArray();
+                var snapshots = ordered.Where(NeedsRecoverySnapshot)
+                    .Concat(ordered.Where(job => !NeedsRecoverySnapshot(job)).Take(PersistedJobHistoryLimit))
+                    .Select(JobSnapshot.From).ToArray();
                 JobSnapshotSafety.WriteAtomic(JobsFilePath, JsonSerializer.Serialize(snapshots, JobJson));
                 return true;
             }
@@ -197,6 +202,9 @@ namespace YMM4McpPlugin
                 return false;
             }
         }
+
+        private static bool NeedsRecoverySnapshot(McpJob job)
+            => job.Status is "queued" or "running" or "interrupted";
 
         private McpJob? FindIdempotentJob(string? key)
         {
@@ -237,7 +245,7 @@ namespace YMM4McpPlugin
                 };
                 // Publish only after saving. An idempotent retry may otherwise
                 // return this job before the worker has recorded it on disk.
-                if (!TryWriteJobsSnapshot(_jobs.Values.OrderByDescending(j => j.UpdatedAt).Prepend(job)))
+                if (!TryWriteJobsSnapshot(_jobs.Values.Prepend(job)))
                 {
                     job.Cts.Dispose();
                     created = false;

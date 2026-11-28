@@ -233,6 +233,8 @@ POST /api/project/export
 
 新規または再開したジョブは、受け付けを返す前にジョブ情報をディスクへ保存します。保存できない場合は `JOB_PERSIST_FAILED` を返します。同じ `idempotency_key` の再送は、実行中または成功済みのジョブをそのまま返します。既存ファイルを消したくない場合は `overwrite` を省略してください。待機中や中断中に出力先が作られた場合も、書き出し開始時に上書き設定を確認し、許可されていなければ `FILE_EXISTS` でジョブを停止します。`resume` は元のジョブの上書き設定を引き継ぎます。
 
+実行中・待機中のジョブと、サーバーが保持している中断ジョブは再開用に保存します。完了・失敗・キャンセルの履歴は最新30件を保存します。
+
 本体の出力APIはバージョン差があるため実行時に探索します。パス付きメソッドが無い場合は `EXPORT_METHOD_UNAVAILABLE` または `EXPORT_DIALOG_REQUIRED` になり、ダイアログ操作は自動化しません。
 
 完成ファイルを期待値と照合する場合は `get_info/export_qa` を使います。`path` に MP4 の絶対パスを指定し、必要に応じて `expected_duration_seconds`、`duration_tolerance_seconds`（既定1秒）、`expected_width`、`expected_height`、`expected_fps`、`fps_tolerance`（既定0.1）、`require_audio=True`、`expected_audio_sample_rate`、`expected_audio_channels` を渡します。結果の `passed` と `issues` に尺・解像度・平均FPS・音声トラック・音声形式の不一致が返ります。平均FPSは映像トラックの `mdhd` と `stts` のサンプル時刻から計算し、音声形式は `mp4a` サンプル記述から取得します。対応するメタデータを取得できないMP4に期待値を指定した場合は不一致になります。MP4 コンテナのメタデータ検査であり、実際の映像・音声のデコード検査ではありません。

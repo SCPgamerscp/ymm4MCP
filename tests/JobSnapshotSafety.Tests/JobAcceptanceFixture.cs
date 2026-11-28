@@ -42,6 +42,43 @@ namespace YMM4McpPlugin
             check(ReferenceEquals(retried, accepted) && !created && !conflict,
                 "retrying an accepted request must return the original job");
         }
+
+        internal static void CheckSnapshotRetention(string directory, ExportProjectIdentity source,
+            Action<bool, string> check)
+        {
+            McpSettings.DirectoryPath = directory;
+            var registry = new McpHttpServer();
+            var request = new Dictionary<string, object?> { ["output_path"] = Path.Combine(directory, "export.mp4") };
+            var acceptedIds = new Dictionary<string, string>();
+            for (int i = 0; i < 34; i++)
+            {
+                string key = "pending-" + i;
+                var pending = registry.CreateJob("export", request, key, source, out _, out _)!;
+                acceptedIds.Add(key, pending.Id);
+                if (i == 0) registry.UpdateJob(pending, "running");
+            }
+            for (int i = 0; i < 35; i++)
+            {
+                var finished = registry.CreateJob("export", request, "finished-" + i, source, out _, out _)!;
+                registry.UpdateJob(finished, "completed");
+                finished.UpdatedAt = DateTime.UnixEpoch.AddMinutes(i).ToString("o");
+            }
+            registry.PersistJobs();
+
+            for (int restart = 0; restart < 2; restart++)
+            {
+                var restored = new McpHttpServer();
+                restored.RestorePersistedJobs();
+                check(acceptedIds.All(entry => restored.FindIdempotentJob(entry.Key) is McpJob job &&
+                        job.Id == entry.Value && job.Status == "interrupted"),
+                    "Queued, running and restored interrupted jobs must survive newer finished jobs");
+                check(restored._jobs.Values.Count(job => job.Status == "completed") == 30 &&
+                        restored.FindIdempotentJob("finished-4") == null &&
+                        restored.FindIdempotentJob("finished-5") != null,
+                    "Only the most recent thirty finished jobs should be kept in history");
+                restored.PersistJobs();
+            }
+        }
     }
 
     internal static class McpSettings
