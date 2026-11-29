@@ -64,6 +64,22 @@ Equal(true, setterFailed);
 Equal(requestedFacePath, activeFacePath);
 Equal(0, readsAfterFailedSet);
 
+var nestedFace = new NestedRevisionFaceItem();
+Equal<string?>(null, FacePathMutation.ReadCurrentPath(nestedFace));
+nestedFace.FaceParameter.FacePath = "C:/faces/happy.png";
+Equal("C:/faces/happy.png", FacePathMutation.ReadCurrentPath(nestedFace));
+nestedFace.FaceParameter.FacePath = requestedFacePath;
+Equal(requestedFacePath, FacePathMutation.ReadCurrentPath(nestedFace));
+
+var directFace = new DirectRevisionFaceItem();
+directFace.FaceParameter.FacePath = "C:/faces/ignored.png";
+directFace.FacePath = "C:/faces/happy.png";
+Equal("C:/faces/happy.png", FacePathMutation.ReadCurrentPath(directFace));
+directFace.FacePath = requestedFacePath;
+Equal(requestedFacePath, FacePathMutation.ReadCurrentPath(directFace));
+Equal<string?>(null, FacePathMutation.ReadCurrentPath(new UnreadableRevisionFaceItem()));
+Equal<string?>(null, FacePathMutation.ReadCurrentPath(new Item(10)));
+
 Equal(7, TimelineInputValidation.GetInt(Body("{}"), "frame", 7));
 Equal(-1, TimelineInputValidation.GetInt(Body("{\"frame\":-1}"), "frame", 7));
 Equal(int.MaxValue, TimelineInputValidation.GetInt(Body("{\"frame\":2147483647}"), "frame", 7));
@@ -295,4 +311,25 @@ sealed class FrameItem(int frame)
 sealed class Item(int frame)
 {
     public int Frame { get; set; } = frame;
+}
+
+sealed class RevisionFaceParameters
+{
+    public string? FacePath { get; set; }
+}
+
+sealed class NestedRevisionFaceItem
+{
+    public RevisionFaceParameters FaceParameter { get; } = new();
+}
+
+sealed class DirectRevisionFaceItem
+{
+    public string? FacePath { get; set; }
+    public RevisionFaceParameters FaceParameter { get; } = new();
+}
+
+sealed class UnreadableRevisionFaceItem
+{
+    public string FacePath => throw new InvalidOperationException("Injected FacePath getter failure");
 }

@@ -1191,8 +1191,7 @@ namespace YMM4McpPlugin
                 var conflict = RevisionConflict(targetItem, expectedRevision);
                 if (conflict != null) return conflict;
                 // FaceParameterを探して設定
-                var fpProp = targetItem.GetType().GetProperties(BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance)
-                    .FirstOrDefault(p => p.Name.Contains("FaceParameter") || p.Name.Contains("FaceParam"));
+                var fpProp = FacePathMutation.FindFaceParameter(targetItem);
                 var faceParam = fpProp?.GetValue(targetItem);
                 var results = new System.Collections.Generic.List<string>();
                 var pending = new System.Collections.Generic.List<(PropertyInfo property, object owner, object? value, string name)>();

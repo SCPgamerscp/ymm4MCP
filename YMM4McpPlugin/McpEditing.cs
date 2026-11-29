@@ -83,6 +83,9 @@ namespace YMM4McpPlugin
                 Snapshot("Text"), Snapshot("FilePath"), Snapshot("Name"), Snapshot("IsEnabled"),
                 ItemSnapshotFormatting.Format(RuntimeItemRevisions.GetValue(item, _ => new RuntimeItemRevision()).Generation)
             });
+            // UI edits can change the expression without going through MarkItemChanged.
+            if (FacePathMutation.ReadCurrentPath(item) is string facePath)
+                state += "\u001f" + facePath;
             return Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(state))).ToLowerInvariant();
         }
 
