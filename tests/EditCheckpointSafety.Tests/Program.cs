@@ -137,6 +137,16 @@ Check(!EditCheckpointSafety.SameProject("C:\\one.ymmp", "C:\\two.ymmp"),
 Check(EditCheckpointSafety.SameProject("C:\\one.ymmp", "C:\\ONE.ymmp"),
     "Windows project path comparison should be case-insensitive");
 
+string checkpointTimeline = "timeline:" + Guid.NewGuid().ToString("N");
+string otherTimeline = "timeline:" + Guid.NewGuid().ToString("N");
+Check(EditCheckpointSafety.ItemRollbackTimelineError(checkpointTimeline, checkpointTimeline) == null,
+    "the checkpoint's live timeline must allow item rollback");
+Check(EditCheckpointSafety.ItemRollbackTimelineError(checkpointTimeline, otherTimeline) == "CHECKPOINT_TIMELINE_MISMATCH",
+    "a different or reopened timeline in the same project must block item rollback");
+Check(EditCheckpointSafety.ItemRollbackTimelineError(null, checkpointTimeline) == "CHECKPOINT_TIMELINE_UNAVAILABLE" &&
+      EditCheckpointSafety.ItemRollbackTimelineError(checkpointTimeline, null) == "CHECKPOINT_TIMELINE_UNAVAILABLE",
+    "legacy checkpoints or unavailable live timelines must not authorize item deletion");
+
 // A checkpoint backup is only valid while the same project remains saved.
 // A project switch or an edit during the copy must invalidate the backup.
 Check(EditCheckpointSafety.IsStableSavedProject("C:\\video\\one.ymmp",

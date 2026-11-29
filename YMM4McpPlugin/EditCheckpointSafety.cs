@@ -113,6 +113,15 @@ namespace YMM4McpPlugin
             }
         }
 
+        // Reopening a project can replace its timelines, even at the same path.
+        // Old records without a live identity remain readable for backup restore.
+        internal static string? ItemRollbackTimelineError(string? expected, string? current)
+        {
+            if (string.IsNullOrWhiteSpace(expected) || string.IsNullOrWhiteSpace(current))
+                return "CHECKPOINT_TIMELINE_UNAVAILABLE";
+            return string.Equals(expected, current, StringComparison.Ordinal) ? null : "CHECKPOINT_TIMELINE_MISMATCH";
+        }
+
         // Checkpoint backups must belong to the same still-saved project at
         // both capture and publication time. A project switch or unsaved edit
         // during an asynchronous copy must invalidate the backup.

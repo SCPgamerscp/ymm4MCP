@@ -315,11 +315,22 @@ namespace YMM4McpPlugin
             // Capture the timeline, project identity, and save state in one UI
             // dispatch. Separate dispatches can observe different projects if
             // the user switches documents while a checkpoint is being created.
-            var captured = Application.Current.Dispatcher.Invoke(() => new
+            var captured = Application.Current.Dispatcher.Invoke(() =>
             {
-                ItemIds = SnapshotItemIds(),
-                ProjectPath = CurrentProjectPath(),
-                IsSaved = CurrentProjectSaveState()
+                var vm = GetMainViewModel();
+                var tvm = vm == null ? null : GetPropObj(vm, "ActiveTimelineViewModel");
+                var timelineId = tvm == null ? null : GetTimelineId(GetTimelineModel(tvm));
+                var itemIds = SnapshotItemIds();
+                var projectPath = CurrentProjectPath();
+                var isSaved = CurrentProjectSaveState();
+                return new
+                {
+                    ItemIds = itemIds,
+                    ProjectPath = projectPath,
+                    IsSaved = isSaved,
+                    TimelineId = vm != null && tvm != null && timelineId != null &&
+                        IsCurrentTimeline(vm, tvm, timelineId) ? timelineId : null
+                };
             });
             var itemIds = captured.ItemIds;
             // An unavailable editor/timeline is not an empty timeline. Otherwise a
@@ -377,6 +388,7 @@ namespace YMM4McpPlugin
                 CreatedAt = DateTime.UtcNow.ToString("o"),
                 Reason = reason,
                 ProjectPath = projectPath,
+                TimelineId = captured.TimelineId,
                 BackupPath = backupPath,
                 BackupSha256 = backupSha256,
                 ItemIds = itemIds
@@ -420,6 +432,7 @@ namespace YMM4McpPlugin
                 reason = record.Reason,
                 item_count = record.ItemIds.Count,
                 project_path = record.ProjectPath,
+                timeline_id = record.TimelineId,
                 backup_path = record.BackupPath,
                 backup_sha256 = record.BackupSha256,
                 backup_warning = backupWarning,
@@ -495,6 +508,10 @@ namespace YMM4McpPlugin
                 if (vm == null) return Failure("NO_MAIN_VIEW_MODEL", "VM失敗");
                 var tvm = GetPropObj(vm, "ActiveTimelineViewModel");
                 if (tvm == null) return Failure("NO_TIMELINE", "TVM失敗");
+                var timeline = GetTimelineModel(tvm);
+                var timelineError = EditCheckpointSafety.ItemRollbackTimelineError(record.TimelineId, GetTimelineId(timeline));
+                if (timelineError != null)
+                    return Failure(timelineError, "チェックポイントを作成したタイムラインを確認できません");
                 var rawItems = GetPropEnum(tvm, "Items");
                 if (rawItems == null) return Failure("ITEMS_UNAVAILABLE", "Items失敗");
                 var currentIds = new List<string>();
@@ -531,7 +548,9 @@ namespace YMM4McpPlugin
                             : "Some snapshot items are gone and cannot be recreated. Open backup_path for a full restore if one exists."
                     };
                 }
-                var deleted = TryRemoveTimelineItems(tvm, toRemove);
+                if (!IsCurrentTimeline(vm, tvm, record.TimelineId!))
+                    return Failure("CHECKPOINT_TIMELINE_MISMATCH", "チェックポイント作成時と現在のタイムラインが異なります");
+                var deleted = TryRemoveTimelineItems(tvm, toRemove, expectedTimeline: timeline);
                 if (!deleted.ok) return deleted.payload;
                 return new
                 {
@@ -688,6 +707,7 @@ namespace YMM4McpPlugin
             reason = record.Reason,
             item_count = record.ItemIds.Count,
             project_path = record.ProjectPath,
+            timeline_id = record.TimelineId,
             backup_path = record.BackupPath,
             backup_sha256 = record.BackupSha256,
             item_ids = includeItems ? record.ItemIds.ToArray() : null
@@ -722,6 +742,7 @@ namespace YMM4McpPlugin
             public string CreatedAt { get; set; } = "";
             public string Reason { get; set; } = "";
             public string? ProjectPath { get; set; }
+            public string? TimelineId { get; set; }
             public string? BackupPath { get; set; }
             public string? BackupSha256 { get; set; }
             public List<string> ItemIds { get; set; } = new();
@@ -732,6 +753,7 @@ namespace YMM4McpPlugin
                 CreatedAt = CreatedAt,
                 Reason = Reason,
                 ProjectPath = ProjectPath,
+                TimelineId = TimelineId,
                 BackupPath = BackupPath,
                 BackupSha256 = BackupSha256,
                 ItemIds = ItemIds.ToList()
