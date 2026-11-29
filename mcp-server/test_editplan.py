@@ -369,6 +369,20 @@ class EditPlanDispatchTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(get.await_count, 2)
         post.assert_not_awaited()
 
+    async def test_reviewed_plan_cannot_be_applied_to_an_identical_different_timeline(self):
+        first = {"items": [], "count": 0, "timeline_id": "timeline:" + "a" * 32}
+        second = {**first, "timeline_id": "timeline:" + "b" * 32}
+        with patch.object(server, "ymm4_get", AsyncMock(side_effect=[
+                {"characters": []}, first, {"bindings": []},
+                {"characters": []}, second, {"bindings": []}, second, second,
+        ])), patch.object(server, "ymm4_post", new_callable=AsyncMock) as post:
+            reviewed = await server.dispatch({"action": "plan_edit", **one_text_plan()})
+            result = await server.dispatch({"action": "apply_edit", **one_text_plan(),
+                                            "expected_snapshot_hash": reviewed["snapshot_hash"]})
+        self.assertEqual(result["error_code"], "SNAPSHOT_HASH_MISMATCH")
+        self.assertNotEqual(result["expected_snapshot_hash"], result["actual_snapshot_hash"])
+        post.assert_not_awaited()
+
     async def test_reviewed_snapshot_is_rechecked_after_media_and_project_validation(self):
         initial_hash = editplan.snapshot_hash([])
         changed = [video_item()]
@@ -431,7 +445,8 @@ class EditPlanDispatchTests(unittest.IsolatedAsyncioTestCase):
                             **expected, "success": True})) as post,
                     ):
                         result = await server.dispatch({"action": action, **one_video_plan(),
-                                                        "expected_snapshot_hash": editplan.snapshot_hash([])})
+                                                        "expected_snapshot_hash": editplan.snapshot_hash(
+                                                            [], timeline_id=initial["timeline_id"])})
                     post.assert_not_awaited()
                     self.assertEqual(result["error_code"], code)
                     self.assertFalse(result["rolled_back"])
@@ -720,6 +735,41 @@ class EditPlanDispatchTests(unittest.IsolatedAsyncioTestCase):
                 result = await server.dispatch({"action": "apply_edit", **one_video_plan()})
                 self.assertEqual(result["error_code"], "SOURCE_CHECK_UNAVAILABLE")
                 post.assert_not_awaited()
+
+    async def test_wrong_add_placement_stops_before_more_edits_or_bindings(self):
+        args = one_text_plan()
+        args["plan"]["scenes"][0]["items"].append({
+            "id": "next", "type": "text", "text": "next", "frame": 20, "layer": 1, "length": 10})
+        planned = {"item_id": "native:caption", "revision": "r1", "type": "TextItem",
+                   "frame": 0, "layer": 1, "length": 10, "text": "hello"}
+        for field, unexpected in (("frame", 5), ("layer", 2), ("length", 12),
+                                  ("verified", False), ("layer", None)):
+            with self.subTest(field=field):
+                changed = {**planned, field: unexpected}
+                if unexpected is None:
+                    del changed[field]
+                    changed["verified"] = True
+                following = {**planned, "item_id": "native:next", "frame": 20, "text": "next"}
+                current = []
+
+                async def reply(path, body, **kwargs):
+                    if path == "/items/text":
+                        current.append(changed if not current else following)
+                        return {"success": True, **current[-1]}
+                    return {"success": True}
+
+                get, post = self._patches(current, [], reply)
+                with get, post as posted:
+                    result = await server.dispatch({"action": "apply_edit", **args})
+                self.assertEqual(result["error_code"], "EDIT_ADD_PLACEMENT_UNVERIFIED")
+                self.assertEqual(result["placement"]["fields"], [field])
+                self.assertEqual(result["details"][0]["item_id"], "native:caption")
+                self.assertTrue(result["outcome_unknown"])
+                posted.assert_awaited_once()
+                path, payload = posted.await_args.args
+                self.assertEqual(path, "/items/text")
+                self.assertEqual({key: payload[key] for key in ("frame", "layer", "length", "text")},
+                                 {"frame": 0, "layer": 1, "length": 10, "text": "hello"})
 
     async def test_media_receipt_accepts_the_same_windows_path(self):
         with patch.object(server, "ymm4_get", AsyncMock(side_effect=[

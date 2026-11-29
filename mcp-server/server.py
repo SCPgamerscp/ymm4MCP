@@ -1898,6 +1898,7 @@ async def run_edit_plan(args: dict, dry_run: bool) -> dict:
         return {"success": False, "error_code": "ITEMS_UNAVAILABLE",
                 "error": "タイムラインの状態を取得できません。編集せず停止しました"}
     current_snapshot_hash = editplan.snapshot_hash(items)
+    current_snapshot_hash = editplan.bind_snapshot_hash(current_snapshot_hash, snapshot.get("timeline_id"))
     if expected_snapshot is not None and expected_snapshot != current_snapshot_hash:
         return {"success": False, "error_code": "SNAPSHOT_HASH_MISMATCH",
                 "expected_snapshot_hash": expected_snapshot, "actual_snapshot_hash": current_snapshot_hash,
@@ -1988,7 +1989,8 @@ async def run_edit_plan(args: dict, dry_run: bool) -> dict:
     if expected_snapshot is not None and any(op["op"] == "add" for op in preview["ops"]):
         # Binding, media and project lookups may have taken long enough for
         # the reviewed timeline to change since the first inventory read.
-        conflict = await quality_guard.verify_snapshot(ymm4_get, items, initial_inventory=snapshot)
+        conflict = await quality_guard.verify_snapshot(
+            ymm4_get, items, initial_inventory=snapshot, hash_timeline=True)
         if conflict is not None:
             if conflict["error_code"] == "SNAPSHOT_CONFLICT":
                 conflict["error_code"] = "SNAPSHOT_HASH_MISMATCH"
@@ -2070,6 +2072,27 @@ async def run_edit_plan(args: dict, dry_run: bool) -> dict:
             scene_details.append({"id": op["id"], "op": "add", "item_id": item_id,
                                   "revision": res.get("revision"), "kind": op["kind"],
                                   "scene_id": scene_id, "result": res})
+            mismatches = [field for field in ("frame", "layer", "length")
+                          if field in payload and (field in res or "verified" in res) and
+                          (type(res.get(field)) is not int or res[field] != payload[field])]
+            if res.get("verified", True) is not True:
+                mismatches.append("verified")
+            if mismatches:
+                # A new item may exist, but this response cannot confirm that
+                # it fulfills the plan. Leave the current scene for inspection.
+                return {
+                    "success": False, "error_code": "EDIT_ADD_PLACEMENT_UNVERIFIED",
+                    "error": "追加結果の配置を確認できません。後続の編集やバインディング保存をせず停止しました",
+                    "failed_id": op["id"], "failed_index": op_index, "failed_scene": scene_id,
+                    "added": added, "details": details + scene_details,
+                    "committed_scenes": committed, "rolled_back": False,
+                    "outcome_unknown": True, "atomic_scenes": atomic,
+                    "scenes": [*scene_reports, {"id": scene_id, "status": "partial",
+                                               "added": scene_added, "failed_id": op["id"]}],
+                    "placement": {"fields": mismatches, "requested": {
+                        field: payload[field] for field in mismatches if field in payload},
+                        "observed": {field: res.get(field) for field in mismatches}},
+                }
             scene_bindings.append({"id": op["id"], "item_id": item_id, "revision": res.get("revision")})
             try:
                 length = integer(res.get("length"), "actual length", 1)
