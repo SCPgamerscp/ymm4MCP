@@ -36,6 +36,7 @@ class FakeYmm4:
         self.corrupt_other_on_remove = None
         self.corrupt_unrelated_on_remove = None
         self.item_length = 100
+        self.item_start = 80
         self.item_type = "ImageItem"
         self.item_count = 1
         self.timeline_id = TIMELINE_ID
@@ -54,7 +55,7 @@ class FakeYmm4:
             if request.url.path == "/api/items":
                 return httpx.Response(200, json={"timeline_id": self.timeline_id, "items": [
                     {"item_id": ITEM_ID,
-                     "length": self.item_length, "type": self.item_type,
+                     "frame": self.item_start, "length": self.item_length, "type": self.item_type,
                      "revision": f"r{self.revision}"}
                     for _ in range(self.item_count)]})
             prop = request.url.params.get("prop")
@@ -422,6 +423,21 @@ class LiveProbeProtocolTests(unittest.TestCase):
         fake.frames["Opacity"].append({"at": 24, "value": None})
         probe(fake)
         self.assertEqual(fake.frames["Opacity"][-1], {"at": 24, "value": None})
+
+    def test_wrong_absolute_frame_on_unrelated_property_stops_before_writes(self):
+        for wrong in (-1, 80, 103, 2_147_483_648):
+            with self.subTest(wrong=wrong):
+                fake = FakeYmm4()
+                fake.frames["Opacity"].append({"at": 24, "value": None, "absolute_frame": wrong})
+                with self.assertRaisesRegex(ProbeError, "Malformed animation inventory"):
+                    probe(fake)
+                self.assertEqual(fake.posts, [])
+
+    def test_absolute_frame_matches_nonzero_item_start(self):
+        fake = FakeYmm4()
+        fake.frames["Opacity"].append({"at": 24, "value": None, "absolute_frame": 104})
+        probe(fake)
+        self.assertEqual(fake.frames["Opacity"][-1]["absolute_frame"], 104)
 
     def test_unrelated_edit_during_initial_preflight_aborts_before_any_write(self):
         fake = FakeYmm4()

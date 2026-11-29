@@ -25,6 +25,7 @@ class FakeYmm4:
         self.persistent = True
         self.item_id = "native:test"
         self.length = 100
+        self.item_start = 80
         self.item_revision = "r1"
         self.animation_item_id = self.item_id
         self.timeline_metadata = {}
@@ -43,7 +44,8 @@ class FakeYmm4:
         if request.url.path == "/api/items":
             return httpx.Response(200, json={"items": [{"item_id": self.item_id,
                 "identity_persistent": self.persistent,
-                "length": self.length, "revision": self.item_revision, "type": "ImageItem"}],
+                "frame": self.item_start, "length": self.length,
+                "revision": self.item_revision, "type": "ImageItem"}],
                 **self.timeline_metadata})
         if request.url.path == "/api/items/keyframes":
             prop = request.url.params.get("prop")
@@ -149,6 +151,27 @@ class KeyframePersistenceTests(unittest.TestCase):
                 self.fake.animation_item_id = returned_id
                 with self.assertRaisesRegex(ProbeError, "Keyframe readback did not identify the requested item"):
                     verify(self.client, BASE, HEADERS, self.snapshot)
+
+    def test_capture_rejects_an_absolute_frame_from_the_wrong_item_position(self):
+        self.fake.frames["Zoom"][-1]["absolute_frame"] = 24
+        with self.assertRaisesRegex(ProbeError, "Malformed animation inventory"):
+            self.capture()
+        self.assertFalse(self.snapshot.exists())
+
+    def test_verify_rejects_item_moved_since_capture_with_unchanged_relative_frames(self):
+        self.capture()
+        self.save()
+        self.fake.item_start += 1
+        with self.assertRaisesRegex(ProbeError, "Image start frame differs"):
+            verify(self.client, BASE, HEADERS, self.snapshot)
+
+    def test_legacy_capture_without_item_start_frame_still_verifies(self):
+        self.capture()
+        data = json.loads(self.snapshot.read_text())
+        data.pop("item_start_frame")
+        self.snapshot.write_text(json.dumps(data))
+        self.save()
+        verify(self.client, BASE, HEADERS, self.snapshot)
 
     def test_verify_rejects_missing_live_timeline_after_capture(self):
         self.fake.timeline_metadata = {"timeline_id": BEFORE_TIMELINE}
