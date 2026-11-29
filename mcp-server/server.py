@@ -1654,8 +1654,13 @@ async def add_script(args: dict, *, expected_snapshot: str | None = None,
     if use_project_fps:
         plan_script({**args, "dry_run": True})  # Validate before accessing the host.
         project = await ymm4_get("/project")
-        fps = project.get("fps") if isinstance(project, dict) and project.get("success") is True else None
-        if isinstance(fps, bool) or not isinstance(fps, int) or not 1 <= fps <= 240:
+        if (not isinstance(project, dict) or project.get("success") is not True or
+                "error" in project or "error_code" in project or
+                project.get("outcome_unknown", False) is not False):
+            fps = None
+        else:
+            fps = project.get("fps")
+        if type(fps) is not int or not 1 <= fps <= 240:
             return {"success": False, "error_code": "PROJECT_FPS_UNAVAILABLE",
                     "error": "プロジェクトのFPSを確認できません。編集前に設定を確認してください", "details": project}
         plan = plan_script({**args, "fps": fps, "dry_run": True})
@@ -1765,8 +1770,9 @@ async def add_script(args: dict, *, expected_snapshot: str | None = None,
         snapshot = await ymm4_get("/items")
     except (httpx.HTTPError, json.JSONDecodeError, UnicodeDecodeError) as exc:
         snapshot = {"error": str(exc)}
-    if quality_guard.timeline_inventory_error(snapshot) is not None or (
-            timeline_id is not None and snapshot.get("timeline_id") != timeline_id):
+    if (quality_guard.timeline_inventory_error(snapshot) is not None or
+            snapshot.get("outcome_unknown", False) is not False or
+            (timeline_id is not None and snapshot.get("timeline_id") != timeline_id)):
         return {"success": False, "error_code": "SCRIPT_VERIFY_FAILED",
                 "error": "追加後のタイムラインを確認できません。itemsを確認してから再実行してください",
                 "added": len(results), "details": results, "verification": snapshot,

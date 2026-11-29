@@ -86,6 +86,42 @@ class ScriptSnapshotTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(result["outcome_unknown"])
         post.assert_awaited_once()
 
+    async def test_write_is_not_verified_by_an_indeterminate_timeline_readback(self):
+        original = {"items": [], "count": 0, "timeline_id": "timeline:" + "a" * 32}
+        added = {"success": True, "item_id": "native:one", "revision": "r1",
+                 "frame": 0, "layer": 0, "length": 10}
+        for flag in (True, None, 0):
+            readback = {**original, "success": True, "items": [added], "count": 1,
+                        "outcome_unknown": flag}
+            with (self.subTest(flag=flag), patch.object(server, "ymm4_get", AsyncMock(side_effect=[
+                    {"characters": [{"name": "A"}]}, original, readback,
+            ])), patch.object(server, "ymm4_post", AsyncMock(return_value=added)) as post):
+                result = await server.dispatch({
+                    "action": "add_script", "append_after_existing": True,
+                    "lines": [{"text": "hello", "character": "A"}],
+                })
+            self.assertEqual(result.get("error_code"), "SCRIPT_VERIFY_FAILED")
+            self.assertIs(result["outcome_unknown"], True)
+            self.assertEqual(result["added"], 1)
+            self.assertNotIn("verified", result)
+            post.assert_awaited_once()
+
+    async def test_indeterminate_project_fps_cannot_authorize_script_synthesis(self):
+        project = {"success": True, "fps": 30}
+        for marker in ({"outcome_unknown": True}, {"outcome_unknown": 0}, {"error_code": "UNAVAILABLE"}):
+            with (self.subTest(marker=marker),
+                  patch.object(server, "ymm4_get", AsyncMock(side_effect=[
+                      {**project, **marker}, {"characters": [{"name": "A"}]}, {"items": []},
+                  ])) as get,
+                  patch.object(server, "ymm4_post", new_callable=AsyncMock) as post):
+                result = await server.dispatch({
+                    "action": "add_script", "use_project_fps": True,
+                    "lines": [{"text": "hello", "character": "A"}],
+                })
+            self.assertEqual(result.get("error_code"), "PROJECT_FPS_UNAVAILABLE")
+            get.assert_awaited_once_with("/project")
+            post.assert_not_awaited()
+
     async def test_append_verifies_readback_on_the_pinned_timeline(self):
         original = {"items": [], "count": 0, "timeline_id": "timeline:" + "a" * 32}
         added = {"success": True, "item_id": "native:one", "revision": "r1",
