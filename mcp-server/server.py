@@ -623,9 +623,11 @@ async def create_from_template(args: dict) -> dict:
             "destination_path": destination, "verified": True}
 
 
-def _bgm_volume_baseline(state: dict, bgm: dict) -> tuple[float | None, dict | None]:
+def _bgm_volume_baseline(state: dict, bgm: dict, timeline_id: str | None) -> tuple[float | None, dict | None]:
     if (not isinstance(state, dict) or state.get("success") is not True or
             "error" in state or "error_code" in state or
+            state.get("outcome_unknown", False) is not False or
+            ("timeline_id" in state and state["timeline_id"] != timeline_id) or
             state.get("revision") != bgm["revision"]):
         return None, {"error_code": "BGM_KEYFRAMES_UNAVAILABLE", "details": state}
     if ("item_id" in state and state["item_id"] != bgm["item_id"]) or any(
@@ -769,7 +771,7 @@ async def run_bgm_ducking(args: dict) -> dict:
                 "expected_snapshot_hash": expected_snapshot, "actual_snapshot_hash": snapshot_hash,
                 "applied": []}
     key_path = f"/items/keyframes?item_id={quote(item_id, safe='')}&prop=Volume"
-    baseline, error = _bgm_volume_baseline(await ymm4_get(key_path), bgm)
+    baseline, error = _bgm_volume_baseline(await ymm4_get(key_path), bgm, timeline_id)
     if error is not None:
         return {"success": False, **error}
     if expected_baseline is not None and baseline != expected_baseline:
@@ -843,7 +845,7 @@ async def run_bgm_ducking(args: dict) -> dict:
     except Exception as exc:
         return {"success": False, "error_code": "BGM_DUCKING_VOLUME_UNAVAILABLE",
                 "error": str(exc), "backup_path": backup, "applied": []}
-    current_baseline, error = _bgm_volume_baseline(current_state, bgm)
+    current_baseline, error = _bgm_volume_baseline(current_state, bgm, timeline_id)
     if error is not None:
         code = ("BGM_DUCKING_VOLUME_CONFLICT" if error["error_code"] == "BGM_HAS_EXISTING_KEYFRAMES"
                 else "BGM_DUCKING_VOLUME_UNAVAILABLE")
@@ -920,9 +922,10 @@ async def run_bgm_ducking(args: dict) -> dict:
                 "outcome_unknown": True}
     if not ducking.verify_keyframes(checked, revision, points, baseline,
                                     expected_item_id=item_id,
-                                    expected_start_frame=bgm.get("frame")):
+                                    expected_start_frame=bgm.get("frame"),
+                                    expected_timeline_id=timeline_id):
         return {"success": False, "error_code": "BGM_DUCKING_VERIFY_FAILED",
-                "applied": applied, "backup_path": backup, "details": checked}
+                "applied": applied, "backup_path": backup, "details": checked, "outcome_unknown": True}
     return {**result, "dry_run": False, "applied": applied, "backup_path": backup, "verified": True}
 
 

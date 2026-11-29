@@ -127,8 +127,9 @@ def verify_mutation_point(keyframes: list, point: dict) -> bool:
 
 def verify_keyframes(report: dict, revision: str, points: list[dict], base_volume: float,
                      *, expected_item_id: str | None = None,
-                     expected_start_frame: int | None = None) -> bool:
-    """Verify the complete curve and, when provided, the host item identity."""
+                     expected_start_frame: int | None = None,
+                     expected_timeline_id: str | None = None) -> bool:
+    """Verify the complete curve and any supplied item and timeline identities."""
     if (expected_item_id is not None and
             (not valid_identifier(expected_item_id) or
              not isinstance(report, dict) or report.get("item_id") != expected_item_id)):
@@ -139,6 +140,8 @@ def verify_keyframes(report: dict, revision: str, points: list[dict], base_volum
     if (not valid_identifier(revision, max_length=256) or
             not isinstance(report, dict) or report.get("success") is not True or
             "error" in report or "error_code" in report or
+            report.get("outcome_unknown", False) is not False or
+            (expected_timeline_id is not None and report.get("timeline_id") != expected_timeline_id) or
             report.get("revision") != revision or not isinstance(report.get("animations"), list) or
             len(report["animations"]) > 256):
         return False

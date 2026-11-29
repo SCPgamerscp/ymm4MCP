@@ -18,7 +18,7 @@ BACKUP = {"success": True, "backup_path": "C:/backup/cp.ymmp", "project_path": "
 
 def readback(item_id="bgm:1"):
     points = ducking.plan(BGM, [VOICE], 100.0)
-    report = {"success": True, "revision": "r5", "animations": [
+    report = {"success": True, "revision": "r5", "timeline_id": ITEMS["timeline_id"], "animations": [
         {"prop": "Volume", "keyframes": [{"at": 0, "value": 100.0, "absolute_frame": 0}, *[{**point, "absolute_frame": point["at"]} for point in points]]}]}
     if item_id is not None:
         report["item_id"] = item_id
@@ -78,6 +78,14 @@ class ReadbackItemIdentityTests(unittest.TestCase):
 
 
 class DuckingHostIdentityTests(unittest.IsolatedAsyncioTestCase):
+    async def test_baseline_from_another_timeline_does_not_produce_a_plan(self):
+        wrong = {**KEYS, "timeline_id": "timeline:" + "b" * 32}
+        with (patch.object(server, "ymm4_get", AsyncMock(side_effect=[ITEMS, wrong])),
+              patch.object(server, "ymm4_post", new_callable=AsyncMock) as post):
+            result = await server.dispatch({"action": "duck_bgm", "bgm_item_id": "bgm:1"})
+        self.assertEqual(result["error_code"], "BGM_KEYFRAMES_UNAVAILABLE")
+        post.assert_not_awaited()
+
     async def test_oversized_snapshot_fails_before_keyframe_query(self):
         items = {"items": [BGM, VOICE] + [
             {"item_id": f"text:{i}", "type": "TextItem"} for i in range(9999)]}
@@ -279,6 +287,21 @@ class DuckingHostIdentityTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result["error_code"], "BGM_DUCKING_VERIFY_FAILED")
         self.assertNotIn("verified", result)
         self.assertEqual(len(calls), 5)
+
+    async def test_wrong_or_missing_final_timeline_never_certifies_success(self):
+        replies = [{"success": True, "revision": f"r{i}"} for i in range(2, 6)]
+        for timeline_id in ("timeline:" + "b" * 32, None):
+            with self.subTest(timeline_id=timeline_id):
+                receipt = readback()
+                if timeline_id is None:
+                    receipt.pop("timeline_id")
+                else:
+                    receipt["timeline_id"] = timeline_id
+                result, calls = await self._apply(replies, final_readback=receipt)
+                self.assertEqual(result["error_code"], "BGM_DUCKING_VERIFY_FAILED")
+                self.assertTrue(result["outcome_unknown"])
+                self.assertNotIn("verified", result)
+                self.assertEqual(len(calls), 5)
 
     async def test_missing_item_final_readback_never_certifies_success(self):
         replies = [{"success": True, "revision": f"r{i}"} for i in range(2, 6)]

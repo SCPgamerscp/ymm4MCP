@@ -32,6 +32,9 @@ namespace YMM4McpPlugin
             string prop = req.QueryString["prop"] ?? "";
             return Application.Current.Dispatcher.Invoke(() =>
             {
+                var vm = GetMainViewModel();
+                var tvm = vm == null ? null : GetPropObj(vm, "ActiveTimelineViewModel");
+                var timelineId = tvm == null ? null : GetTimelineId(GetTimelineModel(tvm));
                 var located = LocateTimelineItem(itemId, tf, tl);
                 if (located.error != null) return located.error;
                 var item = located.item!;
@@ -99,6 +102,8 @@ namespace YMM4McpPlugin
                     identity_persistent = identity.persistent,
                     frame = located.frame,
                     layer = located.layer,
+                    timeline_id = vm != null && tvm != null && timelineId != null &&
+                        IsCurrentTimeline(vm, tvm, timelineId) ? timelineId : null,
                     properties = names,
                     inventory_complete = strictInventory,
                     supports_expected_timeline_id = true,

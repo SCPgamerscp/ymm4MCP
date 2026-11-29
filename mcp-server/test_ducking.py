@@ -252,7 +252,8 @@ class DuckingDispatchTests(unittest.IsolatedAsyncioTestCase):
         args = {"action": "duck_bgm", "bgm_item_id": "bgm:1"}
         with patch.object(server, "ymm4_get", AsyncMock(side_effect=[ITEMS, KEYS])):
             preview = await server.dispatch(args)
-        verified = {"success": True, "item_id": "bgm:1", "revision": "r5", "animations": [{"prop": "Volume", "keyframes": [
+        verified = {"success": True, "item_id": "bgm:1", "revision": "r5",
+                    "timeline_id": LIVE_TIMELINE_ID, "animations": [{"prop": "Volume", "keyframes": [
             {"at": 0, "value": 100, "absolute_frame": 0},
             *[{**point, "absolute_frame": point["at"]} for point in planned]]}]}
         gets = [ITEMS, KEYS, {"success": True, "isSaved": True, "projectPath": "C:/Projects/episode.ymmp"}, ITEMS, KEYS, verified]
