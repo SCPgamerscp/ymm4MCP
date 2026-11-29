@@ -1683,6 +1683,8 @@ async def add_script(args: dict, *, expected_snapshot: str | None = None,
         if args.get("use_project_fps"):
             plan["fps_used"] = planning_args["fps"]
         plan["start_frame_used"] = start
+        if snapshot.get("timeline_id") is not None:
+            plan["snapshot_hash"] = snapshot["snapshot_hash"]
     if args.get("dry_run", False) and not check_characters:
         return plan
     characters = await ymm4_get("/characters")

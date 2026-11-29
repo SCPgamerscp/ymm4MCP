@@ -7,6 +7,37 @@ import server
 
 
 class ScriptSnapshotTests(unittest.IsolatedAsyncioTestCase):
+    async def test_append_preview_hash_cannot_be_used_on_a_different_empty_timeline(self):
+        original = {"items": [], "count": 0, "timeline_id": "timeline:" + "a" * 32}
+        switched = {**original, "timeline_id": "timeline:" + "b" * 32}
+        args = {"action": "add_script", "append_after_existing": True,
+                "lines": [{"text": "hello", "character": "A"}]}
+        with patch.object(server, "ymm4_get", AsyncMock(side_effect=[original, switched])) as get, \
+             patch.object(server, "ymm4_post", new_callable=AsyncMock) as post:
+            preview = await server.dispatch({**args, "dry_run": True})
+            self.assertNotEqual(preview["snapshot_hash"], editplan.snapshot_hash([]))
+            result = await server.dispatch({**args, "expected_snapshot_hash": preview["snapshot_hash"]})
+        self.assertEqual(result["error_code"], "SNAPSHOT_CONFLICT")
+        self.assertEqual(get.await_args_list, [call("/items"), call("/items")])
+        post.assert_not_awaited()
+
+    async def test_preview_upgrades_legacy_hash_and_the_reviewed_timeline_can_apply(self):
+        original = {"items": [], "count": 0, "timeline_id": "timeline:" + "a" * 32}
+        added = {"success": True, "item_id": "native:one", "revision": "r1",
+                 "frame": 0, "layer": 0, "length": 10}
+        args = {"action": "add_script", "lines": [{"text": "hello", "character": "A"}]}
+        legacy = editplan.snapshot_hash([])
+        with patch.object(server, "ymm4_get", AsyncMock(side_effect=[
+                original, original, {"characters": [{"name": "A"}]}, original,
+                {**original, "count": 1, "items": [added]},
+        ])), patch.object(server, "ymm4_post", AsyncMock(return_value=added)) as post:
+            preview = await server.dispatch({**args, "dry_run": True, "expected_snapshot_hash": legacy})
+            self.assertNotEqual(preview["snapshot_hash"], legacy)
+            result = await server.dispatch({**args, "expected_snapshot_hash": preview["snapshot_hash"]})
+        self.assertTrue(result["verified"])
+        post.assert_awaited_once()
+        self.assertEqual(post.await_args.args[1]["expected_timeline_id"], original["timeline_id"])
+
     async def test_reviewed_script_stops_when_the_live_timeline_changes_during_preflight(self):
         original = {"items": [], "count": 0, "timeline_id": "timeline:" + "a" * 32}
         changed = {**original, "timeline_id": "timeline:" + "b" * 32}
@@ -129,6 +160,7 @@ class ScriptSnapshotTests(unittest.IsolatedAsyncioTestCase):
             for inventory, code in (
                 ({"items": [], "count": 1}, "ITEMS_INVENTORY_INCOMPLETE"),
                 ({"items": [], "error_code": "ITEMS_UNAVAILABLE"}, "ITEMS_UNAVAILABLE"),
+                ({"items": [], "count": 0, "outcome_unknown": True}, "ITEMS_UNAVAILABLE"),
                 ({"items": [{"layer": "0", "frame": 10, "length": 20}]}, "ITEMS_UNAVAILABLE"),
             ):
                 with self.subTest(dry_run=dry_run, inventory=inventory):

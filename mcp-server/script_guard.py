@@ -1,4 +1,5 @@
 """Optional optimistic snapshot check for script placement."""
+import hashlib
 import re
 
 import editplan
@@ -15,6 +16,8 @@ async def read_snapshot(get, expected=None, *, expected_timeline_id=None):
     failure = quality_guard.timeline_inventory_error(snapshot)
     if failure is not None:
         return None, failure
+    if snapshot.get("outcome_unknown", False) is not False:
+        return None, {"success": False, "error_code": "ITEMS_UNAVAILABLE", "details": snapshot}
     timeline_id = snapshot.get("timeline_id")
     if (expected_timeline_id is not None or "timeline_id" in snapshot) and (
             not isinstance(timeline_id, str) or re.fullmatch(r"timeline:[0-9a-f]{32}", timeline_id) is None):
@@ -23,15 +26,20 @@ async def read_snapshot(get, expected=None, *, expected_timeline_id=None):
     if expected_timeline_id is not None and timeline_id != expected_timeline_id:
         return None, {"success": False, "error_code": "TIMELINE_CHANGED",
                       "error": "確認中にタイムラインが変更されたため編集前に停止しました", "added": 0}
-    if expected is not None:
+    if expected is not None or timeline_id is not None:
         try:
-            actual = editplan.snapshot_hash(snapshot["items"])
+            items_hash = editplan.snapshot_hash(snapshot["items"])
         except Exception as exc:
             return None, {"success": False, "error_code": "SNAPSHOT_VERIFY_UNKNOWN", "error": str(exc)}
-        if expected != actual:
+        actual = (hashlib.sha256(f"{timeline_id}:{items_hash}".encode("ascii")).hexdigest()
+                  if timeline_id is not None else items_hash)
+        # Older clients can still pass an items-only digest. Newly issued
+        # preview digests also identify the live timeline when one is known.
+        if expected is not None and expected not in (actual, items_hash):
             return None, {"success": False, "error_code": "SNAPSHOT_CONFLICT",
                           "expected_snapshot_hash": expected, "actual_snapshot_hash": actual,
                           "added": 0}
+        snapshot = {**snapshot, "snapshot_hash": actual}
     return snapshot, None
 
 
@@ -62,5 +70,5 @@ async def apply(args, get, add_script):
                 "error": "Script host returned a malformed or contradictory result"}
     # A failed dry run must not be decorated with a trusted snapshot marker.
     if result["success"] is True and args.get("dry_run"):
-        return {**result, "snapshot_hash": expected}
+        return {**result, "snapshot_hash": snapshot["snapshot_hash"]}
     return result
