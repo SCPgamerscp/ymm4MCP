@@ -536,13 +536,17 @@ def diff_plan(plan, current_items=None, bindings=None, character_names=None):
                     if isinstance(current, dict) and isinstance(current.get("item_id"), str)
                     and current["item_id"] not in reserved]
     by_frame = {}
+    by_length = {}
     for current, fingerprint in fingerprints:
         frame = current.get("frame")
         if type(frame) is int:
             by_frame.setdefault(frame, []).append((current, fingerprint))
+        length = current.get("length")
+        if type(length) is int:
+            by_length.setdefault(length, []).append((current, fingerprint))
     # Protect exact-placement candidates from earlier content-only reuse.
     # Keep all candidates for an ambiguous slot so it remains a conflict.
-    positioned = {}
+    constrained = {}
     for item in desired:
         bound = mapped.get(item["id"], {})
         if item["frame_source"] != "explicit" or bound.get("item_id") in current_by_id:
@@ -551,8 +555,21 @@ def diff_plan(plan, current_items=None, bindings=None, character_names=None):
         candidates = [current for current, fingerprint in by_frame.get(item["frame"], ())
                       if fingerprint == wanted and not _placement_mismatches(item, current)]
         if candidates:
-            positioned[item["id"]] = candidates
-    positioned_ids = {current["item_id"] for candidates in positioned.values() for current in candidates}
+            constrained[item["id"]] = candidates
+    positioned_ids = {current["item_id"] for candidates in constrained.values() for current in candidates}
+    # A specified length is a constraint even when placement is sequential.
+    # Exclude the candidates already protected by an explicit frame.
+    for item in desired:
+        bound = mapped.get(item["id"], {})
+        if (item["frame_source"] == "explicit" or item["length_source"] != "explicit"
+                or bound.get("item_id") in current_by_id):
+            continue
+        wanted = desired_fingerprint(item)
+        candidates = [current for current, fingerprint in by_length.get(item["length"], ())
+                      if fingerprint == wanted and current["item_id"] not in positioned_ids]
+        if candidates:
+            constrained[item["id"]] = candidates
+    constrained_ids = {current["item_id"] for candidates in constrained.values() for current in candidates}
     claimed = set()
     ops = []
     warnings = []
@@ -597,10 +614,10 @@ def diff_plan(plan, current_items=None, bindings=None, character_names=None):
                                  "candidate_item_ids": uncertain[:20],
                                  "message": "同じレイヤーとセリフの既存音声でキャラ名を確認できません"})
                 continue
-        fixed_candidates = positioned.get(item["id"])
+        fixed_candidates = constrained.get(item["id"])
         matches = fixed_candidates if fixed_candidates is not None else [
             current for current, fingerprint in fingerprints
-            if current["item_id"] not in claimed and current["item_id"] not in positioned_ids
+            if current["item_id"] not in claimed and current["item_id"] not in constrained_ids
             and fingerprint == wanted]
         if fixed_candidates is not None or len(matches) > 1:
             # Explicit coordinates or length can distinguish repeated clips.

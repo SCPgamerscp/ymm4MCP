@@ -345,6 +345,35 @@ class DiffAndReplayTests(unittest.TestCase):
         self.assertEqual([(warning["id"], warning["candidate_item_ids"]) for warning in conflicts],
                          [("later-clip", ["native:one", "native:two"])])
 
+    def test_unspecified_length_cannot_hide_an_ambiguous_length_match(self):
+        request = one_video_plan()
+        planned = request["plan"]["scenes"][0]["items"]
+        planned[0].pop("frame")
+        planned.append({**planned[0], "id": "specified-length"})
+        planned[0].pop("length")
+        existing = [video_item("native:one", frame=20), video_item("native:two", frame=40)]
+
+        preview = editplan.diff_plan(editplan.parse_plan(request), existing)
+
+        conflicts = [warning for warning in preview["warnings"]
+                     if warning["code"] == "CONTENT_STATE_CONFLICT"]
+        self.assertFalse(preview["passed"])
+        self.assertEqual([(warning["id"], warning["candidate_item_ids"]) for warning in conflicts],
+                         [("specified-length", ["native:one", "native:two"])])
+
+    def test_specified_frame_has_priority_over_length_only_match(self):
+        request = one_video_plan()
+        planned = request["plan"]["scenes"][0]["items"]
+        planned[0].pop("frame")
+        planned.append({**planned[0], "id": "positioned", "frame": 20})
+        existing = [video_item("native:positioned", frame=20), video_item("native:spare")]
+
+        preview = editplan.diff_plan(editplan.parse_plan(request), existing)
+
+        self.assertTrue(preview["passed"], preview)
+        self.assertEqual([(op["id"], op["item_id"]) for op in preview["ops"]],
+                         [("clip", "native:spare"), ("positioned", "native:positioned")])
+
     def test_added_item_verification_checks_identity_and_revision(self):
         detail = {"id": "caption", "op": "add", "item_id": "native:caption",
                   "result": {"revision": "r1", "frame": 0, "layer": 1, "length": 10}}
@@ -651,6 +680,38 @@ class EditPlanDispatchTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual([(row["id"], row["op"]) for row in operations],
                                  [("clip", "add"), ("later-clip", "keep")])
                 self.assertEqual(operations[1]["item_id"], "native:later")
+
+    async def test_dispatch_reserves_existing_clip_for_later_explicit_length(self):
+        request = one_video_plan()
+        planned = request["plan"]["scenes"][0]["items"]
+        planned[0].pop("frame")
+        planned.append({**planned[0], "id": "specified-length"})
+        planned[0].pop("length")
+        for action in ("plan_edit", "apply_edit", "reconcile_edit"):
+            with self.subTest(action=action):
+                current = [video_item("native:specified", frame=20)]
+
+                async def post(path, body=None, **unused):
+                    self.assertEqual(path, "/items/video")
+                    self.assertEqual(body["frame"], 0)
+                    added = video_item("native:added", frame=0, length=7)
+                    current.append(added)
+                    return {"success": True, **added}
+
+                get, patch_post = self._patches(current, [], post)
+                with get, patch_post as posted:
+                    result = await server.dispatch({"action": action, **request})
+                self.assertTrue(result["success"], result)
+                if action == "plan_edit":
+                    self.assertTrue(result["passed"], result)
+                    operations = result["ops"]
+                    posted.assert_not_awaited()
+                else:
+                    operations = result["details"]
+                    posted.assert_awaited_once()
+                self.assertEqual([(row["id"], row["op"]) for row in operations],
+                                 [("clip", "add"), ("specified-length", "keep")])
+                self.assertEqual(operations[1]["item_id"], "native:specified")
 
     async def test_explicit_overlay_does_not_move_sequential_frame_before_voice_end(self):
         request = {"action": "apply_edit", "plan": {"gap": 0, "scenes": [{
