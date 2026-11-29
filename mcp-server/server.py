@@ -31,12 +31,13 @@ from typing import Any
 from urllib.parse import quote
 import httpx
 from ymm4_connection import connection_settings, advanced_enabled
-from editing import MAX_FRAME, integer, plan_script, validate_timeline, evaluate_qa_gate, combine_qa_reports, finite_number, qa_result_confirmed
+from editing import MAX_FRAME, integer, plan_script, validate_timeline, evaluate_qa_gate, combine_qa_reports, finite_number
 from item_verification import validate_expected_items, verify_items
 from ripple_planning import plan_ripple_delete
 from ripple_verification import verify_ripple_result
 from ripple_evidence import RippleEvidenceStore, project_identity
 from jobs import job_id_ok, is_absolute_media_path, validate_export_request, validate_project_path
+import editing
 import editplan
 import ducking
 import scenes
@@ -1532,6 +1533,9 @@ async def dispatch(args: dict) -> Any:
                 if isinstance(snapshot, dict) and snapshot.get("success") is False:
                     return {**snapshot, "passed": False}
                 return {**inventory_error, "passed": False}
+            if snapshot.get("outcome_unknown", False) is not False:
+                return {"success": False, "passed": False,
+                        "error_code": "ITEMS_UNAVAILABLE", "details": snapshot}
             qa = validate_timeline(snapshot.get("items"), args.get("expected"), args.get("duration"),
                                    args.get("include_gaps", True), args.get("subtitle_layers"),
                                    args.get("subtitle_timing_tolerance_frames", 0))
@@ -1560,7 +1564,7 @@ async def dispatch(args: dict) -> Any:
                 criteria[name] = config
                 report = await (run_visual_qa(config) if name == "visual" else
                                 dispatch({"action": "get_info", "sub_action": task, **config}))
-                if not qa_result_confirmed(report):
+                if not editing.qa_result_confirmed(report):
                     return {"success": False, "passed": False, "error_code": "QA_CHECK_FAILED",
                             "check": name, "details": report}
                 if name == "assets":
@@ -1586,7 +1590,7 @@ async def dispatch(args: dict) -> Any:
                     raise ValueError("decoded_export_check requires path and supported options")
                 criteria["decoded_export"] = config
                 report = await dispatch({"action": "get_info", "sub_action": "decoded_export_qa", **config})
-                if not qa_result_confirmed(report):
+                if not editing.qa_result_confirmed(report):
                     return {"success": False, "passed": False, "error_code": "QA_CHECK_FAILED",
                             "check": "decoded_export", "details": report}
                 checks["decoded_export"] = report
@@ -1771,6 +1775,7 @@ async def add_script(args: dict, *, expected_snapshot: str | None = None,
     except (httpx.HTTPError, json.JSONDecodeError, UnicodeDecodeError) as exc:
         snapshot = {"error": str(exc)}
     if (quality_guard.timeline_inventory_error(snapshot) is not None or
+            snapshot.get("outcome_unknown", False) is not False or
             (timeline_id is not None and snapshot.get("timeline_id") != timeline_id)):
         return {"success": False, "error_code": "SCRIPT_VERIFY_FAILED",
                 "error": "追加後のタイムラインを確認できません。itemsを確認してから再実行してください",

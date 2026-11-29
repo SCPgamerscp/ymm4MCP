@@ -73,7 +73,6 @@ def timeline_inventory_error(snapshot):
     if (not isinstance(snapshot, dict) or
             ("success" in snapshot and snapshot["success"] is not True) or
             "error" in snapshot or "error_code" in snapshot or
-            snapshot.get("outcome_unknown", False) is not False or
             not isinstance(snapshot.get("items"), list)):
         return {"success": False, "error_code": "ITEMS_UNAVAILABLE", "details": snapshot}
     if "count" in snapshot:
@@ -118,6 +117,8 @@ async def verify_snapshot(get, items, *, initial_inventory=None):
             if identity_error is not None:
                 return identity_error
         _validate_observable_fields(current["items"])
+        if current.get("outcome_unknown", False) is not False:
+            return {"success": False, "error_code": "ITEMS_UNAVAILABLE", "details": current}
         actual = editplan.snapshot_hash(current["items"])
     except Exception as exc:
         return {"success": False, "error_code": "SNAPSHOT_VERIFY_UNKNOWN", "error": str(exc)}

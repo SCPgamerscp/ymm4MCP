@@ -16,6 +16,8 @@ async def read_snapshot(get, expected=None, *, expected_timeline_id=None):
     failure = quality_guard.timeline_inventory_error(snapshot)
     if failure is not None:
         return None, failure
+    if snapshot.get("outcome_unknown", False) is not False:
+        return None, {"success": False, "error_code": "ITEMS_UNAVAILABLE", "details": snapshot}
     timeline_id = snapshot.get("timeline_id")
     if (expected_timeline_id is not None or "timeline_id" in snapshot) and (
             not isinstance(timeline_id, str) or re.fullmatch(r"timeline:[0-9a-f]{32}", timeline_id) is None):
