@@ -3,7 +3,9 @@ import json
 import os
 from pathlib import Path
 import tempfile
+from types import SimpleNamespace
 import unittest
+from unittest.mock import patch
 
 import httpx
 
@@ -104,6 +106,20 @@ class KeyframePersistenceTests(unittest.TestCase):
         self.fake.saved = True
         self.fake.timeline_metadata["timeline_id"] = REOPENED_TIMELINE
         with self.assertRaisesRegex(ProbeError, "Project contents did not change"):
+            verify(self.client, BASE, HEADERS, self.snapshot)
+
+    def test_verify_allows_different_path_and_handle_stat_representations(self):
+        self.capture()
+        self.save()
+        real_fstat = os.fstat
+
+        def handle_stat(fd):
+            actual = real_fstat(fd)
+            return SimpleNamespace(st_ino=actual.st_ino + 1, st_dev=actual.st_dev,
+                                   st_mode=actual.st_mode, st_size=actual.st_size,
+                                   st_mtime_ns=actual.st_mtime_ns, st_ctime_ns=actual.st_ctime_ns)
+
+        with patch("check_keyframe_persistence.os.fstat", side_effect=handle_stat):
             verify(self.client, BASE, HEADERS, self.snapshot)
 
     def test_verify_requires_fresh_capture_for_a_snapshot_without_a_saved_file_digest(self):

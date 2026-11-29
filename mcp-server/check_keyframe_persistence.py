@@ -53,11 +53,16 @@ def _project_sha256(path: str, expected: os.stat_result) -> str:
     flags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NONBLOCK", 0)
     try:
         with os.fdopen(os.open(path, flags), "rb") as source:
-            if not _same_project_file(expected, os.fstat(source.fileno())):
+            # Windows can report different device/file identities for a path
+            # and an open handle. Compare each observation with its own baseline.
+            opened = os.fstat(source.fileno())
+            if (not stat.S_ISREG(opened.st_mode) or opened.st_size != expected.st_size
+                    or not _same_project_file(expected, os.stat(path))):
                 raise ProbeError("Project changed while opening it for hashing")
             for block in iter(lambda: source.read(1024 * 1024), b""):
                 digest.update(block)
-            if not _same_project_file(expected, os.fstat(source.fileno())):
+            if (not _same_project_file(opened, os.fstat(source.fileno()))
+                    or not _same_project_file(expected, os.stat(path))):
                 raise ProbeError("Project changed while reading its contents")
     except OSError as exc:
         raise ProbeError("Cannot read the saved project file") from exc
