@@ -1176,16 +1176,15 @@ namespace YMM4McpPlugin
             // keyValuePairs: { "FacePath": "...", etc. }
             return Application.Current.Dispatcher.Invoke(() =>
             {
+                var activeVm = GetMainViewModel();
+                var activeTimeline = activeVm == null ? null : GetPropObj(activeVm, "ActiveTimelineViewModel");
+                bool MatchesTimeline() => expectedTimelineId == null ||
+                    (activeVm != null && activeTimeline != null &&
+                     IsCurrentTimeline(activeVm, activeTimeline, expectedTimelineId));
+                if (!MatchesTimeline())
+                    return Failure("FACE_TIMELINE_CHANGED", "表情の変更対象のタイムラインが切り替わりました");
                 var located = LocateTimelineItem(itemId, tf, tl);
                 if (located.error != null) return located.error;
-                if (expectedTimelineId != null)
-                {
-                    var activeVm = GetMainViewModel();
-                    var activeTimeline = activeVm == null ? null : GetPropObj(activeVm, "ActiveTimelineViewModel");
-                    if (activeVm == null || activeTimeline == null ||
-                        !IsCurrentTimeline(activeVm, activeTimeline, expectedTimelineId))
-                        return Failure("FACE_TIMELINE_CHANGED", "表情の変更対象のタイムラインが切り替わりました");
-                }
                 var targetItem = located.item!;
                 if (!targetItem.GetType().Name.Contains("Face", StringComparison.OrdinalIgnoreCase))
                     return Failure("FACE_ITEM_REQUIRED", "対象はFaceItemではありません");
@@ -1229,6 +1228,9 @@ namespace YMM4McpPlugin
                 }
                 if (results.Count > 0)
                     return (object)new { success = false, changed = false, error_code = "FACE_PARAM_INVALID", results };
+                var guardedModel = expectedTimelineId != null && activeVm != null ? GetMainModel(activeVm) : null;
+                if (!MatchesTimeline())
+                    return Failure("FACE_TIMELINE_CHANGED", "表情の変更対象のタイムラインが切り替わりました");
                 string? facePath = null;
                 bool facePathUnverified = false;
                 foreach (var change in pending)
@@ -1263,17 +1265,21 @@ namespace YMM4McpPlugin
                 if (changed || facePathUnverified)
                 {
                     MarkItemChanged(targetItem);
-                    var vm = GetMainViewModel();
-                    var model = vm == null ? null : GetMainModel(vm);
+                    var vm = expectedTimelineId == null ? GetMainViewModel() : null;
+                    var model = vm == null ? guardedModel : GetMainModel(vm);
                     if (model != null) TryRecordHistory(model);
                 }
-                bool complete = changed && results.Count == pending.Count &&
+                var identity = GetItemIdentity(targetItem).id;
+                var revision = GetItemRevision(targetItem);
+                bool timelineChanged = !MatchesTimeline();
+                bool complete = !timelineChanged && changed && results.Count == pending.Count &&
                     results.All(result => result.EndsWith("=OK", StringComparison.Ordinal));
-                return (object)new { success = complete, changed, item_id = GetItemIdentity(targetItem).id,
-                    revision = GetItemRevision(targetItem), results, face_path = facePath,
-                    error_code = complete ? null : facePathUnverified ? "FACE_PARAM_UNVERIFIED"
+                return (object)new { success = complete, changed, item_id = identity, revision, results,
+                    face_path = facePath, timeline_id = timelineChanged ? null : expectedTimelineId,
+                    error_code = complete ? null : timelineChanged ? "FACE_TIMELINE_CHANGED"
+                        : facePathUnverified ? "FACE_PARAM_UNVERIFIED"
                         : changed ? "FACE_PARAM_PARTIAL" : "FACE_PARAM_UNCHANGED",
-                    outcome_unknown = facePathUnverified || (changed && !complete) };
+                    outcome_unknown = timelineChanged || facePathUnverified || (changed && !complete) };
             });
         }
 

@@ -79,10 +79,25 @@ class ExpressionTests(unittest.IsolatedAsyncioTestCase):
             post.assert_not_awaited()
 
         with patch.object(server, "ymm4_get", AsyncMock(return_value={**ITEMS, "timeline_id": reviewed})), \
-             patch.object(server, "ymm4_post", AsyncMock(return_value=VERIFIED)) as post:
+             patch.object(server, "ymm4_post", AsyncMock(return_value={**VERIFIED, "timeline_id": reviewed})) as post:
             result = await server.dispatch(options)
         self.assertTrue(result["verified"])
         self.assertEqual(post.await_args.args[1]["expected_timeline_id"], reviewed)
+
+    async def test_apply_requires_the_same_timeline_in_the_mutation_readback(self):
+        timeline_id = "timeline:" + "a" * 32
+        items = {**ITEMS, "timeline_id": timeline_id}
+        for receipt in (VERIFIED, {**VERIFIED, "timeline_id": "timeline:" + "b" * 32},
+                        {"success": False, "error_code": "FACE_TIMELINE_CHANGED",
+                         "changed": True, "outcome_unknown": True}):
+            with self.subTest(receipt=receipt), \
+                 patch.object(server, "ymm4_get", AsyncMock(return_value=items)), \
+                 patch.object(server, "ymm4_post", AsyncMock(return_value=receipt)) as post:
+                result = await server.dispatch({**ARGS, "dry_run": False})
+            self.assertEqual(result["error_code"], "EXPRESSION_OUTCOME_UNKNOWN")
+            self.assertTrue(result["outcome_unknown"])
+            self.assertNotIn("verified", result)
+            post.assert_awaited_once()
 
     async def test_invalid_expected_expression_timeline_rejects_host_access(self):
         with patch.object(server, "ymm4_get", new_callable=AsyncMock) as get:
@@ -173,6 +188,7 @@ class ExpressionTests(unittest.IsolatedAsyncioTestCase):
         other = {"items": [{**ITEMS["items"][0], "type": "Unrelated.NotFaceItem"}]}
         for snapshot, code in ((other, "FACE_ITEM_NOT_FOUND"),
                                ({**ITEMS, "count": 2}, "ITEMS_INVENTORY_INCOMPLETE"),
+                               ({**ITEMS, "outcome_unknown": True}, "ITEMS_UNAVAILABLE"),
                                ({**ITEMS, "error_code": "UNAVAILABLE"}, "ITEMS_UNAVAILABLE")):
             with self.subTest(snapshot=snapshot), \
                  patch.object(server, "ymm4_get", AsyncMock(return_value=snapshot)), \

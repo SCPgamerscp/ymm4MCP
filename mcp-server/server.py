@@ -867,6 +867,7 @@ async def set_expression(args: dict) -> dict:
     if (not isinstance(snapshot, dict) or
             ("success" in snapshot and snapshot["success"] is not True) or
             "error" in snapshot or "error_code" in snapshot or
+            snapshot.get("outcome_unknown", False) is not False or
             not isinstance(snapshot.get("items"), list)):
         return {"success": False, "error_code": "ITEMS_UNAVAILABLE", "details": snapshot}
     if "count" in snapshot and (type(snapshot["count"]) is not int or
@@ -916,6 +917,7 @@ async def set_expression(args: dict) -> dict:
             "error" in changed or changed.get("error_code") is not None or
             changed.get("item_id") != item_id or changed.get("changed") is not True or
             changed.get("outcome_unknown") is not False or
+            (timeline_id is not None and changed.get("timeline_id") != timeline_id) or
             changed.get("face_path") != mapping[expression] or
             changed.get("results") != ["FacePath=OK"] or
             not ducking.valid_identifier(changed.get("revision"), max_length=256) or
