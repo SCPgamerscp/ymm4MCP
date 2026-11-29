@@ -224,6 +224,8 @@ class LiveProbeProtocolTests(unittest.TestCase):
             {"success": False},
             {"error": "timeline unavailable"},
             {"error_code": "TIMELINE_UNAVAILABLE"},
+            {"outcome_unknown": True},
+            {"items": [None, {"item_id": ITEM_ID, "length": 100, "type": "ImageItem"}]},
         ):
             with self.subTest(invalid=invalid):
                 fake = FakeYmm4()
@@ -431,6 +433,40 @@ class LiveProbeProtocolTests(unittest.TestCase):
         with self.assertRaisesRegex(ProbeError, "REVISION_CONFLICT"):
             probe(fake)
         self.assertEqual([p["action"] for p in fake.posts], ["set"])
+        self.assertEqual(fake.frames["Zoom"], [{"at": 0, "value": 1.0}])
+
+    def test_reedit_guard_rejection_reports_earlier_insertion_may_remain(self):
+        for code in ("REVISION_CONFLICT", "KEYFRAME_TIMELINE_CHANGED"):
+            fake = FakeYmm4()
+
+            def reject_reedit(request):
+                if request.method == "POST" and len(fake.posts) == 1:
+                    if code == "REVISION_CONFLICT":
+                        fake.frames["Opacity"][0]["value"] += 1
+                        fake.revision += 1
+                    else:
+                        fake.timeline_id = "timeline:" + "b" * 32
+                return fake(request)
+
+            with self.subTest(code=code), self.assertRaisesRegex(
+                    ProbeError, rf"CLEANUP FAILED.*{code}.*earlier probe keyframe may remain"):
+                probe(reject_reedit)
+            self.assertEqual([post["action"] for post in fake.posts], ["set", "set"])
+            self.assertEqual(fake.frames["Zoom"][-1], {"at": 24, "value": 1.25})
+
+    def test_uncertain_guard_error_is_not_treated_as_a_confirmed_rejection(self):
+        fake = FakeYmm4()
+
+        def uncertain_insert(request):
+            response = fake(request)
+            if request.method == "POST" and len(fake.posts) == 1:
+                return httpx.Response(200, json={"success": False,
+                    "error_code": "REVISION_CONFLICT", "outcome_unknown": True})
+            return response
+
+        with self.assertRaisesRegex(ProbeError, "REVISION_CONFLICT"):
+            probe(uncertain_insert)
+        self.assertEqual([post["action"] for post in fake.posts], ["set", "remove"])
         self.assertEqual(fake.frames["Zoom"], [{"at": 0, "value": 1.0}])
 
     def test_concurrent_change_after_readback_refuses_cleanup(self):

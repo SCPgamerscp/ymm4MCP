@@ -33,8 +33,10 @@ def api(client: httpx.Client, base: str, headers: dict[str, str],
         raise ProbeError(f"{method} {path}: HTTP/JSON failure: {exc}") from exc
     if not isinstance(result, dict) or result.get("success") is not True:
         code = result.get("error_code") if isinstance(result, dict) else "INVALID_RESPONSE"
+        rejected = (isinstance(result, dict) and result.get("success") is False and
+                    result.get("outcome_unknown", False) is False)
         raise ProbeError(f"{method} {path}: plugin rejected request ({code})",
-                         code if isinstance(code, str) else None)
+                         code if rejected and isinstance(code, str) else None)
     if ("error" in result or "error_code" in result or
             result.get("outcome_unknown", False) is not False):
         raise ProbeError(f"{method} {path}: contradictory response")
@@ -125,14 +127,16 @@ def validate_test_item(client: httpx.Client, base: str,
         raise ProbeError(f"Cannot inspect target timeline item: {exc}") from exc
     if (not isinstance(payload, dict) or payload.get("success", True) is not True
             or "error" in payload or "error_code" in payload
+            or payload.get("outcome_unknown", False) is not False
             or not isinstance(payload.get("items"), list)):
         raise ProbeError("Malformed timeline item inventory; refusing edit")
     items = payload["items"]
     count = payload.get("count", len(items))
     if type(count) is not int or count != len(items):
         raise ProbeError("Malformed timeline item inventory; reported count does not match")
-    matches = [item for item in items
-               if isinstance(item, dict) and item.get("item_id") == item_id]
+    if any(not isinstance(item, dict) for item in items):
+        raise ProbeError("Malformed timeline item inventory; refusing edit")
+    matches = [item for item in items if item.get("item_id") == item_id]
     if len(matches) != 1:
         raise ProbeError("Target item must exist exactly once; refusing edit")
     item = matches[0]
@@ -292,12 +296,16 @@ def run_probe(client: httpx.Client, base: str, headers: dict[str, str],
             print(f"PASS {prop}: re-edited frame={at} value={actual}")
         except Exception as exc:
             failure = exc
-            # These guards reject the request before mutation. A cleanup
-            # cannot use a revision or timeline the host already rejected.
+            # A confirmed rejection only applies to the most recent request.
+            # A rejected re-edit can still leave the original probe key behind.
             if isinstance(exc, ProbeError) and exc.code in {"REVISION_CONFLICT", "KEYFRAME_TIMELINE_CHANGED"}:
-                touched = False
+                if cleanup_revision is None:
+                    touched = False
+                else:
+                    cleanup_error = ProbeError(
+                        f"{exc.code}: an earlier probe keyframe may remain; refusing cleanup")
         finally:
-            if touched:
+            if touched and cleanup_error is None:
                 try:
                     frames, revision = keyframes(client, base, headers, item_id, prop)
                     if has_frame(frames, at):
