@@ -253,6 +253,29 @@ class RealFfmpegExportQaTests(unittest.TestCase):
         self.assertEqual([issue["duration_seconds"] for issue in strict["issues"]
                           if issue["code"] == "EXPORT_FREEZE_DURATION_EXCEEDED"], [3.0, 3.0])
 
+    def test_fractional_frame_grid_keeps_freezes_separated_at_the_cut(self):
+        video = Path(self.directory.name) / "ntsc-adjacent-still-scenes.mp4"
+        subprocess.run([
+            "ffmpeg", "-hide_banner", "-loglevel", "error", "-nostdin", "-y",
+            "-f", "lavfi", "-i", "color=c=white:s=64x64:r=30000/1001",
+            "-vf", "drawbox=c=red:t=fill:enable='gte(n,450)'", "-frames:v", "903",
+            "-c:v", "mpeg4", "-q:v", "5", "-video_track_timescale", "30000", str(video),
+        ], check=True, capture_output=True, timeout=30)
+        options = dict(require_audio=False, sample_seconds=10, max_freeze_seconds=20)
+
+        sampled = qa.inspect(str(video), **options)
+        self.assertTrue(sampled["passed"], sampled)
+        cut_at = 15.015
+        self.assertIn(cut_at, {event["video_start_seconds"] for event in sampled["frozen_frames"]})
+        self.assertIn(cut_at, {event["video_end_seconds"] for event in sampled["frozen_frames"]})
+
+        scanned = qa.inspect(str(video), full_decode=True, full_signal_scan=True, **options)
+        self.assertTrue(scanned["passed"], scanned)
+        self.assertEqual(scanned["signal_scope"], "full")
+        self.assertEqual([(event["video_start_seconds"], event["video_end_seconds"])
+                          for event in scanned["frozen_frames"]],
+                         [(0.0, cut_at), (cut_at, 30.1301)])
+
 
 if __name__ == "__main__":
     unittest.main()

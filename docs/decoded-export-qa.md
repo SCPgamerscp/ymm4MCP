@@ -110,7 +110,7 @@ MCPの `get_info/decoded_export_qa` は、Python MCPサーバーが動いてい�
 {"action":"get_info","sub_action":"decoded_export_qa","path":"C:/Videos/final.mp4","full_decode":true,"full_signal_scan":true}
 ```
 
-`qa_gate.decoded_export_check` にも同じ2フラグを指定できます。成功時は `signal_scope:"full"` となり、`black_frames` / `frozen_frames` / `long_silences` に動画全尺の検出候補を返します。これらは演出として意図的な場合があるため**警告**であり、自動的に不合格にはしません。ストリームの開始時刻がずれる場合も動画時刻へ補正します。サンプル由来の重複検出区間は統合します。
+`qa_gate.decoded_export_check` にも同じ2フラグを指定できます。成功時は `signal_scope:"full"` となり、`black_frames` / `frozen_frames` / `long_silences` に動画全尺の検出候補を返します。これらは演出として意図的な場合があるため**警告**であり、自動的に不合格にはしません。ストリームの開始時刻がずれる場合も動画時刻へ補正します。黒画面と無音はサンプルとの重複を統合し、静止区間は全尺走査で観測した境界を使用します。
 
 全尺信号走査も15分の全尺デコード予算を共有し、フィルタ失敗・タイムアウト・不正な診断は `EXPORT_FULL_SIGNAL_FAILED` / `EXPORT_FULL_SIGNAL_TIMEOUT` / `EXPORT_FULL_SIGNAL_TIMESTAMP_INVALID` で不合格になります。`full_signal_scan` 単独指定は拒否します。処理時間とCPU負荷が増えるため、既定値は `false` です。
 

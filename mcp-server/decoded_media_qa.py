@@ -395,6 +395,18 @@ def _stream_timing_details(stream, container_start):
     }
 
 
+def _sample_seek_offset(seek_seconds, container_start, time_base):
+    """Restore sample timestamps using FFmpeg's rounded input seek offset."""
+    if time_base is None:
+        return float(seek_seconds)
+    tick = Fraction(time_base)
+    origin = Fraction(str(container_start))
+    ticks = (Fraction(seek_seconds) + origin) / tick
+    # FFmpeg rounds to the nearest stream tick, with ties away from zero.
+    rounded_ticks = math.floor(abs(ticks) + Fraction(1, 2))
+    return float((-rounded_ticks if ticks < 0 else rounded_ticks) * tick - origin)
+
+
 def _frame_rate(value):
     """Parse ffprobe's exact rational FPS; unknown 0/x is not measured FPS."""
     if value is None or value == "N/A":
@@ -1441,6 +1453,7 @@ def inspect(path, *, require_audio=True, sample_seconds=8, full_decode=False,
         length = min(float(sample_seconds), duration - start)
         if length <= 0:
             continue
+        seek_seconds = format(start, ".6f")
         samples.append({"start_seconds": round(start, 6), "duration_seconds": round(length, 6)})
         # A successful first track cannot certify another broken track.
         for kind, ordinal, stream in (
@@ -1476,7 +1489,7 @@ def inspect(path, *, require_audio=True, sample_seconds=8, full_decode=False,
                 f"silencedetect=noise=-50dB:d={silence_detect_seconds:.6f},"
                 "astats=metadata=0:reset=0")
             command = ["ffmpeg", "-hide_banner", "-nostdin", "-nostats",
-                       "-v", "info", "-xerror", "-ss", format(start, ".6f"),
+                       "-v", "info", "-xerror", "-ss", seek_seconds,
                        "-i", str(target), "-t", format(length, ".6f"),
                        "-map", (f"0:{stream['index']}" if kind == "video" and has_cover_art
                                 else f"0:v:{ordinal}" if kind == "video"
@@ -1725,6 +1738,10 @@ def inspect(path, *, require_audio=True, sample_seconds=8, full_decode=False,
                         return failure("EXPORT_SIGNAL_LIMIT",
                                        "無音検出イベント数が上限を超えました")
             if kind == "video":
+                freeze_offset = _sample_seek_offset(
+                    seek_seconds, container_start, stream.get("time_base"))
+                freeze_window_end = start + signal_window_length - freeze_offset
+                freeze_window_start = start + signal_active_start - freeze_offset
                 if _invalid_signal_labels(
                         decoded.stderr or "", "freeze_start", "freeze_end"):
                     issues.append({
@@ -1734,7 +1751,7 @@ def inspect(path, *, require_audio=True, sample_seconds=8, full_decode=False,
                         "sample_start_seconds": round(start, 6)})
                 if _invalid_signal_timestamps(
                         decoded.stderr or "", "freeze_start", "freeze_end",
-                        signal_window_length):
+                        freeze_window_end):
                     issues.append({
                         "code": "EXPORT_SAMPLE_SIGNAL_TIMESTAMP_INVALID",
                         "severity": "error", "stream_type": kind,
@@ -1763,16 +1780,16 @@ def inspect(path, *, require_audio=True, sample_seconds=8, full_decode=False,
                         "sample_start_seconds": round(start, 6)})
                 for freeze_start, freeze_end in _signal_ranges(
                         decoded.stderr or "", "freeze_start", "freeze_end",
-                        signal_window_length):
-                    freeze_start = max(freeze_start, signal_active_start)
+                        freeze_window_end):
+                    freeze_start = max(freeze_start, freeze_window_start)
                     if freeze_start >= freeze_end:
                         continue
                     event = {"sample_start_seconds": round(start, 6),
                              "stream_ordinal": ordinal,
                              "filter_start_seconds": round(freeze_start, 3),
                              "filter_end_seconds": round(freeze_end, 3),
-                              "video_start_seconds": round(start + freeze_start, 6),
-                              "video_end_seconds": round(start + freeze_end, 6),
+                             "video_start_seconds": round(freeze_offset + freeze_start, 6),
+                             "video_end_seconds": round(freeze_offset + freeze_end, 6),
                              "duration_seconds": round(freeze_end - freeze_start, 3)}
                     if not record_signal("freeze", event, "EXPORT_SAMPLE_FROZEN_FRAMES",
                                          frozen_frames):
@@ -1970,6 +1987,15 @@ def inspect(path, *, require_audio=True, sample_seconds=8, full_decode=False,
                                        "severity": "error", "stream_type": kind,
                                        "stream_ordinal": ordinal})
                         continue
+                    if signal_kind == "freeze":
+                        # A continuous scan measures the actual transitions.
+                        # Sample boundaries cannot extend or join those spans.
+                        records = signal_records["freeze"]
+                        for event, issue in records[:]:
+                            if event["stream_ordinal"] == ordinal:
+                                records.remove((event, issue))
+                                frozen_frames.remove(event)
+                                issues.remove(issue)
                     for signal_start, signal_end in _signal_ranges(
                             diagnostics, start_name, end_name, active_duration,
                             black_tail_start=getattr(scanned, "black_tail_start", None),
