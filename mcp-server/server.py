@@ -682,6 +682,7 @@ async def run_bgm_ducking(args: dict) -> dict:
     if (not isinstance(snapshot, dict) or
             ("success" in snapshot and snapshot["success"] is not True) or
             "error" in snapshot or "error_code" in snapshot or
+            snapshot.get("outcome_unknown", False) is not False or
             not isinstance(snapshot.get("items"), list) or
             len(snapshot["items"]) > 10000):
         return {"success": False, "error_code": "ITEMS_UNAVAILABLE", "details": snapshot}
@@ -790,6 +791,7 @@ async def run_bgm_ducking(args: dict) -> dict:
     project = await ymm4_get("/project")
     if (not isinstance(project, dict) or project.get("success") is not True or
             "error" in project or "error_code" in project or
+            project.get("outcome_unknown", False) is not False or
             project.get("isSaved") is not True):
         return {"success": False, "error_code": "PROJECT_SAVE_REQUIRED", "details": project}
     try:
@@ -803,6 +805,9 @@ async def run_bgm_ducking(args: dict) -> dict:
         # A timed-out checkpoint may have created a backup; no keyframes were written.
         return {"success": False, "error_code": "BGM_BACKUP_OUTCOME_UNKNOWN",
                 "error": str(exc), "outcome_unknown": True, "applied": []}
+    if isinstance(checkpoint, dict) and checkpoint.get("outcome_unknown", False) is not False:
+        return {"success": False, "error_code": "BGM_BACKUP_OUTCOME_UNKNOWN",
+                "details": checkpoint, "outcome_unknown": True, "applied": []}
     backup = checkpoint.get("backup_path") if isinstance(checkpoint, dict) else None
     if (not isinstance(checkpoint, dict) or checkpoint.get("success") is not True or
             "error" in checkpoint or "error_code" in checkpoint or
@@ -876,7 +881,8 @@ async def run_bgm_ducking(args: dict) -> dict:
             return {"success": False, "error_code": "BGM_DUCKING_OUTCOME_UNKNOWN", "error": str(exc),
                     "applied": applied, "backup_path": backup, "outcome_unknown": True}
         if (isinstance(changed, dict) and changed.get("success") is True and
-                ("error" in changed or "error_code" in changed)):
+                ("error" in changed or "error_code" in changed or
+                 changed.get("outcome_unknown", False) is not False)):
             return {"success": False, "error_code": "BGM_DUCKING_OUTCOME_UNKNOWN",
                     "applied": applied, "details": changed, "backup_path": backup,
                     "outcome_unknown": True}
