@@ -76,6 +76,33 @@ class CheckpointRestoreDispatchTests(unittest.IsolatedAsyncioTestCase):
         post.assert_awaited_once_with("/edits/restore-backup", {
             "checkpoint_id": CHECKPOINT, "confirm_restore_backup": True})
 
+    async def test_http_404_for_the_restore_route_is_reported_as_unavailable(self):
+        route = "/api/edits/restore-backup"
+        cases = (
+            (404, {"error": "Not Found", "path": route}, "CHECKPOINT_RESTORE_UNAVAILABLE"),
+            (404, {"error": "Not Found", "path": "/api/edits/rollback"}, "RESTORE_OUTCOME_UNKNOWN"),
+            (500, {"error": "Not Found", "path": route}, "RESTORE_OUTCOME_UNKNOWN"),
+        )
+        for status, body, expected in cases:
+            with self.subTest(status=status, body=body):
+                requests = []
+
+                def respond(request):
+                    requests.append((request.method, request.url.path))
+                    return httpx.Response(status, json=body)
+
+                async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
+                    with (
+                        patch.object(server, "_get_http_client", return_value=client),
+                        patch.object(server, "connection_settings",
+                                     return_value=("http://127.0.0.1:8765/api", {})),
+                    ):
+                        result = await server.dispatch(RESTORE)
+                self.assertEqual(result["error_code"], expected)
+                self.assertEqual(result.get("outcome_unknown", False),
+                                 expected == "RESTORE_OUTCOME_UNKNOWN")
+                self.assertEqual(requests, [("POST", route)])
+
     async def test_structured_restore_failure_is_preserved(self):
         for code in ("UNSAVED_CHANGES", "CHECKPOINT_BACKUP_UNAVAILABLE", "RESTORE_OUTCOME_UNKNOWN"):
             rejected = {"success": False, "error_code": code,

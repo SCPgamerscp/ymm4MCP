@@ -563,6 +563,17 @@ async def restore_checkpoint_backup(checkpoint_id: str) -> dict:
     try:
         restored = await ymm4_post("/edits/restore-backup", {
             "checkpoint_id": checkpoint_id, "confirm_restore_backup": True})
+    except httpx.HTTPStatusError as exc:
+        if exc.response.status_code == 404:
+            try:
+                missing_route = exc.response.json()
+            except ValueError:
+                missing_route = None
+            # Older plugins return this response before dispatching an edit.
+            if missing_route == {"error": "Not Found", "path": "/api/edits/restore-backup"}:
+                return {"success": False, "error_code": "CHECKPOINT_RESTORE_UNAVAILABLE",
+                        "checkpoint_id": checkpoint_id, "details": missing_route}
+        return {**unknown, "error": str(exc)}
     except (httpx.HTTPError, ValueError) as exc:
         return {**unknown, "error": str(exc)}
     if not isinstance(restored, dict):
