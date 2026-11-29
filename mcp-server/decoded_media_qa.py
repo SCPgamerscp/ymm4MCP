@@ -1500,11 +1500,18 @@ def inspect(path, *, require_audio=True, sample_seconds=8, full_decode=False,
             # known stream start as black/silent/frozen media.
             signal_active_start = (max(0.0, relative_start - start)
                                    if track_start is not None else 0.0)
+            sample_silence_seconds = silence_detect_seconds
+            if kind == "audio" and max_silence_seconds is not None and not full_signal_scan:
+                # A continuous silence can exceed the limit across adjacent
+                # samples even when each individual window is too short to
+                # trigger the full detector threshold.
+                active_length = signal_window_length - signal_active_start
+                sample_silence_seconds = min(silence_detect_seconds, max(0.001, active_length / 2))
             # Keep the decode check and add non-blocking signal hints. The
             # filters emit bounded info logs for the sampled windows only.
             signal_filter = (
                 sample_video_filters if kind == "video" else
-                f"silencedetect=noise=-50dB:d={silence_detect_seconds:.6f},"
+                f"silencedetect=noise=-50dB:d={sample_silence_seconds:.6f},"
                 "astats=metadata=0:reset=0")
             command = ["ffmpeg", "-hide_banner", "-nostdin", "-nostats",
                        "-v", "info", "-xerror", "-ss", seek_seconds,

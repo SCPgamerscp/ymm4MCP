@@ -63,6 +63,17 @@ class RealFfmpegExportQaTests(unittest.TestCase):
         self.assertIn("EXPORT_SAMPLE_LONG_SILENCE",
                       {issue["code"] for issue in report["issues"]})
 
+    def test_sampled_silence_limit_counts_contiguous_one_second_windows(self):
+        report = self.inspect(sample_seconds=1, max_silence_seconds=2)
+
+        self.assertEqual(report["signal_scope"], "sampled_only")
+        self.assertFalse(report["passed"], report)
+        self.assertEqual([(event["video_start_seconds"], event["video_end_seconds"])
+                          for event in report["long_silences"]], [(0.0, 3.0)])
+        self.assertIn("EXPORT_SILENCE_DURATION_EXCEEDED",
+                      {issue["code"] for issue in report["issues"]})
+        self.assertTrue(self.inspect(sample_seconds=1, max_silence_seconds=3)["passed"])
+
     def test_real_media_expected_format_mismatch_blocks_acceptance(self):
         report = self.inspect(expected_width=128)
         self.assertFalse(report["passed"], report)
