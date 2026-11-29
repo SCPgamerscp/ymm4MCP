@@ -19,6 +19,18 @@ def _unsafe_metadata_character(char, *, multiline=False):
             or 127 <= code <= 159)
 
 
+def validate_reported_end_frame(item, label):
+    """Check timing consistency when the host supplies an end frame."""
+    if "endFrame" not in item:
+        return
+    end = integer(item["endFrame"], f"{label}.endFrame", 0, 2 * MAX_FRAME)
+    if "frame" in item and "length" in item:
+        frame = integer(item["frame"], f"{label}.frame")
+        length = integer(item["length"], f"{label}.length", 1)
+        if end != frame + length:
+            raise ValueError(f"{label}.endFrame contradicts frame + length")
+
+
 def _validate_observable_fields(items):
     """Do not certify a snapshot whose observable timeline metadata is invalid.
 
@@ -37,12 +49,7 @@ def _validate_observable_fields(items):
             if field in item:
                 integer(item[field], f"items[{index}].{field}",
                         1 if field == "length" else 0)
-        if "endFrame" in item:
-            end = integer(item["endFrame"], f"items[{index}].endFrame",
-                          0, 2 * MAX_FRAME)
-            if ("frame" in item and "length" in item
-                    and end != item["frame"] + item["length"]):
-                raise ValueError(f"items[{index}].endFrame contradicts frame + length")
+        validate_reported_end_frame(item, f"items[{index}]")
         for field in ("revision", "type"):
             if field in item:
                 value = item[field]

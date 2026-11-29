@@ -26,6 +26,13 @@ async def read_snapshot(get, expected=None, *, expected_timeline_id=None):
     if expected_timeline_id is not None and timeline_id != expected_timeline_id:
         return None, {"success": False, "error_code": "TIMELINE_CHANGED",
                       "error": "確認中にタイムラインが変更されたため編集前に停止しました", "added": 0}
+    try:
+        for index, item in enumerate(snapshot["items"]):
+            if isinstance(item, dict):
+                quality_guard.validate_reported_end_frame(item, f"items[{index}]")
+    except ValueError as exc:
+        return None, {"success": False, "error_code": "ITEMS_UNAVAILABLE",
+                      "error": str(exc), "added": 0}
     if expected is not None or timeline_id is not None:
         try:
             items_hash = editplan.snapshot_hash(snapshot["items"])
