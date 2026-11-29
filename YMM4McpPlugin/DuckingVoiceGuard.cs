@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Linq;
 using System.Text.Json;
 
 namespace YMM4McpPlugin
@@ -91,5 +92,16 @@ namespace YMM4McpPlugin
             => (frames.Count == 0 && values.Count <= 1 ||
                 frames.Count == 1 && frames[0] == 0 && values.Count == 1) &&
                 (values.Count == 0 ? defaultValue : values[0]) == expected;
+
+        internal static bool CanWriteVolumeAt(int frame, double? expectedBaseVolume,
+            IReadOnlyList<int> frames, IReadOnlyList<double> values, double? defaultValue)
+        {
+            if (expectedBaseVolume is double baseline)
+                return MatchesBaseVolume(baseline, frames, values, defaultValue);
+
+            // Once ducking starts, each remaining point must be a fresh
+            // key. A UI edit can add a key without changing the item revision.
+            return frame > 0 && !frames.Contains(frame);
+        }
     }
 }

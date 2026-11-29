@@ -231,9 +231,9 @@ namespace YMM4McpPlugin
                             return Failure("BGM_DUCKING_VOICE_CONFLICT", "BGMの位置または長さが変更されています");
                         if (!voiceGuard.Matches(ReadDuckingVoiceTiming(voiceGuard)))
                             return Failure("BGM_DUCKING_VOICE_CONFLICT", "発話の位置、長さ、または対象が変更されています");
-                        if (expectedBaseVolume.HasValue && !DuckingVoiceGuard.MatchesBaseVolume(
-                                expectedBaseVolume.Value, framesBefore, valuesBefore,
-                                valuesBefore.Count == 0 ? KeyframeMutationVerification.ReadDefaultValue(anim) : null))
+                        if (!DuckingVoiceGuard.CanWriteVolumeAt(relativeFrame, expectedBaseVolume,
+                                framesBefore, valuesBefore, expectedBaseVolume.HasValue && valuesBefore.Count == 0
+                                    ? KeyframeMutationVerification.ReadDefaultValue(anim) : null))
                             return Failure("BGM_DUCKING_VOLUME_CONFLICT", "基準音量またはVolumeキーフレームが変更されています");
                     }
                     catch (Exception)

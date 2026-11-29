@@ -285,14 +285,14 @@ class DuckingDispatchTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(result["applied"]), 1)
         self.assertEqual(result["backup_path"], "C:/backup/cp.ymmp")
 
-    async def test_voice_conflict_at_host_stops_writes_and_preserves_backup(self):
+    async def test_host_guard_conflict_stops_writes_and_preserves_backup(self):
         backup = {"success": True, "backup_path": "C:/backup/cp.ymmp", "project_path": "C:/Projects/episode.ymmp"}
         gets = [ITEMS, KEYS, {"success": True, "isSaved": True, "projectPath": "C:/Projects/episode.ymmp"}, ITEMS, KEYS]
         expected = {"all_voices": True, "overlap_range": {"start_frame": 0, "end_frame": 100},
                     "items": [{"item_id": "voice:1", "frame": 20, "length": 10}]}
         for completed in (0, 1):
             for code in ("KEYFRAME_TIMELINE_CHANGED", "BGM_DUCKING_VOICE_CONFLICT", "BGM_DUCKING_PROJECT_CONFLICT",
-                         "BGM_DUCKING_GUARD_UNAVAILABLE"):
+                         "BGM_DUCKING_VOLUME_CONFLICT", "BGM_DUCKING_GUARD_UNAVAILABLE"):
                 conflict = {"success": False, "error_code": code, "outcome_unknown": False}
                 posts = [backup, *([{"success": True, "revision": "r2"}] * completed), conflict]
                 with self.subTest(completed=completed, code=code), \
