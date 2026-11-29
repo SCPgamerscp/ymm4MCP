@@ -389,6 +389,13 @@ def validate_timeline(items, expected=None, duration=None, include_gaps=True, su
             "scope": "Frame ranges, same-layer overlaps/internal gaps, explicit expected items, and optional voice/subtitle text and interval coverage after whitespace removal; visual/audio quality is not checked."}
 
 
+def qa_result_confirmed(report):
+    """Require a successful QA result without conflicting status markers."""
+    return (isinstance(report, dict) and report.get("success") is True and
+            "error" not in report and "error_code" not in report and
+            report.get("outcome_unknown", False) is False)
+
+
 def evaluate_qa_gate(current, history=None, *, max_repairs=3, repeat_limit=2,
                      elapsed_seconds=0, max_seconds=None, api_calls=0, max_api_calls=None):
     """Decide whether to accept, repair, or stop after a read-only timeline QA run.
@@ -415,7 +422,7 @@ def evaluate_qa_gate(current, history=None, *, max_repairs=3, repeat_limit=2,
         integer(max_api_calls, "max_api_calls", 1)
 
     def check_report(report):
-        if not isinstance(report, dict) or report.get("success") is not True or not isinstance(report.get("passed"), bool):
+        if not qa_result_confirmed(report) or not isinstance(report.get("passed"), bool):
             raise ValueError("qa_history and current must contain successful validate reports")
         score = finite_number(report.get("score"), "score")
         if not 0 <= score <= 100 or not isinstance(report.get("issues"), list) or len(report["issues"]) > 1000:
@@ -585,7 +592,7 @@ def combine_qa_reports(structural, checks, criteria):
         if (not isinstance(source, str) or not source.strip() or len(source) > 64 or
                 any(ord(ch) < 32 or ord(ch) == 127 for ch in source)):
             raise ValueError("QA check source must be a printable nonempty name")
-        if not isinstance(report, dict) or report.get("success") is not True or \
+        if not qa_result_confirmed(report) or \
                 not isinstance(report.get("passed"), bool) or not isinstance(report.get("issues"), list) or \
                 len(report["issues"]) > 1000:
             raise ValueError(f"{source} did not return a complete QA report")

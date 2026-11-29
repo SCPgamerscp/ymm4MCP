@@ -73,6 +73,7 @@ def timeline_inventory_error(snapshot):
     if (not isinstance(snapshot, dict) or
             ("success" in snapshot and snapshot["success"] is not True) or
             "error" in snapshot or "error_code" in snapshot or
+            snapshot.get("outcome_unknown", False) is not False or
             not isinstance(snapshot.get("items"), list)):
         return {"success": False, "error_code": "ITEMS_UNAVAILABLE", "details": snapshot}
     if "count" in snapshot:

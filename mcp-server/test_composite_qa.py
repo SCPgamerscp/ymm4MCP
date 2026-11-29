@@ -26,6 +26,50 @@ class CompositeQaTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result["error_code"], "QA_ITEMS_INVENTORY_INCOMPLETE")
         self.assertNotIn("qa", result)
 
+    async def test_unknown_timeline_status_cannot_certify_initial_or_final_inventory(self):
+        clean = {"success": True, "items": [], "count": 0, "outcome_unknown": False}
+        check = {"success": True, "passed": True, "issues": []}
+        for flag in (True, None, 0):
+            unknown = {**clean, "outcome_unknown": flag}
+            for args, replies, code in (
+                ({"action": "validate"}, [unknown], "ITEMS_UNAVAILABLE"),
+                ({"action": "qa_gate"}, [unknown], "ITEMS_UNAVAILABLE"),
+                ({"action": "qa_gate", "export_check": {"path": "C:/done.mp4"}},
+                 [clean, check, unknown], "QA_ITEMS_UNAVAILABLE"),
+            ):
+                with self.subTest(flag=flag, args=args), patch.object(
+                        server, "ymm4_get", AsyncMock(side_effect=replies)):
+                    result = await server.dispatch(args)
+                    self.assertEqual(result.get("error_code"), code)
+                    self.assertFalse(result["passed"])
+                    self.assertNotIn("decision", result)
+                    self.assertNotIn("qa", result)
+
+    async def test_contradictory_qa_check_is_not_used_as_success_evidence(self):
+        clean = {"success": True, "passed": True, "issues": []}
+        for marker in ({"outcome_unknown": True}, {"outcome_unknown": None},
+                       {"outcome_unknown": 0}, {"error": "failed"}, {"error_code": None}):
+            with self.subTest(marker=marker), patch.object(server, "ymm4_get", AsyncMock(
+                    side_effect=[{"items": []}, {**clean, **marker}, {"items": []}])) as get:
+                result = await server.dispatch({"action": "qa_gate",
+                                                "export_check": {"path": "C:/done.mp4"}})
+                self.assertEqual(result.get("error_code"), "QA_CHECK_FAILED")
+                self.assertEqual(result["check"], "export")
+                self.assertFalse(result["passed"])
+                self.assertNotIn("qa", result)
+                self.assertEqual(get.await_count, 2)
+
+    def test_composite_and_history_helpers_reject_uncertain_success(self):
+        structural = editing.validate_timeline([])
+        clean = {"success": True, "passed": True, "issues": []}
+        for marker in ({"outcome_unknown": True}, {"error": "failed"}, {"error_code": None}):
+            with self.subTest(marker=marker):
+                with self.assertRaisesRegex(ValueError, "complete QA report"):
+                    editing.combine_qa_reports(structural, {"export": {**clean, **marker}},
+                                               {"export": {"path": "C:/done.mp4"}})
+                with self.assertRaisesRegex(ValueError, "successful validate reports"):
+                    editing.evaluate_qa_gate(structural, [{**structural, **marker}])
+
     async def test_composite_qa_requires_the_same_timeline_even_for_identical_items(self):
         timeline_id = "timeline:" + "a" * 32
         legacy = {"items": [], "count": 0}
