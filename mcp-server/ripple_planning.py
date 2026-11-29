@@ -65,6 +65,7 @@ def plan_ripple_delete(snapshot, *, start_frame, end_frame,
     if (not isinstance(snapshot, dict)
             or ("success" in snapshot and snapshot["success"] is not True)
             or "error" in snapshot or "error_code" in snapshot
+            or snapshot.get("outcome_unknown", False) is not False
             or not isinstance(snapshot.get("items"), list)
             or len(snapshot["items"]) > MAX_ITEMS
             or ((require_count or "count" in snapshot) and

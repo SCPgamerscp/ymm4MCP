@@ -31,7 +31,8 @@ def project_identity(project):
     an immutable project instance ID or proof of an atomic edit.
     """
     if (not isinstance(project, dict) or project.get("success") is not True
-            or "error" in project or "error_code" in project):
+            or "error" in project or "error_code" in project
+            or project.get("outcome_unknown", False) is not False):
         raise ValueError("YMM4 project identity is unavailable")
     path = project.get("projectPath")
     if (not isinstance(path, str) or not path or path != path.strip()

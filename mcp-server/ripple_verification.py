@@ -34,7 +34,8 @@ def _inventory(snapshot):
     """Validate completeness, identity, geometry and JSON safety."""
     if not isinstance(snapshot, dict) or (
             "success" in snapshot and snapshot["success"] is not True) or (
-            "error" in snapshot or "error_code" in snapshot):
+            "error" in snapshot or "error_code" in snapshot or
+            snapshot.get("outcome_unknown", False) is not False):
         return None
     items = snapshot.get("items")
     count = snapshot.get("count")

@@ -39,6 +39,24 @@ class RippleDispatchTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(result["passed"])
         self.assertEqual(result["error_code"], "RIPPLE_TIMELINE_CHANGED")
 
+    async def test_indeterminate_item_snapshot_cannot_authorize_ripple_plan_or_verification(self):
+        snapshot = {"success": True, "count": 0, "items": []}
+        cut = {"start_frame": 10, "end_frame": 20}
+        for unknown in (True, 0, None):
+            uncertain = {**snapshot, "outcome_unknown": unknown}
+            with self.subTest(unknown=unknown):
+                with patch.object(server, "ymm4_get", AsyncMock(return_value=uncertain)):
+                    plan = await server.dispatch({"action": "plan_ripple_delete", **cut})
+                    after = await server.dispatch({
+                        "action": "verify_ripple_delete", "before_snapshot": snapshot, **cut})
+                with patch.object(server, "ymm4_get", AsyncMock(return_value=snapshot)):
+                    before = await server.dispatch({
+                        "action": "verify_ripple_delete", "before_snapshot": uncertain, **cut})
+                self.assertEqual(plan["error_code"], "RIPPLE_SNAPSHOT_UNAVAILABLE")
+                self.assertNotIn("operations", plan)
+                self.assertEqual(before["error_code"], "RIPPLE_BEFORE_SNAPSHOT_INVALID")
+                self.assertEqual(after["error_code"], "RIPPLE_AFTER_SNAPSHOT_INVALID")
+
     async def test_dispatch_only_reads_live_items(self):
         snapshot = {"success": True, "count": 2, "items": [
             {"item_id": "native:cut", "frame": 10, "length": 10,

@@ -149,6 +149,21 @@ class RippleEvidenceDispatchTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result["error_code"], "RIPPLE_PROJECT_UNAVAILABLE")
         get.assert_awaited_once_with("/project")
 
+    async def test_indeterminate_project_receipt_cannot_support_captured_evidence(self):
+        uncertain = {**PROJECT, "outcome_unknown": True}
+        with patch.object(server, "ymm4_get", AsyncMock(
+                side_effect=[uncertain, BEFORE, PROJECT])):
+            plan = await server.dispatch(self.plan_args())
+        self.assertEqual(plan["error_code"], "RIPPLE_PROJECT_UNAVAILABLE")
+        self.assertNotIn("plan_id", plan)
+
+        with patch.object(server, "ymm4_get", AsyncMock(side_effect=[
+                PROJECT, BEFORE, PROJECT, PROJECT, AFTER, uncertain])):
+            plan = await server.dispatch(self.plan_args())
+            result = await server.dispatch({"action": "verify_ripple_delete", "plan_id": plan["plan_id"]})
+        self.assertEqual(result["error_code"], "RIPPLE_PROJECT_UNAVAILABLE")
+        self.assertFalse(result["passed"])
+
     async def test_invalid_capture_flag_rejected_before_host_read(self):
         with patch.object(server, "ymm4_get", new_callable=AsyncMock) as get:
             with self.assertRaises(ValueError):
