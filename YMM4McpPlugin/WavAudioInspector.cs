@@ -110,7 +110,7 @@ namespace YMM4McpPlugin
 
                 long frames = dataSize / align;
                 long minSilenceFrames = (long)Math.Ceiling(minSilenceSeconds * rate);
-                long minClipFrames = Math.Max(2, (long)Math.Ceiling(MinContinuousClipSeconds * rate));
+                long minClipFrames = (long)Math.Ceiling(MinContinuousClipSeconds * rate);
                 // WAVE_FORMAT_EXTENSIBLE stores valid PCM bits at the high end
                 // of each sample container. Padding must not affect measurements.
                 int pcmMask = -1 << (bits - validBits);

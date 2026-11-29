@@ -123,6 +123,21 @@ try
     File.WriteAllBytes(path, Wave(clean));
     Check(WavAudioInspector.Inspect(path).Passed, "clean stereo should pass");
 
+    // One clipped frame is below the file-wide threshold in both cases.
+    // At 200 Hz the frame itself lasts exactly 5 ms.
+    const int isolatedClipFrame = 100;
+    var lowRateClip = Enumerable.Repeat((short)8192, 2000).ToArray();
+    lowRateClip[isolatedClipFrame] = short.MaxValue;
+    File.WriteAllBytes(path, Wave(lowRateClip, channels: 1, rate: 200));
+    var lowRateQa = WavAudioInspector.Inspect(path);
+    Check(lowRateQa.Success && !lowRateQa.Passed && lowRateQa.Issues.Any(issue =>
+        issue.Code == "AUDIO_CLIPPING" && issue.StartSeconds == isolatedClipFrame / 200.0 &&
+        issue.EndSeconds == (isolatedClipFrame + 1) / 200.0),
+        "a single full-scale frame lasting exactly 5 ms must report its clipping interval");
+    File.WriteAllBytes(path, Wave(lowRateClip, channels: 1, rate: 201));
+    Check(WavAudioInspector.Inspect(path).Passed,
+        "a single full-scale frame shorter than 5 ms must not count as continuous clipping");
+
     // The longest run spans two read buffers and is below the whole-file
     // clipped-sample threshold. The right channel is unaffected.
     const int clipStart = 2035, clipLength = 40, testRate = 8000;
