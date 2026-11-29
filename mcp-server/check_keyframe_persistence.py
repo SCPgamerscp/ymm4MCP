@@ -18,8 +18,8 @@ import sys
 import httpx
 
 from check_keyframe_compat import (ProbeError, api, keyframes,
-                                   snapshot_all_animations, valid_timeline_id,
-                                   validate_test_item)
+                                   snapshot_all_animations, valid_keyframe_rows,
+                                   valid_timeline_id, validate_test_item)
 from ymm4_connection import connection_settings
 
 SCHEMA = 1
@@ -141,7 +141,10 @@ def verify(client: httpx.Client, base: str, headers: dict, snapshot: Path) -> No
             or set(data["values"]) != {"Zoom", "X"}
             or any(type(v) not in (int, float) or not math.isfinite(v)
                    for v in data["values"].values())
-            or not isinstance(data.get("animations"), dict)):
+            or not isinstance(data.get("animations"), dict)
+            or not data["animations"]
+            or any(not prop or not valid_keyframe_rows(frames)
+                   for prop, frames in data["animations"].items())):
         raise ProbeError("Snapshot has an invalid schema")
     if "project_sha256" not in data:
         raise ProbeError("Capture a fresh snapshot; this snapshot has no saved project digest")

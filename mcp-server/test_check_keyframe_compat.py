@@ -402,6 +402,27 @@ class LiveProbeProtocolTests(unittest.TestCase):
             probe(fake)
         self.assertEqual(fake.posts, [])
 
+    def test_malformed_unrelated_animation_is_rejected_before_any_write(self):
+        for rows in (
+                [{"at": 0, "value": 1}, {"at": 0, "value": 2}],
+                [{"at": 0, "value": True}],
+                [{"at": 0, "value": "100"}],
+                [{"at": 0}],
+                [{"at": 0, "value": 1, "absolute_frame": False}],
+                [{"at": 0, "value": 10 ** 400}]):
+            with self.subTest(rows=rows):
+                fake = FakeYmm4()
+                fake.frames["Opacity"] = rows
+                with self.assertRaisesRegex(ProbeError, "Malformed animation inventory"):
+                    probe(fake)
+                self.assertEqual(fake.posts, [])
+
+    def test_shared_frame_without_value_is_kept_as_valid_evidence(self):
+        fake = FakeYmm4()
+        fake.frames["Opacity"].append({"at": 24, "value": None})
+        probe(fake)
+        self.assertEqual(fake.frames["Opacity"][-1], {"at": 24, "value": None})
+
     def test_unrelated_edit_during_initial_preflight_aborts_before_any_write(self):
         fake = FakeYmm4()
         fake.external_change_during_preflight = True

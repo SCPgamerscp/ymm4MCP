@@ -52,6 +52,28 @@ def _read_item_keyframes(client: httpx.Client, base: str, headers: dict[str, str
     return result
 
 
+def valid_keyframe_rows(frames: object) -> bool:
+    if not isinstance(frames, list):
+        return False
+    seen = set()
+    for frame in frames:
+        if not isinstance(frame, dict):
+            return False
+        at = frame.get("at")
+        if type(at) is not int or at < 0 or at in seen or "value" not in frame:
+            return False
+        value = frame["value"]
+        # An animation can share a frame without owning a value at that frame.
+        # A reported value must be a finite number, including in untouched animations.
+        if value is not None and (type(value) not in (int, float)
+                                  or not -sys.float_info.max <= value <= sys.float_info.max):
+            return False
+        if "absolute_frame" in frame and type(frame["absolute_frame"]) is not int:
+            return False
+        seen.add(at)
+    return True
+
+
 def keyframes(client: httpx.Client, base: str, headers: dict[str, str],
               item_id: str, prop: str) -> tuple[list[dict], str]:
     result = _read_item_keyframes(client, base, headers, item_id, f"prop={quote(prop, safe='')}")
@@ -60,11 +82,10 @@ def keyframes(client: httpx.Client, base: str, headers: dict[str, str],
         raise ProbeError(f"{prop}: malformed animation response")
     matches = [a for a in animations
                if isinstance(a, dict) and a.get("prop") == prop]
-    if len(matches) != 1 or not isinstance(matches[0].get("keyframes"), list):
+    if len(matches) != 1:
         raise ProbeError(f"{prop}: Animation or keyframes unavailable")
-    frames = matches[0]["keyframes"]
-    if any(not isinstance(f, dict) or type(f.get("at")) is not int
-           or f["at"] < 0 for f in frames):
+    frames = matches[0].get("keyframes")
+    if not valid_keyframe_rows(frames):
         raise ProbeError(f"{prop}: malformed keyframe readback")
     revision = result.get("revision")
     if not isinstance(revision, str) or not revision:
@@ -99,10 +120,7 @@ def snapshot_all_animations(client: httpx.Client, base: str,
             raise ProbeError("Malformed animation inventory; refusing edit")
         prop, frames = animation.get("prop"), animation.get("keyframes")
         if (not isinstance(prop, str) or not prop or prop in snapshot
-                or not isinstance(frames, list)
-                or any(not isinstance(frame, dict)
-                       or type(frame.get("at")) is not int or frame["at"] < 0
-                       for frame in frames)):
+                or not valid_keyframe_rows(frames)):
             raise ProbeError("Malformed animation inventory; refusing edit")
         snapshot[prop] = frames
     revision = result.get("revision")

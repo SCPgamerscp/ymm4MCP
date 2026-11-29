@@ -131,6 +131,16 @@ class KeyframePersistenceTests(unittest.TestCase):
         with self.assertRaisesRegex(ProbeError, "Capture a fresh snapshot"):
             verify(self.client, BASE, HEADERS, self.snapshot)
 
+    def test_verify_rejects_boolean_in_captured_inventory_even_when_equal_to_numeric_value(self):
+        self.fake.frames["Opacity"][0]["value"] = 1.0
+        self.capture()
+        data = json.loads(self.snapshot.read_text())
+        data["animations"]["Opacity"][0]["value"] = True
+        self.snapshot.write_text(json.dumps(data))
+        self.save()
+        with self.assertRaisesRegex(ProbeError, "Snapshot has an invalid schema"):
+            verify(self.client, BASE, HEADERS, self.snapshot)
+
     def test_verify_rejects_unidentified_or_different_animation_readback(self):
         self.capture()
         self.save()
