@@ -82,6 +82,7 @@ class KeyframePersistenceTests(unittest.TestCase):
         data = json.loads(self.snapshot.read_text())
         self.assertEqual(data["animations"]["Opacity"][0]["value"], 100.0)
         self.assertEqual(data["timeline_id"], BEFORE_TIMELINE)
+        self.assertRegex(data["project_sha256"], r"^[0-9a-f]{64}$")
         self.assertNotIn("test-token", self.snapshot.read_text())
         self.save()
         self.fake.timeline_metadata["timeline_id"] = REOPENED_TIMELINE
@@ -93,6 +94,25 @@ class KeyframePersistenceTests(unittest.TestCase):
         self.capture()
         self.save()
         with self.assertRaisesRegex(ProbeError, "original live timeline is still active"):
+            verify(self.client, BASE, HEADERS, self.snapshot)
+
+    def test_verify_rejects_touch_without_a_saved_file_change(self):
+        self.fake.timeline_metadata = {"timeline_id": BEFORE_TIMELINE}
+        self.capture()
+        original = self.project.stat()
+        os.utime(self.project, ns=(original.st_atime_ns, original.st_mtime_ns + 2_000_000_000))
+        self.fake.saved = True
+        self.fake.timeline_metadata["timeline_id"] = REOPENED_TIMELINE
+        with self.assertRaisesRegex(ProbeError, "Project contents did not change"):
+            verify(self.client, BASE, HEADERS, self.snapshot)
+
+    def test_verify_requires_fresh_capture_for_a_snapshot_without_a_saved_file_digest(self):
+        self.capture()
+        data = json.loads(self.snapshot.read_text())
+        data.pop("project_sha256", None)
+        self.snapshot.write_text(json.dumps(data))
+        self.save()
+        with self.assertRaisesRegex(ProbeError, "Capture a fresh snapshot"):
             verify(self.client, BASE, HEADERS, self.snapshot)
 
     def test_verify_rejects_unidentified_or_different_animation_readback(self):

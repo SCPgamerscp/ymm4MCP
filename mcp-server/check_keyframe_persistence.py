@@ -6,10 +6,12 @@ throwaway project in YMM4 manually, then verify. This tool never edits YMM4.
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import math
 import os
 from pathlib import Path
+import re
 import stat
 import sys
 
@@ -46,6 +48,22 @@ def _same_project_file(before: os.stat_result, after: os.stat_result) -> bool:
             == (after.st_size, after.st_mtime_ns, after.st_ctime_ns))
 
 
+def _project_sha256(path: str, expected: os.stat_result) -> str:
+    digest = hashlib.sha256()
+    flags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NONBLOCK", 0)
+    try:
+        with os.fdopen(os.open(path, flags), "rb") as source:
+            if not _same_project_file(expected, os.fstat(source.fileno())):
+                raise ProbeError("Project changed while opening it for hashing")
+            for block in iter(lambda: source.read(1024 * 1024), b""):
+                digest.update(block)
+            if not _same_project_file(expected, os.fstat(source.fileno())):
+                raise ProbeError("Project changed while reading its contents")
+    except OSError as exc:
+        raise ProbeError("Cannot read the saved project file") from exc
+    return digest.hexdigest()
+
+
 def _state(client: httpx.Client, base: str, headers: dict,
            item_id: str, at: int | None, values: dict[str, float]) -> tuple[dict, int, str | None]:
     initial = validate_test_item(client, base, headers, item_id, at, require_persistent=True)
@@ -73,6 +91,7 @@ def capture(client: httpx.Client, base: str, headers: dict, item_id: str,
     project_name, project_file, saved = _project(client, base, headers)
     if saved:
         raise ProbeError("Edit the disposable project before capture; isSaved must be false")
+    saved_digest = _project_sha256(project_name, project_file)
     last_frame = at is None
     animations, at, timeline_id = _state(client, base, headers, item_id, at, values)
     # Guard against a concurrent project switch or save while reading.
@@ -81,6 +100,7 @@ def capture(client: httpx.Client, base: str, headers: dict, item_id: str,
         raise ProbeError("Project changed or was saved during capture")
     payload = {"schema": SCHEMA, "project_path": project_name,
                "project_mtime_ns": project_file.st_mtime_ns,
+               "project_sha256": saved_digest,
                "item_id": item_id, "at": at, "last_frame": last_frame, "values": values,
                "animations": animations}
     if timeline_id is not None:
@@ -118,11 +138,18 @@ def verify(client: httpx.Client, base: str, headers: dict, snapshot: Path) -> No
                    for v in data["values"].values())
             or not isinstance(data.get("animations"), dict)):
         raise ProbeError("Snapshot has an invalid schema")
+    if "project_sha256" not in data:
+        raise ProbeError("Capture a fresh snapshot; this snapshot has no saved project digest")
+    saved_digest = data["project_sha256"]
+    if not isinstance(saved_digest, str) or re.fullmatch(r"[0-9a-f]{64}", saved_digest) is None:
+        raise ProbeError("Snapshot has an invalid project digest")
     project_name, project_file, saved = _project(client, base, headers)
     if project_name != data["project_path"] or not saved:
         raise ProbeError("Project path changed or project still has unsaved edits")
     if project_file.st_mtime_ns <= data["project_mtime_ns"]:
         raise ProbeError("Project file was not saved after capture")
+    if _project_sha256(project_name, project_file) == saved_digest:
+        raise ProbeError("Project contents did not change after capture")
     current, at, timeline_id = _state(client, base, headers, data["item_id"],
                                       None if data.get("last_frame") else data["at"],
                                       data["values"])
