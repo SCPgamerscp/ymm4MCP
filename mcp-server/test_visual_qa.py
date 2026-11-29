@@ -21,7 +21,7 @@ class VisualQaTests(unittest.IsolatedAsyncioTestCase):
         requested = []
         async def seek(_path, body, **_kwargs):
             requested.append(body["frame"])
-            return {"success": True, "image": png("white")}
+            return {"success": True, "image": png("white"), "currentFrame": body["frame"]}
         ranges = [{"id": "intro", "start_frame": 30, "end_frame": 65}]
         with patch.object(server, "ymm4_get", AsyncMock(return_value={
                 "success": True, "currentFrame": 8, "totalFrames": 100})), \
@@ -44,7 +44,8 @@ class VisualQaTests(unittest.IsolatedAsyncioTestCase):
                   90: png("white")}
 
         async def seek(_path, body, **_kwargs):
-            return {"success": True, "image": images.get(body["frame"], png("white"))}
+            return {"success": True, "image": images.get(body["frame"], png("white")),
+                    "currentFrame": body["frame"]}
 
         with patch.object(server, "ymm4_get", AsyncMock(return_value={"success": True, "currentFrame": 15, "totalFrames": 120})), \
              patch.object(server, "ymm4_post", AsyncMock(side_effect=seek)) as post:
@@ -53,16 +54,53 @@ class VisualQaTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(result["passed"])
         self.assertTrue(result["restored_position"])
         self.assertEqual([i["code"] for i in result["issues"]], ["BLACK_FRAME", "STATIC_PREVIEW", "WHITE_FRAME"])
-        self.assertEqual(post.await_args_list[-1].args[1], {"frame": 15})
+        self.assertEqual(post.await_args_list[-1].args[1], {"frame": 15, "verify_frame": True})
 
     async def test_failed_capture_is_not_reported_as_pass(self):
-        with patch.object(server, "ymm4_get", AsyncMock(return_value={"currentFrame": 2})), \
+        with patch.object(server, "ymm4_get", AsyncMock(return_value={"success": True, "currentFrame": 2})), \
              patch.object(server, "ymm4_post", AsyncMock(side_effect=[{"success": False, "error": "missing"},
-                                                                  {"success": True}])) as post:
+                                                                  {"success": True, "currentFrame": 2}])) as post:
             result = await server.dispatch({"action": "visual_qa", "end_frame": 0})
         self.assertFalse(result["success"])
         self.assertFalse(result["passed"])
         self.assertEqual(post.await_count, 2)
+
+    async def test_wrong_or_uncertain_captured_position_does_not_count_as_a_sample(self):
+        image = {"success": True, "image": png("white")}
+        for invalid in ({"currentFrame": 1}, {"currentFrame": False},
+                        {"currentFrame": 0, "outcome_unknown": True},
+                        {"currentFrame": 0, "error_code": "CAPTURE_UNAVAILABLE"}):
+            with self.subTest(invalid=invalid), patch.object(
+                    server, "ymm4_get", AsyncMock(return_value={"success": True, "currentFrame": 2})), \
+                 patch.object(server, "ymm4_post", AsyncMock(side_effect=[
+                     {**image, **invalid}, {"success": True, "currentFrame": 2}])) as post:
+                result = await server.dispatch({"action": "visual_qa", "end_frame": 0})
+            self.assertFalse(result["passed"])
+            self.assertTrue(result["restored_position"])
+            self.assertEqual(result["sample_count"], 0)
+            self.assertEqual(post.await_args.args[1], {"frame": 2, "verify_frame": True})
+
+    async def test_a_wrong_restore_position_blocks_passing_qa(self):
+        with patch.object(server, "ymm4_get", AsyncMock(return_value={"success": True, "currentFrame": 2})), \
+             patch.object(server, "ymm4_post", AsyncMock(side_effect=[
+                 {"success": True, "image": png("white"), "currentFrame": 0},
+                 {"success": True, "currentFrame": 0}])):
+            result = await server.dispatch({"action": "visual_qa", "end_frame": 0})
+        self.assertFalse(result["passed"])
+        self.assertFalse(result["restored_position"])
+        self.assertEqual(result["sample_count"], 1)
+
+    async def test_legacy_receipts_are_checked_by_reading_the_playhead(self):
+        for sampled in (0, 1):
+            with self.subTest(sampled=sampled), patch.object(server, "ymm4_get", AsyncMock(
+                    side_effect=[{"success": True, "currentFrame": frame}
+                                 for frame in (2, sampled, 2)])) as get, \
+                 patch.object(server, "ymm4_post", AsyncMock(return_value={
+                     "success": True, "image": png("white")})):
+                result = await server.dispatch({"action": "visual_qa", "end_frame": 0})
+            self.assertEqual(result["passed"], sampled == 0)
+            self.assertTrue(result["restored_position"])
+            self.assertEqual(get.await_count, 3)
 
     async def test_rejects_too_many_samples_before_seek(self):
         with patch.object(server, "ymm4_get", new_callable=AsyncMock) as get:
@@ -76,7 +114,8 @@ class VisualQaTests(unittest.IsolatedAsyncioTestCase):
         async def seek(_path, body, **_kwargs):
             frame = body["frame"]
             requests.append(frame)
-            return {"success": True, "image": png("black" if frame == 65 else "white")}
+            return {"success": True, "image": png("black" if frame == 65 else "white"),
+                    "currentFrame": frame}
 
         with patch.object(server, "ymm4_get", AsyncMock(return_value={"success": True, "currentFrame": 10,
                                                                         "totalFrames": 100})), \

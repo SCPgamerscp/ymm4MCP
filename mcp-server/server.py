@@ -479,6 +479,24 @@ def require_edit_target(args: dict, *, item_id_allowed: bool = True, partial: bo
         raise ValueError("frame and layer are required when item_id is not specified")
 
 
+async def _seek_visual_qa_frame(frame: int) -> dict | None:
+    try:
+        capture = await ymm4_post("/preview/seek", {"frame": frame, "verify_frame": True},
+                                  timeout=PREVIEW_OVERHEAD_SECONDS)
+        if not editing.qa_result_confirmed(capture):
+            return None
+        position = capture
+        if "currentFrame" not in capture:
+            # Older plugins return the image without a frame acknowledgement.
+            position = await ymm4_get("/preview/position")
+        if (editing.qa_result_confirmed(position) and
+                type(position.get("currentFrame")) is int and position["currentFrame"] == frame):
+            return capture
+    except (httpx.HTTPError, ValueError):
+        return None
+    return None
+
+
 async def run_visual_qa(args: dict) -> dict:
     scene_id = args.get("scene_id")
     if scene_id is not None:
@@ -508,8 +526,11 @@ async def run_visual_qa(args: dict) -> dict:
     frames = list(range(start, end + 1, step))
     if frames[-1] != end:
         frames.append(end)
-    position = await ymm4_get("/preview/position")
-    if position.get("success") is False or "error" in position:
+    try:
+        position = await ymm4_get("/preview/position")
+    except (httpx.HTTPError, ValueError) as exc:
+        return {"success": False, "passed": False, "error": "プレビュー位置を取得できません", "details": str(exc)}
+    if not editing.qa_result_confirmed(position):
         return {"success": False, "passed": False, "error": "プレビュー位置を取得できません", "details": position}
     original = position.get("currentFrame")
     total = position.get("totalFrames")
@@ -522,9 +543,9 @@ async def run_visual_qa(args: dict) -> dict:
     restoration = None
     try:
         for frame in frames:
-            data = await ymm4_post("/preview/seek", {"frame": frame}, timeout=PREVIEW_OVERHEAD_SECONDS)
-            if data.get("success") is False or "error" in data:
-                failure = f"frame {frame}: プレビューを取得できません"
+            data = await _seek_visual_qa_frame(frame)
+            if data is None:
+                failure = f"frame {frame}: 指定位置のプレビューを確認できません"
                 break
             try:
                 samples.append((frame, visual_qa.thumbnail(data.get("image"))))
@@ -533,8 +554,7 @@ async def run_visual_qa(args: dict) -> dict:
                 break
     finally:
         try:
-            restored = await ymm4_post("/preview/seek", {"frame": original}, timeout=PREVIEW_OVERHEAD_SECONDS)
-            restoration = restored.get("success") is not False and "error" not in restored
+            restoration = await _seek_visual_qa_frame(original) is not None
         except Exception:
             restoration = False
     if failure or not restoration:

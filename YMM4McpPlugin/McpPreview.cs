@@ -26,7 +26,8 @@ namespace YMM4McpPlugin
         // ================================================================
 
         /// <summary>現在のプレビュー画面をPNG(base64)で返す（GDI PrintWindow方式でDirectX対応）</summary>
-        private static object CapturePreview(HttpListenerRequest req)
+        private static object CapturePreview(HttpListenerRequest req, object? expectedPreview = null,
+            int? expectedFrame = null)
         {
             try
             {
@@ -38,6 +39,18 @@ namespace YMM4McpPlugin
                 {
                     try
                     {
+                        if (expectedFrame is int requested)
+                        {
+                            var activePreview = GetPreviewViewModel();
+                            var frame = GetPreviewFrame(activePreview);
+                            if (!ReferenceEquals(activePreview, expectedPreview)
+                                || !(frame is int actual && actual == requested
+                                     || frame is long actualLong && actualLong == requested))
+                            {
+                                err = "指定したプレビューフレームを確認できません";
+                                return;
+                            }
+                        }
                         var window = Application.Current.MainWindow;
                         if (window == null) { err = "MainWindow not found"; return; }
 
@@ -104,6 +117,9 @@ namespace YMM4McpPlugin
                 });
 
                 if (err != null) return new { success = false, error = err };
+                if (expectedFrame is int verifiedFrame)
+                    return new { success = true, format = "png", width = captureW, height = captureH,
+                        element = "PreviewView(GDI)", image = b64, currentFrame = verifiedFrame };
                 return (object)new { success = true, format = "png", width = captureW, height = captureH, element = "PreviewView(GDI)", image = b64 };
             }
             catch (Exception ex) { return new { success = false, error = ex.Message }; }
@@ -116,6 +132,7 @@ namespace YMM4McpPlugin
             {
                 var body = await ReadBody(req);
                 int frame = GetInt(body, "frame", 0);
+                bool verifyFrame = GetBool(body, "verify_frame", false);
 
                 // PreviewViewModel.SeekAsync(Int32) を呼ぶ
                 var preview = Application.Current.Dispatcher.Invoke(() => GetPreviewViewModel());
@@ -131,10 +148,15 @@ namespace YMM4McpPlugin
                 }
 
                 await Task.Delay(300);
-                return CapturePreview(req);
+                return CapturePreview(req, preview, verifyFrame ? frame : null);
             }
             catch (Exception ex) { if (ex is ArgumentException or JsonException) throw; return (object)new { success = false, error = ex.Message }; }
         }
+
+        private static object? GetPreviewFrame(object? preview)
+            => GetPropValue(preview, "CurrentFrame")
+                ?? GetPropValue(preview, "Frame")
+                ?? GetPropValue(preview, "Position");
 
         /// <summary>現在の再生位置(フレーム)を返す</summary>
         private static object GetPlaybackPosition()
@@ -147,9 +169,7 @@ namespace YMM4McpPlugin
                     if (preview == null) return (object)new { success = false, error = "PreviewViewModel not found" };
 
                     // PreviewViewModelのプロパティからフレーム・合計フレームを取得
-                    object? frame = GetPropValue(preview, "CurrentFrame")
-                                 ?? GetPropValue(preview, "Frame")
-                                 ?? GetPropValue(preview, "Position");
+                    object? frame = GetPreviewFrame(preview);
                     object? totalFrames = GetPropValue(preview, "TotalFrames")
                                       ?? GetPropValue(preview, "Duration");
 
