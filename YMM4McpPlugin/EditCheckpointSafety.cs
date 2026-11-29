@@ -357,39 +357,22 @@ namespace YMM4McpPlugin
             }
         }
 
-        // Hash the source before and after the copy, and verify the published
-        // backup. If the source changes during copying, never publish a backup
-        // that could be mistaken for a consistent project snapshot.
+        // Check the source before and after making a staged copy. Only
+        // publish verified bytes, without overwriting an existing checkpoint.
         internal static string CopyBackupVerified(string source, string destination)
         {
             string before = ComputeBackupSha256(source);
-            try
-            {
-                CopyBackupAtomically(source, destination);
-                string copied = ComputeBackupSha256(destination);
-                string after = ComputeBackupSha256(source);
-                if (!string.Equals(before, copied, StringComparison.Ordinal) ||
-                    !string.Equals(after, copied, StringComparison.Ordinal))
-                    throw new IOException("project file changed while copying checkpoint backup");
-                return copied;
-            }
-            catch
-            {
-                try { File.Delete(destination); }
-                catch (IOException) { }
-                catch (UnauthorizedAccessException) { }
-                throw;
-            }
-        }
-
-        // A failed copy must never leave a file with the final .ymmp backup name.
-        internal static void CopyBackupAtomically(string source, string destination)
-        {
             string temp = destination + "." + Guid.NewGuid().ToString("N") + ".tmp";
             try
             {
                 File.Copy(source, temp);
+                string copied = ComputeBackupSha256(temp);
+                string after = ComputeBackupSha256(source);
+                if (!string.Equals(before, copied, StringComparison.Ordinal) ||
+                    !string.Equals(after, copied, StringComparison.Ordinal))
+                    throw new IOException("project file changed while copying checkpoint backup");
                 File.Move(temp, destination);
+                return copied;
             }
             finally
             {
@@ -398,5 +381,6 @@ namespace YMM4McpPlugin
                 catch (UnauthorizedAccessException) { }
             }
         }
+
     }
 }

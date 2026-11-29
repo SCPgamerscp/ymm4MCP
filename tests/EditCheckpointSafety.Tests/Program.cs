@@ -301,6 +301,18 @@ try
         "verified copy did not return the actual source digest");
     Check(!Directory.EnumerateFiles(root, "*.tmp").Any(), "temporary file leaked after success");
 
+    byte[] checkpoint = File.ReadAllBytes(destination);
+    File.WriteAllBytes(source, new byte[] { 6, 7, 8, 9, 10 });
+    try
+    {
+        EditCheckpointSafety.CopyBackupVerified(source, destination);
+        throw new Exception("copying to an existing checkpoint unexpectedly succeeded");
+    }
+    catch (IOException) { }
+    Check(File.Exists(destination) && File.ReadAllBytes(destination).SequenceEqual(checkpoint),
+        "a destination collision must preserve the existing checkpoint bytes");
+    Check(!Directory.EnumerateFiles(root, "*.tmp").Any(), "temporary file leaked after destination collision");
+
     string failed = Path.Combine(root, "missing-backup.ymmp");
     try
     {
