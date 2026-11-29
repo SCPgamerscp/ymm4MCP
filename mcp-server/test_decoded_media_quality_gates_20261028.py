@@ -182,6 +182,24 @@ class ExportQualityGateTests(unittest.TestCase):
         self.assertIn("EXPORT_SAMPLE_AUDIO_PEAK_UNVERIFIABLE",
                       {i["code"] for i in report["issues"]})
 
+    def test_sample_peak_ceiling_rejects_incomplete_evidence_below_the_limit(self):
+        for log in ("Channel: 1\nPeak level dB: -12",
+                    "Channel: 1\nPeak level dB: -12\nChannel: 2",
+                    "Overall\nPeak level dB: -12\nOverall"):
+            with self.subTest(log=log):
+                report = self.inspect(max_audio_peak_dbfs=-6, audio_log=log)
+                self.assertFalse(report["passed"], report)
+                self.assertIn("EXPORT_SAMPLE_AUDIO_PEAK_UNVERIFIABLE",
+                              {issue["code"] for issue in report["issues"]})
+
+    def test_sample_peak_ceiling_accepts_complete_channel_or_overall_evidence(self):
+        for log in ("Channel: 1\nPeak level dB: -12\nChannel: 2\nPeak level dB: -9",
+                    "Overall\nPeak level dB: -9",
+                    "Overall\nPeak level dB: -inf"):
+            with self.subTest(log=log):
+                report = self.inspect(max_audio_peak_dbfs=-6, audio_log=log)
+                self.assertTrue(report["passed"], report)
+
     def test_stereo_balance_gate_rejects_unbalanced_channels(self):
         log = ("Channel: 1\nPeak level dB: -5\n"
                "Channel: 2\nPeak level dB: -30\n"

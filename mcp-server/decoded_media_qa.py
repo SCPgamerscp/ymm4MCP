@@ -121,10 +121,12 @@ def _audio_peak_db(log):
 
 
 
+_ASTATS_PEAK_NUMBER = re.compile(
+    r"[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?")
+
+
 def _invalid_audio_peak_metrics(log):
     """A malformed astats peak must not silently disappear from audio QA."""
-    number = re.compile(
-        r"[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?")
     for line in log.splitlines():
         payload = _trusted_filter_payload(line, "astats", ("Peak level dB",)).strip()
         if not payload.startswith("Peak level dB"):
@@ -136,7 +138,7 @@ def _invalid_audio_peak_metrics(log):
         raw = payload.split(":", 1)[1].strip()
         if raw.lower() == "-inf":
             continue  # Valid FFmpeg representation of complete silence.
-        if not number.fullmatch(raw) or not math.isfinite(float(raw)):
+        if not _ASTATS_PEAK_NUMBER.fullmatch(raw) or not math.isfinite(float(raw)):
             return True
     return False
 
@@ -332,38 +334,38 @@ def _audio_channel_headers(log):
     return observed, invalid
 
 
-def _audio_overall_silent(log):
-    """Detect an all-silent astats Overall peak even without channel sections.
-
-    Some FFmpeg builds emit only the Overall summary. Trust only astats
-    diagnostics, and use the last reported Overall peak if repeated.
-    """
+def _audio_overall_peak(log):
+    """Return the highest peak from a complete set of astats Overall summaries."""
     in_overall = False
-    silent = None
+    observed = None
+    maximum = None
     for line in log.splitlines():
         payload = _trusted_filter_payload(
             line, "astats", ("Channel", "Overall", "Peak level dB")).strip()
-        if payload == "Overall":
-            in_overall = True
-            # A later Overall section with no peak is not evidence of
-            # silence. Preserve earlier non-silent evidence, but revoke
-            # a previous silent-only measurement until this section reports.
-            if silent is True:
-                silent = None
-        elif re.match(r"^Channel(?:\s|:|$)", payload):
-            # A malformed channel header is a section boundary, but also
-            # makes the earlier Overall summary insufficient evidence of
-            # complete silence in this sample.
-            in_overall = False
-            header = re.fullmatch(r"Channel:\s*([1-9][0-9]{0,2})", payload)
-            if not header or int(header.group(1)) > 64:
-                silent = None
+        channel = re.match(r"^Channel(?:\s|:|$)", payload)
+        if payload == "Overall" or channel:
+            if in_overall and observed is None:
+                return None
+            if channel:
+                header = re.fullmatch(r"Channel:\s*([1-9][0-9]{0,2})", payload)
+                if not header or int(header.group(1)) > 64:
+                    return None
+            in_overall = payload == "Overall"
+            observed = None
         elif in_overall and payload.startswith("Peak level dB:"):
-            # Overall summaries can repeat. A later silent summary must
-            # not erase evidence of an earlier non-silent segment.
-            silent = (silent is not False and re.fullmatch(
-                r"Peak level dB:\s*-inf", payload, re.IGNORECASE) is not None)
-    return silent is True
+            raw = payload.split(":", 1)[1].strip()
+            if raw.lower() == "-inf":
+                observed = -math.inf
+            elif _ASTATS_PEAK_NUMBER.fullmatch(raw) and math.isfinite(float(raw)):
+                observed = float(raw)
+            else:
+                return None
+            maximum = observed if maximum is None else max(maximum, observed)
+    return None if in_overall and observed is None else maximum
+
+
+def _audio_overall_silent(log):
+    return _audio_overall_peak(log) == -math.inf
 
 
 def _optional_stream_time(value, *, signed=False):
@@ -1539,7 +1541,8 @@ def inspect(path, *, require_audio=True, sample_seconds=8, full_decode=False,
                         "silent_channels": sorted(
                             channel for channel, value in channel_peaks.items()
                             if value == -math.inf)})
-                overall_silent = _audio_overall_silent(decoded.stderr or "")
+                overall_peak = _audio_overall_peak(decoded.stderr or "")
+                overall_silent = overall_peak == -math.inf
                 complete_channels = (channel_peaks and declared_channels is not None
                                      and set(channel_peaks) ==
                                      set(range(1, declared_channels + 1)))
@@ -1641,12 +1644,16 @@ def inspect(path, *, require_audio=True, sample_seconds=8, full_decode=False,
                                          (complete_channels and all(
                                              value == -math.inf for value in
                                              channel_peaks.values()))) else None)
-                    if measured_peak is None:
+                    ceiling_unverifiable = (max_audio_peak_dbfs is not None and
+                                            overall_peak is None and
+                                            not (complete_channels and not invalid_headers and
+                                                 observed_headers == channel_peaks.keys()))
+                    if measured_peak is None or ceiling_unverifiable:
                         issues.append({
                             "code": "EXPORT_SAMPLE_AUDIO_PEAK_UNVERIFIABLE",
                             "severity": "error", "stream_ordinal": ordinal,
                             "sample_start_seconds": round(start, 6)})
-                    else:
+                    if measured_peak is not None:
                         if (min_audio_peak_dbfs is not None and
                                 measured_peak < min_audio_peak_dbfs):
                             issues.append({
