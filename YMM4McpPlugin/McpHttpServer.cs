@@ -1232,7 +1232,7 @@ namespace YMM4McpPlugin
                 if (!MatchesTimeline())
                     return Failure("FACE_TIMELINE_CHANGED", "表情の変更対象のタイムラインが切り替わりました");
                 string? facePath = null;
-                bool facePathUnverified = false;
+                bool setterOutcomeUnknown = false;
                 foreach (var change in pending)
                 {
                     try
@@ -1254,15 +1254,15 @@ namespace YMM4McpPlugin
                     }
                     catch (Exception ex)
                     {
-                        facePathUnverified = verifyFacePath;
+                        setterOutcomeUnknown = true;
                         results.Add($"{change.name}=NG({ex.Message})");
                         break;
                     }
                 }
                 bool changed = results.Any(result => result.EndsWith("=OK", StringComparison.Ordinal));
-                // A FacePath setter can write before it throws, or its readback
+                // A property setter can write before it throws, or its readback
                 // can fail after writing. Preserve undo in either case.
-                if (changed || facePathUnverified)
+                if (changed || setterOutcomeUnknown)
                 {
                     MarkItemChanged(targetItem);
                     var vm = expectedTimelineId == null ? GetMainViewModel() : null;
@@ -1277,9 +1277,9 @@ namespace YMM4McpPlugin
                 return (object)new { success = complete, changed, item_id = identity, revision, results,
                     face_path = facePath, timeline_id = timelineChanged ? null : expectedTimelineId,
                     error_code = complete ? null : timelineChanged ? "FACE_TIMELINE_CHANGED"
-                        : facePathUnverified ? "FACE_PARAM_UNVERIFIED"
+                        : setterOutcomeUnknown ? "FACE_PARAM_UNVERIFIED"
                         : changed ? "FACE_PARAM_PARTIAL" : "FACE_PARAM_UNCHANGED",
-                    outcome_unknown = timelineChanged || facePathUnverified || (changed && !complete) };
+                    outcome_unknown = timelineChanged || setterOutcomeUnknown || (changed && !complete) };
             });
         }
 
