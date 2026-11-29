@@ -1879,6 +1879,22 @@ async def _partial_edit_result(plan, *, error_code, error, failed_id, failed_ind
     return result
 
 
+async def _edit_plan_project_problem(expected: dict) -> dict | None:
+    try:
+        project = await ymm4_get("/project")
+    except (httpx.HTTPError, ValueError):
+        project = None
+    actual = {key: project.get(key) for key in expected} if isinstance(project, dict) else {}
+    if (isinstance(project, dict) and project.get("success") is True and
+            "error" not in project and "error_code" not in project and
+            project.get("outcome_unknown", False) is False and
+            all(type(value) is int and value == expected[key] for key, value in actual.items())):
+        return None
+    return {"code": "PROJECT_SETTINGS_MISMATCH", "severity": "error",
+            "expected": expected, "actual": actual,
+            "message": "EditPlanのFPS・解像度とYMM4の現在の設定が一致しないか、確認できません"}
+
+
 async def run_edit_plan(args: dict, dry_run: bool) -> dict:
     """Validate an EditPlan, optionally replay an idempotent apply, otherwise add only missing items."""
     plan = editplan.parse_plan(args)
@@ -1928,6 +1944,11 @@ async def run_edit_plan(args: dict, dry_run: bool) -> dict:
     if not dry_run:
         replay = editplan.replay_record(plan, items, record)
         if replay:
+            if check_project:
+                problem = await _edit_plan_project_problem(plan["project"])
+                if problem is not None:
+                    return {"success": False, "error_code": problem["code"], "details": problem,
+                            "rolled_back": False}
             return replay
     preview = editplan.diff_plan(plan, items, record, names)
     preview["snapshot_hash"] = current_snapshot_hash
@@ -1951,18 +1972,8 @@ async def run_edit_plan(args: dict, dry_run: bool) -> dict:
                                     "message": "YMM4側で素材ファイルの存在を確認できません"})
     preview["passed"] = not any(w.get("severity") == "error" for w in preview["warnings"])
     if check_project:
-        try:
-            current_project = await ymm4_get("/project")
-        except httpx.HTTPError:
-            current_project = None
-        expected = plan["project"]
-        actual = {key: current_project.get(key) for key in expected} if isinstance(current_project, dict) else {}
-        if not isinstance(current_project, dict) or current_project.get("success") is not True or \
-                any(isinstance(value, bool) or not isinstance(value, int) or value != expected[key]
-                    for key, value in actual.items()) or len(actual) != len(expected):
-            problem = {"code": "PROJECT_SETTINGS_MISMATCH", "severity": "error",
-                       "expected": expected, "actual": actual,
-                       "message": "EditPlanのFPS・解像度とYMM4の現在の設定が一致しないか、確認できません"}
+        problem = await _edit_plan_project_problem(plan["project"])
+        if problem is not None:
             preview["warnings"].append(problem)
             preview["passed"] = False
             if not dry_run:

@@ -415,6 +415,41 @@ class EditPlanDispatchTests(unittest.IsolatedAsyncioTestCase):
             get.assert_not_awaited()
             post.assert_not_awaited()
 
+    async def test_checked_replay_requires_matching_project_settings(self):
+        args = {**one_text_plan(), "check_project_settings": True}
+        args["plan"]["project"] = {"fps": 30, "width": 1280, "height": 720}
+        parsed = editplan.parse_plan(args)
+        project = parsed["project"]
+        record = {**one_text_record(), "plan_hash": editplan.plan_hash(parsed)}
+        confirmed = {"success": True, **project}
+        current = {"success": True, "items": [
+            {"item_id": "native:caption", "revision": "r1", "type": "TextItem",
+             "frame": 0, "layer": 1, "length": 10, "text": "hello"}]}
+        replies = (
+            ({**confirmed, "fps": project["fps"] + 1}, False),
+            ({key: value for key, value in confirmed.items() if key != "height"}, False),
+            ({**confirmed, "error_code": "UNAVAILABLE"}, False),
+            ({**confirmed, "outcome_unknown": True}, False),
+            (ValueError("unreadable project response"), False),
+            (confirmed, True),
+        )
+        for reply, matches in replies:
+            with self.subTest(reply=reply):
+                with patch.object(server, "ymm4_get", AsyncMock(side_effect=[
+                        {"success": True, "characters": []}, current,
+                        {"success": True, "bindings": [record]}, reply])) as get, \
+                     patch.object(server, "ymm4_post", new_callable=AsyncMock) as post:
+                    result = await server.dispatch({"action": "apply_edit", **args})
+                    post.assert_not_awaited()
+                    self.assertEqual(get.await_args.args, ("/project",))
+                    self.assertEqual(get.await_count, 4)
+                self.assertIs(result["success"], matches)
+                if matches:
+                    self.assertTrue(result["replayed"])
+                    self.assertEqual(result["added"], 0)
+                else:
+                    self.assertEqual(result["error_code"], "PROJECT_SETTINGS_MISMATCH")
+
     async def test_missing_host_source_is_reported_before_any_mutation(self):
         async def get(path):
             if path == "/characters":
