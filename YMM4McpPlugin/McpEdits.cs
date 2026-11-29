@@ -320,13 +320,13 @@ namespace YMM4McpPlugin
                 var vm = GetMainViewModel();
                 var tvm = vm == null ? null : GetPropObj(vm, "ActiveTimelineViewModel");
                 var timelineId = tvm == null ? null : GetTimelineId(GetTimelineModel(tvm));
-                var itemIds = SnapshotItemIds();
-                var projectPath = CurrentProjectPath();
+                var snapshotIds = SnapshotItemIds();
+                var capturedProjectPath = CurrentProjectPath();
                 var isSaved = CurrentProjectSaveState();
                 return new
                 {
-                    ItemIds = itemIds,
-                    ProjectPath = projectPath,
+                    ItemIds = snapshotIds,
+                    ProjectPath = capturedProjectPath,
                     IsSaved = isSaved,
                     TimelineId = vm != null && tvm != null && timelineId != null &&
                         IsCurrentTimeline(vm, tvm, timelineId) ? timelineId : null
