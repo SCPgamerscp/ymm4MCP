@@ -1641,7 +1641,8 @@ def _script_append_start(plan: dict, args: dict, items: list) -> int | dict:
         return {"success": False, "error_code": "ITEMS_UNAVAILABLE", "error": str(exc)}
 
 
-async def add_script(args: dict, *, expected_snapshot: str | None = None) -> dict:
+async def add_script(args: dict, *, expected_snapshot: str | None = None,
+                     expected_timeline_id: str | None = None) -> dict:
     """Validate the entire script first; never continue after failed/unknown synthesis."""
     if "dry_run" in args and not isinstance(args["dry_run"], bool):
         raise ValueError("dry_run must be boolean")
@@ -1668,10 +1669,11 @@ async def add_script(args: dict, *, expected_snapshot: str | None = None) -> dic
     if not isinstance(append, bool):
         raise ValueError("append_after_existing must be boolean")
     if append and args.get("dry_run", False):
-        items, failure = await script_guard.read_snapshot(ymm4_get, expected_snapshot)
+        snapshot, failure = await script_guard.read_snapshot(
+            ymm4_get, expected_snapshot, expected_timeline_id=expected_timeline_id)
         if failure is not None:
             return failure
-        start = _script_append_start(plan, args, items)
+        start = _script_append_start(plan, args, snapshot["items"])
         if isinstance(start, dict):
             return start
         planning_args = {**args, "start_frame": start}
@@ -1695,10 +1697,17 @@ async def add_script(args: dict, *, expected_snapshot: str | None = None) -> dic
         raise ValueError(f"キャラ名は一覧から一意の完全一致名を指定してください: {unknown[0]}")
     frame = args.get("start_frame", 0)
     gap = args.get("gap", 0)
+    timeline_id = None
+    seen_item_ids = set()
     if append or expected_snapshot is not None:
-        items, failure = await script_guard.read_snapshot(ymm4_get, expected_snapshot)
+        snapshot, failure = await script_guard.read_snapshot(
+            ymm4_get, expected_snapshot, expected_timeline_id=expected_timeline_id)
         if failure is not None:
             return failure
+        timeline_id = snapshot.get("timeline_id")
+        items = snapshot["items"]
+        seen_item_ids.update(item["item_id"] for item in items
+                             if isinstance(item, dict) and isinstance(item.get("item_id"), str))
         if append:
             start = _script_append_start(plan, args, items)
             if isinstance(start, dict):
@@ -1708,20 +1717,28 @@ async def add_script(args: dict, *, expected_snapshot: str | None = None) -> dic
     results = []
     for index, line in enumerate(plan["details"]):
         requested_frame = frame
+        payload = {"text": line["text"], "character": line["character"], "frame": frame, "layer": line["layer"]}
+        if timeline_id is not None:
+            payload["expected_timeline_id"] = timeline_id
         try:
-            res = await ymm4_post("/items/voice", {
-                "text": line["text"], "character": line["character"],
-                "frame": frame, "layer": line["layer"],
-            }, timeout=120.0)
-        except httpx.HTTPError:
+            res = await ymm4_post("/items/voice", payload, timeout=120.0)
+        except (httpx.HTTPError, ValueError):
             return {"success": False, "error_code": "SCRIPT_REQUEST_FAILED",
                     "error": "通信失敗。追加された可能性があるためitemsで確認してください。自動再試行なし。",
                     "outcome_unknown": True, "added": len(results), "failed_line": index,
                     "details": results, "rolled_back": False}
-        if not isinstance(res, dict) or res.get("success") is not True:
+        item_id = res.get("item_id") if isinstance(res, dict) else None
+        reused_id = isinstance(item_id, str) and item_id in seen_item_ids
+        if (not isinstance(res, dict) or res.get("success") is not True or
+                "error" in res or "error_code" in res or
+                res.get("outcome_unknown", False) is not False or
+                res.get("verified", True) is not True or reused_id):
+            outcome_unknown = (not isinstance(res, dict) or res.get("success") is not False or
+                               res.get("outcome_unknown", False) is not False)
             return {"success": False, "error_code": "SCRIPT_PARTIAL_FAILURE",
                     "error": "セリフ追加に失敗したため停止しました", "failed_line": index,
-                    "added": len(results), "details": results, "failure": res, "rolled_back": False}
+                    "added": len(results), "details": results, "failure": res,
+                    "rolled_back": False, "outcome_unknown": outcome_unknown}
         results.append(res)
         try:
             length = integer(res.get("length"), "actual voice length", 1)
@@ -1735,17 +1752,19 @@ async def add_script(args: dict, *, expected_snapshot: str | None = None) -> dic
                     "rolled_back": False}
         if actual_frame != requested_frame or \
                 actual_layer != line["layer"] or \
-                not isinstance(res.get("item_id"), str) or not res["item_id"] or \
+                not isinstance(item_id, str) or not item_id or \
                 not isinstance(res.get("revision"), str) or not res["revision"]:
             return {"success": False, "error_code": "VOICE_PLACEMENT_UNVERIFIED",
                     "error": "追加結果の位置またはIDを確認できません。itemsを確認してください",
                     "added": len(results), "failed_line": index, "details": results,
                     "outcome_unknown": True, "rolled_back": False}
+        seen_item_ids.add(item_id)
     try:
         snapshot = await ymm4_get("/items")
     except (httpx.HTTPError, json.JSONDecodeError, UnicodeDecodeError) as exc:
         snapshot = {"error": str(exc)}
-    if quality_guard.timeline_inventory_error(snapshot) is not None:
+    if quality_guard.timeline_inventory_error(snapshot) is not None or (
+            timeline_id is not None and snapshot.get("timeline_id") != timeline_id):
         return {"success": False, "error_code": "SCRIPT_VERIFY_FAILED",
                 "error": "追加後のタイムラインを確認できません。itemsを確認してから再実行してください",
                 "added": len(results), "details": results, "verification": snapshot,

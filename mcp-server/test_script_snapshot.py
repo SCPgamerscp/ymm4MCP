@@ -7,6 +7,90 @@ import server
 
 
 class ScriptSnapshotTests(unittest.IsolatedAsyncioTestCase):
+    async def test_reviewed_script_stops_when_the_live_timeline_changes_during_preflight(self):
+        original = {"items": [], "count": 0, "timeline_id": "timeline:" + "a" * 32}
+        changed = {**original, "timeline_id": "timeline:" + "b" * 32}
+        with patch.object(server, "ymm4_get", AsyncMock(side_effect=[
+                original, {"characters": [{"name": "A"}]}, changed,
+        ])), patch.object(server, "ymm4_post", new_callable=AsyncMock) as post:
+            result = await server.dispatch({
+                "action": "add_script", "lines": [{"text": "hello", "character": "A"}],
+                "expected_snapshot_hash": editplan.snapshot_hash([]),
+            })
+        self.assertEqual(result["error_code"], "TIMELINE_CHANGED")
+        post.assert_not_awaited()
+
+    async def test_append_pins_each_voice_write_when_the_host_reports_a_timeline(self):
+        timeline_id = "timeline:" + "a" * 32
+        snapshot = {"items": [], "count": 0, "timeline_id": timeline_id}
+        added = {"success": True, "item_id": "native:one", "revision": "r1",
+                 "frame": 0, "layer": 0, "length": 10}
+        conflict = {"success": False, "error_code": "TIMELINE_CHANGED", "outcome_unknown": True}
+        with patch.object(server, "ymm4_get", AsyncMock(side_effect=[
+                {"characters": [{"name": "A"}]}, snapshot,
+        ])), patch.object(server, "ymm4_post", AsyncMock(side_effect=[added, conflict])) as post:
+            result = await server.dispatch({
+                "action": "add_script", "append_after_existing": True,
+                "lines": [{"text": text, "character": "A"} for text in ("one", "two", "three")],
+            })
+        self.assertEqual(result["failure"], conflict)
+        self.assertEqual(result["details"], [added])
+        self.assertTrue(result["outcome_unknown"])
+        self.assertEqual([entry.args[1]["expected_timeline_id"] for entry in post.await_args_list],
+                         [timeline_id, timeline_id])
+
+    async def test_append_rejects_readback_from_a_different_timeline_even_with_the_same_item(self):
+        original = {"items": [], "count": 0, "timeline_id": "timeline:" + "a" * 32}
+        added = {"success": True, "item_id": "native:one", "revision": "r1",
+                 "frame": 0, "layer": 0, "length": 10}
+        readback = {"items": [added], "count": 1, "timeline_id": "timeline:" + "b" * 32}
+        with patch.object(server, "ymm4_get", AsyncMock(side_effect=[
+                {"characters": [{"name": "A"}]}, original, readback,
+        ])), patch.object(server, "ymm4_post", AsyncMock(return_value=added)) as post:
+            result = await server.dispatch({
+                "action": "add_script", "append_after_existing": True,
+                "lines": [{"text": "hello", "character": "A"}],
+            })
+        self.assertEqual(result["error_code"], "SCRIPT_VERIFY_FAILED")
+        self.assertTrue(result["outcome_unknown"])
+        post.assert_awaited_once()
+
+    async def test_append_verifies_readback_on_the_pinned_timeline(self):
+        original = {"items": [], "count": 0, "timeline_id": "timeline:" + "a" * 32}
+        added = {"success": True, "item_id": "native:one", "revision": "r1",
+                 "frame": 0, "layer": 0, "length": 10}
+        readback = {**original, "items": [added], "count": 1}
+        with patch.object(server, "ymm4_get", AsyncMock(side_effect=[
+                {"characters": [{"name": "A"}]}, original, readback,
+        ])), patch.object(server, "ymm4_post", AsyncMock(return_value=added)) as post:
+            result = await server.dispatch({
+                "action": "add_script", "append_after_existing": True,
+                "lines": [{"text": "hello", "character": "A"}],
+            })
+        self.assertTrue(result["verified"])
+        post.assert_awaited_once()
+        self.assertEqual(post.await_args.args[1]["expected_timeline_id"], original["timeline_id"])
+
+    async def test_append_stops_on_a_reused_item_id_or_unverified_receipt(self):
+        prior = {"item_id": "native:one", "revision": "r1", "frame": 0, "layer": 0, "length": 10}
+        for receipt in (
+            {**prior, "frame": 10, "success": True},
+            {**prior, "item_id": "native:new", "frame": 10, "success": True, "outcome_unknown": True},
+            {**prior, "item_id": "native:new", "frame": 10, "success": True, "verified": False},
+        ):
+            with self.subTest(receipt=receipt), patch.object(server, "ymm4_get", AsyncMock(side_effect=[
+                    {"characters": [{"name": "A"}]}, {"items": [prior], "count": 1},
+                    {"items": [receipt], "count": 1},
+            ])), patch.object(server, "ymm4_post", AsyncMock(return_value=receipt)) as post:
+                result = await server.dispatch({
+                    "action": "add_script", "append_after_existing": True,
+                    "lines": [{"text": text, "character": "A"} for text in ("one", "two")],
+                })
+            self.assertFalse(result["success"])
+            self.assertTrue(result["outcome_unknown"])
+            self.assertEqual(result["added"], 0)
+            post.assert_awaited_once()
+
     async def test_change_during_character_preflight_stops_before_first_write(self):
         empty_hash = editplan.snapshot_hash([])
         args = {"action": "add_script", "lines": [{"text": "hello", "character": "A"}],
