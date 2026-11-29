@@ -288,6 +288,56 @@ class InstallationAcceptanceTests(unittest.TestCase):
         with self.assertRaisesRegex(InstallationError, "changed.*connection.json"):
             self.inspect(expected_port=8765)
 
+    def test_default_profile_descriptor_change_is_detected_without_a_port_override(self):
+        descriptor = self.server.parent / "connection.json"
+        descriptor.write_text('{"port":8765}', encoding="utf-8")
+
+        def probe(_python, _server, *, env, expected_port):
+            descriptor.unlink()
+            return {"tool_count": 4, "status_port": expected_port}
+
+        self.mcp.side_effect = probe
+        with self.assertRaisesRegex(InstallationError, "Connection descriptor changed"):
+            self.inspect()
+
+    def test_custom_profile_descriptor_creation_invalidates_acceptance(self):
+        descriptor = self.root / "alternate.json"
+        self.write_config(self.classic, env={"YMM4_CONNECTION_FILE": str(descriptor),
+                                            "YMM4_API_TOKEN": "test-token",
+                                            "YMM4_API_BASE": "http://127.0.0.1:8765/api"})
+
+        def probe(_python, _server, *, env, expected_port):
+            self.assertEqual(env["YMM4_CONNECTION_FILE"], str(descriptor))
+            descriptor.write_text('{"port":8765}', encoding="utf-8")
+            return {"tool_count": 4, "status_port": expected_port}
+
+        self.mcp.side_effect = probe
+        with self.assertRaisesRegex(InstallationError, "Connection descriptor changed"):
+            self.inspect()
+
+    def test_profile_local_appdata_is_used_for_both_probes(self):
+        alternate = self.root / "AlternativeLocal"
+        descriptor = alternate / "YMM4MCP" / "connection.json"
+        descriptor.parent.mkdir(parents=True)
+        descriptor.write_text('{"port":8765}', encoding="utf-8")
+        self.write_config(self.classic, env={"LOCALAPPDATA": str(alternate)})
+
+        def authenticate():
+            self.assertEqual(os.environ["LOCALAPPDATA"], str(alternate))
+            return {"status": "running", "port": 8765}
+
+        self.status.side_effect = authenticate
+        with patch.dict(os.environ, {"LOCALAPPDATA": str(self.local)}):
+            self.assertTrue(self.inspect()["success"])
+            self.assertEqual(os.environ["LOCALAPPDATA"], str(self.local))
+        self.assertEqual(self.mcp.call_args.kwargs["env"]["LOCALAPPDATA"], str(alternate))
+
+    def test_relative_profile_descriptor_is_not_verified_from_probe_directory(self):
+        self.write_config(self.classic, env={"YMM4_CONNECTION_FILE": "connection.json"})
+        with self.assertRaisesRegex(InstallationError, "YMM4_CONNECTION_FILE must be an absolute path"):
+            self.inspect()
+        self.status.assert_not_called()
+
     def test_external_api_url_rejected_before_network(self):
         self.write_config(self.classic, env={"YMM4_API_BASE": "http://example.org:8765/api"})
         with self.assertRaisesRegex(InstallationError, "loopback"):

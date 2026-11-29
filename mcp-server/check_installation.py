@@ -54,9 +54,13 @@ def _same_path(actual, expected):
     return os.path.normcase(os.path.abspath(actual)) == os.path.normcase(os.path.abspath(expected))
 
 
-def _installation_file_signature(path: Path) -> tuple[int, int, int, int, int]:
+def _installation_file_signature(path: Path, *, missing_ok: bool = False) -> tuple[int, int, int, int, int] | None:
     try:
         info = path.stat()
+    except FileNotFoundError as exc:
+        if missing_ok:
+            return None
+        raise InstallationError(f"Missing persistent installation file: {path.name}") from exc
     except OSError as exc:
         raise InstallationError(f"Missing persistent installation file: {path.name}") from exc
     if not stat.S_ISREG(info.st_mode):
@@ -87,7 +91,7 @@ def _authenticated_status_for_profile(status_check, profile_env):
     an unrelated healthy connection must not make a broken profile pass.
     Restore the caller's environment even if authentication fails.
     """
-    keys = ("YMM4_API_BASE", "YMM4_API_TOKEN", "YMM4_CONNECTION_FILE")
+    keys = ("YMM4_API_BASE", "YMM4_API_TOKEN", "YMM4_CONNECTION_FILE", "LOCALAPPDATA")
     original = {key: os.environ.get(key) for key in keys}
     try:
         for key in keys:
@@ -121,6 +125,7 @@ def inspect_installation(local_appdata: Path, appdata: Path, *,
     configured_ports = set()
     snapshots = {}
     profile_envs = []
+    descriptor_paths = set()
     # Validate every initialized profile, including Microsoft Store installs.
     for path in configs:
         config, raw = _read_claude_config(path)
@@ -137,7 +142,18 @@ def inspect_installation(local_appdata: Path, appdata: Path, *,
                 any(not isinstance(key, str) or not isinstance(value, str)
                     for key, value in env.items())):
             raise InstallationError("Claude Desktop ymm4 env is malformed")
-        profile_envs.append(env.copy())
+        profile_env = {"LOCALAPPDATA": str(local_appdata), **env}
+        profile_envs.append(profile_env)
+        if "YMM4_CONNECTION_FILE" in profile_env:
+            descriptor_path = Path(profile_env["YMM4_CONNECTION_FILE"])
+            if not descriptor_path.is_absolute():
+                raise InstallationError("Claude Desktop YMM4_CONNECTION_FILE must be an absolute path")
+            descriptor_paths.add(descriptor_path)
+        elif profile_env["LOCALAPPDATA"]:
+            local = Path(profile_env["LOCALAPPDATA"])
+            if not local.is_absolute():
+                raise InstallationError("Claude Desktop LOCALAPPDATA must be an absolute path")
+            descriptor_paths.add(local / "YMM4MCP" / "connection.json")
         port = None
         if "YMM4_API_BASE" in env:
             value = env["YMM4_API_BASE"]
@@ -161,10 +177,16 @@ def inspect_installation(local_appdata: Path, appdata: Path, *,
         raise InstallationError("Claude Desktop configured port differs from the expected port")
     descriptor = root.parent / "connection.json"
     if expected_port is not None:
-        # Default-profile probes may already use this descriptor. Capture it
-        # before any probes so a restart midway cannot satisfy the old check
-        # with status from two different generations of the installation.
-        installed_files[descriptor] = _installation_file_signature(descriptor)
+        descriptor_paths.add(descriptor)
+    # A profile may use a different descriptor, or supply the token and URL
+    # without a descriptor. Guard both existing files and expected absence.
+    try:
+        descriptor_signatures = {
+            path: _installation_file_signature(path, missing_ok=expected_port is None or path != descriptor)
+            for path in descriptor_paths
+        }
+    except InstallationError:
+        raise InstallationError("YMM4 connection descriptor is unavailable") from None
     # An MCP stdio handshake only proves the child starts. It does not prove
     # that each Claude profile can authenticate to the YMM4 HTTP endpoint.
     # Check every profile with its own token, descriptor and base URL, rather
@@ -198,7 +220,8 @@ def inspect_installation(local_appdata: Path, appdata: Path, *,
         mcp_tool_counts.append(report["tool_count"])
     if expected_port is not None:
         # Explicit profile overrides could otherwise hide a stale plugin descriptor.
-        current = _authenticated_status_for_profile(status_check, {"YMM4_CONNECTION_FILE": str(descriptor)})
+        current = _authenticated_status_for_profile(status_check, {
+            "LOCALAPPDATA": str(local_appdata), "YMM4_CONNECTION_FILE": str(descriptor)})
         if not isinstance(current, dict) or current.get("status") != "running" or \
                 type(current.get("port")) is not int or current["port"] != expected_port:
             raise InstallationError("Default YMM4 connection descriptor differs from the expected port")
@@ -226,6 +249,13 @@ def inspect_installation(local_appdata: Path, appdata: Path, *,
             raise InstallationError(f"Installation files changed during acceptance check: {path.name}") from exc
         if current != original:
             raise InstallationError(f"Installation files changed during acceptance check: {path.name}")
+    for path, original in descriptor_signatures.items():
+        try:
+            current = _installation_file_signature(path, missing_ok=True)
+        except InstallationError:
+            raise InstallationError("Connection descriptor changed during acceptance check (connection.json)") from None
+        if current != original:
+            raise InstallationError("Connection descriptor changed during acceptance check (connection.json)")
     return {"success": True, "persistent_install": True,
             "claude_profiles_checked": len(configs),
             "authenticated_status": "running", "port": status["port"],
