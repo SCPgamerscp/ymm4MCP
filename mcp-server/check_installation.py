@@ -137,11 +137,16 @@ def inspect_installation(local_appdata: Path, appdata: Path, *,
         args = entry.get("args")
         if not isinstance(args, list) or len(args) != 1 or not _same_path(args[0], server):
             raise InstallationError("Claude Desktop ymm4 script is not the persistent server")
-        env = entry.get("env", {})
-        if (not isinstance(env, dict) or
+        configured_env = entry.get("env", {})
+        if (not isinstance(configured_env, dict) or
                 any(not isinstance(key, str) or not isinstance(value, str)
-                    for key, value in env.items())):
+                    for key, value in configured_env.items())):
             raise InstallationError("Claude Desktop ymm4 env is malformed")
+        # Windows environment variable names are case-insensitive. Use the
+        # same keys for descriptor tracking, HTTP checks, and the child process.
+        env = {key.upper(): value for key, value in configured_env.items()}
+        if len(env) != len(configured_env):
+            raise InstallationError("Duplicate Claude Desktop environment name on Windows")
         profile_env = {"LOCALAPPDATA": str(local_appdata), **env}
         profile_envs.append(profile_env)
         if "YMM4_CONNECTION_FILE" in profile_env:

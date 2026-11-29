@@ -454,6 +454,46 @@ class InstallationAcceptanceTests(unittest.TestCase):
         self.assertEqual(child_env["YMM4_API_BASE"], "http://127.0.0.1:8765/api")
         self.assertEqual(child_env["GEMINI_API_KEY"], "dummy-test-only")
 
+    def test_windows_profile_env_names_are_case_insensitive(self):
+        descriptor = self.root / "custom-connection.json"
+        descriptor.write_text("{}")
+        base = "http://127.0.0.1:8765/api"
+        self.write_config(self.classic, env={
+            "ymm4_api_base": base,
+            "Ymm4_Api_Token": "classic-token",
+            "Ymm4_Connection_File": str(descriptor),
+        })
+
+        def authenticate():
+            self.assertEqual(os.environ.get("YMM4_API_BASE"), base)
+            self.assertEqual(os.environ.get("YMM4_API_TOKEN"), "classic-token")
+            self.assertEqual(os.environ.get("YMM4_CONNECTION_FILE"), str(descriptor))
+            return {"status": "running", "port": 8765}
+
+        def probe(_python, _server, *, env, expected_port):
+            self.assertEqual(env.get("YMM4_API_BASE"), base)
+            self.assertEqual(env.get("YMM4_API_TOKEN"), "classic-token")
+            self.assertEqual(env.get("YMM4_CONNECTION_FILE"), str(descriptor))
+            descriptor.write_text('{"changed":true}')
+            return {"tool_count": 4, "status_port": expected_port}
+
+        self.status.side_effect = authenticate
+        self.mcp.side_effect = probe
+        with self.assertRaisesRegex(InstallationError, "Connection descriptor changed"):
+            self.inspect()
+        self.status.assert_called_once()
+        self.mcp.assert_called_once()
+
+    def test_windows_profile_rejects_case_variants_of_the_same_env_name(self):
+        self.write_config(self.classic, env={
+            "YMM4_API_BASE": "http://127.0.0.1:8765/api",
+            "ymm4_api_base": "http://127.0.0.1:8766/api",
+        })
+        with self.assertRaisesRegex(InstallationError, "Duplicate Claude Desktop environment name"):
+            self.inspect()
+        self.status.assert_not_called()
+        self.mcp.assert_not_called()
+
     def test_terminal_port_is_not_inherited_by_stdio(self):
         with patch.dict("os.environ", {"YMM4_API_BASE": "http://127.0.0.1:9999/api"}):
             self.inspect()
