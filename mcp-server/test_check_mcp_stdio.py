@@ -19,7 +19,7 @@ class McpStdioAcceptanceTests(unittest.TestCase):
         self.assertGreaterEqual(result["tool_count"], 3)
         self.assertNotIn("token", repr(result).lower())
 
-    def start_status_server(self, *, report_wrong_port=False):
+    def start_status_server(self, *, report_wrong_port=False, version="1.5.0"):
         requests = []
 
         class StatusHandler(BaseHTTPRequestHandler):
@@ -31,7 +31,7 @@ class McpStdioAcceptanceTests(unittest.TestCase):
                 port = self.server.server_port
                 if report_wrong_port:
                     port = port + 1 if port < 65535 else port - 1
-                report = json.dumps({"status": "running", "port": port}).encode("utf-8")
+                report = json.dumps({"status": "running", "port": port, "version": version}).encode("utf-8")
                 self.send_response(200)
                 self.send_header("Content-Type", "application/json")
                 self.send_header("Content-Length", str(len(report)))
@@ -58,6 +58,14 @@ class McpStdioAcceptanceTests(unittest.TestCase):
         result = check_stdio(Path(sys.executable), Path(__file__).with_name("server.py"),
                              env=env, expected_port=port, timeout_seconds=25.0)
         self.assertEqual(result["status_port"], port)
+        self.assertEqual(result["status_version"], "1.5.0")
+        self.assertEqual(requests, ["/api/status"])
+
+    def test_installed_server_rejects_malformed_version(self):
+        port, env, requests = self.start_status_server(version=150)
+        with self.assertRaisesRegex(McpStdioProbeError, "invalid YMM4 version"):
+            check_stdio(Path(sys.executable), Path(__file__).with_name("server.py"),
+                        env=env, expected_port=port, timeout_seconds=25.0)
         self.assertEqual(requests, ["/api/status"])
 
     def test_installed_server_rejects_wrong_live_status_port(self):

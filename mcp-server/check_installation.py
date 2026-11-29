@@ -205,6 +205,8 @@ def inspect_installation(local_appdata: Path, appdata: Path, *,
             raise InstallationError("Authenticated YMM4 status check failed")
         if status is not None and current["port"] != status["port"]:
             raise InstallationError("Claude Desktop profiles disagree on the running port")
+        if status is not None and current.get("version") != status.get("version"):
+            raise InstallationError("Claude Desktop profiles disagree on the running version")
         if expected_port is not None and current["port"] != expected_port:
             raise InstallationError("Running YMM4 port differs from the expected port")
         status = current
@@ -222,6 +224,8 @@ def inspect_installation(local_appdata: Path, appdata: Path, *,
             raise InstallationError("Installed MCP server tool discovery failed")
         if type(report.get("status_port")) is not int or report["status_port"] != status["port"]:
             raise InstallationError("Installed MCP server YMM4 status port was not verified")
+        if report.get("status_version") != status.get("version"):
+            raise InstallationError("Installed MCP server YMM4 status version differs from direct HTTP")
         mcp_tool_counts.append(report["tool_count"])
     if expected_port is not None:
         # Explicit profile overrides could otherwise hide a stale plugin descriptor.
@@ -230,6 +234,8 @@ def inspect_installation(local_appdata: Path, appdata: Path, *,
         if not isinstance(current, dict) or current.get("status") != "running" or \
                 type(current.get("port")) is not int or current["port"] != expected_port:
             raise InstallationError("Default YMM4 connection descriptor differs from the expected port")
+        if current.get("version") != status.get("version"):
+            raise InstallationError("Default YMM4 connection descriptor version differs from the installed profiles")
     for path in configs:
         # The status and MCP probes can take seconds. A concurrent installer or Claude
         # settings edit must not turn an old validation into a success for a

@@ -24,8 +24,7 @@ class InstallationAcceptanceTests(unittest.TestCase):
         self.classic = self.appdata / "Claude" / "claude_desktop_config.json"
         self.store = (self.local / "Packages" / "Claude_Test" / "LocalCache"
                       / "Roaming" / "Claude" / "claude_desktop_config.json")
-        self.status = Mock(return_value={"status": "running", "port": 8765,
-                                         "version": "1.5.0"})
+        self.status = Mock(return_value={"status": "running", "port": 8765})
         self.mcp = Mock(side_effect=lambda _python, _server, *, env, expected_port:
                         {"tool_count": 4, "status_port": expected_port})
         self.write_config(self.classic)
@@ -444,6 +443,42 @@ class InstallationAcceptanceTests(unittest.TestCase):
         with self.assertRaisesRegex(InstallationError, "status port was not verified"):
             self.inspect()
         self.assertEqual(self.status.call_count, 2)
+
+    def test_stdio_and_http_must_observe_the_same_plugin_version(self):
+        self.status.return_value = {"status": "running", "port": 8765, "version": "1.5.0"}
+        for version in ("1.4.9", None, "1.5.0"):
+            with self.subTest(version=version):
+                self.mcp.side_effect = None
+                self.mcp.return_value = {"tool_count": 4, "status_port": 8765,
+                                         "status_version": version}
+                if version == "1.5.0":
+                    self.assertEqual(self.inspect()["version"], version)
+                else:
+                    with self.assertRaisesRegex(InstallationError, "status version"):
+                        self.inspect()
+
+    def test_profiles_cannot_pass_with_different_versions_on_the_same_port(self):
+        self.write_config(self.store)
+        self.status.side_effect = [
+            {"status": "running", "port": 8765, "version": "1.5.0"},
+            {"status": "running", "port": 8765, "version": "1.4.9"},
+        ]
+        with self.assertRaisesRegex(InstallationError, "disagree on the running version"):
+            self.inspect()
+        self.mcp.assert_not_called()
+
+    def test_default_descriptor_must_reach_the_same_version_on_the_expected_port(self):
+        descriptor = self.server.parent / "connection.json"
+        descriptor.write_text("{}")
+        self.status.side_effect = [
+            {"status": "running", "port": 8765, "version": "1.5.0"},
+            {"status": "running", "port": 8765, "version": "1.4.9"},
+        ]
+        self.mcp.side_effect = None
+        self.mcp.return_value = {"tool_count": 4, "status_port": 8765,
+                                 "status_version": "1.5.0"}
+        with self.assertRaisesRegex(InstallationError, "descriptor version"):
+            self.inspect(expected_port=8765)
 
     def test_claude_profile_environment_is_used_for_stdio(self):
         self.write_config(self.classic, env={

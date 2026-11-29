@@ -68,6 +68,12 @@ def check_stdio(python: Path, server: Path, *, env: dict[str, str],
                                     type(status.get("port")) is not int or status["port"] != expected_port):
                                 raise McpStdioProbeError("Installed MCP server did not reach YMM4 on the expected port")
                             report["status_port"] = status["port"]
+                            if "version" in status:
+                                version = status["version"]
+                                if (not isinstance(version, str) or not version
+                                        or len(version) > 128 or not version.isprintable()):
+                                    raise McpStdioProbeError("Installed MCP server returned an invalid YMM4 version")
+                                report["status_version"] = version
                         return report
 
     try:

@@ -31,3 +31,5 @@ YMM4の画面でポートを変更し、MCPサーバーを再起動します。C
 `check_installation.cmd` は認証付きHTTP statusに加え、インストール先のPythonを**実際に子プロセス起動**して、各Claude Desktopプロファイルの環境変数でMCP `initialize` と `tools/list` を実行します。`ymm4_interact`・`ymm4_preview`・`ymm4_analyze_video` の3ツールが見えなければ失敗します。危険な `ymm4_advanced` は設定で明示的に有効化した場合だけ公開されるため必須にしません。続けて読み取り専用の `ymm4_interact/get_info/status` を子プロセス経由で呼び、YMM4が稼働中であり、直接のHTTP検査とポートが一致することを確認します。成功時は `mcp_stdio: ready`、`mcp_status: running`、`mcp_profiles_checked` を返します。Claude DesktopのGUIからの操作は別途確認してください。失敗時にAPIキー・トークン・プロファイル環境変数を出力しません。
 
 CIでは `python -m unittest -v test_check_mcp_stdio` により同じSDKを用いた実プロセスのMCP初期化と、ローカルのテスト用HTTPサーバーへのstatus呼び出しを確認します。これはWindows/YMM4実機での配布・プラグイン読み込み確認とは区別してください。
+
+直接のHTTP検査とMCP経由のstatusは、ポートとプラグインのバージョンが一致する必要があります。複数のClaudeプロファイルや `--expected-port` で確認する既定の接続も、同じバージョンであることを照合します。
