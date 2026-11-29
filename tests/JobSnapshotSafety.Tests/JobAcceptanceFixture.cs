@@ -79,6 +79,61 @@ namespace YMM4McpPlugin
                 restored.PersistJobs();
             }
         }
+
+        internal static async Task CheckCancellation(string directory, ExportProjectIdentity source,
+            Action<bool, string> check)
+        {
+            McpSettings.DirectoryPath = directory;
+            var registry = new McpHttpServer();
+            var request = new Dictionary<string, object?> { ["output_path"] = Path.Combine(directory, "export.mp4") };
+
+            var queued = registry.CreateJob("export", request, "queued-export", source, out _, out _)!;
+            registry.CancelJob(queued.Id);
+            check(queued.Status == "cancelled" && queued.Phase == "cancelled" && queued.CancelRequested,
+                "A cancelled queued job must immediately expose a consistent terminal state");
+            bool invoked = false;
+            await registry.RunJob(queued, (_, _) =>
+                {
+                    invoked = true;
+                    return Task.CompletedTask;
+                })
+                .WaitAsync(TimeSpan.FromSeconds(10));
+            check(!invoked && queued.Status == "cancelled" && queued.Progress == 0,
+                "A worker scheduled after queued cancellation must not report running progress");
+
+            var completing = registry.CreateJob("export", request, "completed-export", source, out _, out _)!;
+            registry.UpdateJob(completing, "running");
+            using (completing.Cts.Token.Register(() => registry.UpdateJob(
+                completing, "completed", phase: "verify", progress: 100, message: "Verified output")))
+            {
+                registry.CancelJob(completing.Id);
+            }
+            check(completing.Status == "completed" && completing.Phase == "verify" &&
+                completing.Progress == 100 && completing.Message == "Verified output",
+                "A cancellation request must preserve a concurrent verified completion");
+
+            var running = registry.CreateJob("export", request, "interrupted-export", source, out _, out _)!;
+            var began = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+            using var testDeadline = new CancellationTokenSource(TimeSpan.FromSeconds(20));
+            var worker = registry.RunJob(running, async (_, token) =>
+            {
+                using var stop = CancellationTokenSource.CreateLinkedTokenSource(token, testDeadline.Token);
+                began.SetResult(true);
+                await Task.Delay(Timeout.Infinite, stop.Token);
+            });
+            await began.Task.WaitAsync(TimeSpan.FromSeconds(10));
+            registry.CancelAndPersistJobs();
+            await worker.WaitAsync(TimeSpan.FromSeconds(10));
+            check(running.Status == "interrupted" && running.Phase == "interrupted" &&
+                running.ErrorCode == "JOB_INTERRUPTED",
+                "A worker unwinding after shutdown must not overwrite the interrupted state");
+            var restored = new McpHttpServer();
+            restored.RestorePersistedJobs();
+            check(restored.FindIdempotentJob("interrupted-export")?.Status == "interrupted" &&
+                restored.FindIdempotentJob("queued-export")?.Status == "cancelled" &&
+                restored.FindIdempotentJob("completed-export")?.Status == "completed",
+                "A restart must retain the distinct terminal states");
+        }
     }
 
     internal static class McpSettings

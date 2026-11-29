@@ -94,7 +94,7 @@ namespace YMM4McpPlugin
             if (conflict)
                 return Failure("IDEMPOTENCY_KEY_CONFLICT", "idempotency_key は別の書き出し要求に使用されています");
             if (created)
-                RunJob(job, (running, token) => ExecuteExportJob(running, parsed.path, parsed.format, parsed.timeout, token));
+                _ = RunJob(job, (running, token) => ExecuteExportJob(running, parsed.path, parsed.format, parsed.timeout, token));
             return DescribeJob(job);
         }
 
@@ -121,14 +121,15 @@ namespace YMM4McpPlugin
             if (conflict)
                 return Failure("IDEMPOTENCY_KEY_CONFLICT", "再開キーは別の書き出し要求に使用されています");
             if (created)
-                RunJob(job, (running, token) => ExecuteExportJob(running, path, format, timeout, token));
+                _ = RunJob(job, (running, token) => ExecuteExportJob(running, path, format, timeout, token));
             return DescribeJob(job);
         }
 
         private async Task ExecuteExportJob(McpJob job, string outputPath, string format, int timeoutSeconds, CancellationToken token)
         {
-            UpdateJob(job, "running", phase: "prepare", progress: 5, message: "出力パイプラインを探索中",
-                checkpoint: new { output_path = outputPath, format });
+            if (!UpdateJob(job, "running", phase: "prepare", progress: 5, message: "出力パイプラインを探索中",
+                checkpoint: new { output_path = outputPath, format }))
+                return;
             // The timeout covers native invocation AND file verification, not just
             // the period after a native asynchronous export has returned.
             var deadline = DateTime.UtcNow.AddSeconds(timeoutSeconds);

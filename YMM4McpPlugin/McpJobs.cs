@@ -89,13 +89,21 @@ namespace YMM4McpPlugin
             {
                 if (!_jobs.TryGetValue(id, out job))
                     return Failure("JOB_NOT_FOUND", "ジョブが見つかりません: " + id);
-                if (job.Status is "completed" or "cancelled")
+                if (!IsActiveJob(job) || job.CancelRequested)
                     return DescribeJob(job);
                 job.CancelRequested = true;
+                if (job.Status == "queued")
+                {
+                    job.Status = "cancelled";
+                    job.Phase = "cancelled";
+                }
+                job.Message = "キャンセル要求を受け付けました";
+                job.UpdatedAt = DateTime.UtcNow.ToString("o");
             }
             try { job.Cts.Cancel(); } catch { }
-            UpdateJob(job, job.Status == "queued" ? "cancelled" : job.Status, message: "キャンセル要求を受け付けました");
-            return DescribeJob(job);
+            PersistJobs();
+            lock (_jobsLock)
+                return DescribeJob(job);
         }
 
         private object ResumeJob(string id)
@@ -160,12 +168,20 @@ namespace YMM4McpPlugin
             List<McpJob> running;
             lock (_jobsLock)
             {
-                running = _jobs.Values.Where(j => j.Status is "queued" or "running").ToList();
+                running = _jobs.Values.Where(IsActiveJob).ToList();
+                // Record the shutdown before cancellation wakes old workers.
+                foreach (var job in running)
+                {
+                    job.Status = "interrupted";
+                    job.Phase = "interrupted";
+                    job.Message = "サーバー停止により中断";
+                    job.ErrorCode = "JOB_INTERRUPTED";
+                    job.UpdatedAt = DateTime.UtcNow.ToString("o");
+                }
             }
             foreach (var job in running)
             {
                 try { job.Cts.Cancel(); } catch { }
-                UpdateJob(job, "interrupted", phase: "interrupted", message: "サーバー停止により中断", errorCode: "JOB_INTERRUPTED");
             }
             PersistJobs();
         }
@@ -275,11 +291,14 @@ namespace YMM4McpPlugin
             }
         }
 
-        private void UpdateJob(McpJob job, string? status = null, string? phase = null, int? progress = null,
+        private static bool IsActiveJob(McpJob job) => job.Status is "queued" or "running";
+
+        private bool UpdateJob(McpJob job, string? status = null, string? phase = null, int? progress = null,
             string? message = null, string? error = null, string? errorCode = null, object? result = null, object? checkpoint = null)
         {
             lock (_jobsLock)
             {
+                if (!IsActiveJob(job)) return false;
                 if (status != null) job.Status = status;
                 if (phase != null) job.Phase = phase;
                 if (progress != null) job.Progress = Math.Clamp(progress.Value, 0, 100);
@@ -291,19 +310,25 @@ namespace YMM4McpPlugin
                 job.UpdatedAt = DateTime.UtcNow.ToString("o");
             }
             PersistJobs();
+            return true;
         }
 
-        private void RunJob(McpJob job, Func<McpJob, CancellationToken, Task> work)
+        private Task RunJob(McpJob job, Func<McpJob, CancellationToken, Task> work)
         {
-            _ = Task.Run(async () =>
+            return Task.Run(async () =>
             {
                 try
                 {
-                    UpdateJob(job, "running", phase: "waiting_for_edit_lock", progress: 1, message: "編集ロック待ち");
+                    if (!UpdateJob(job, "running", phase: "waiting_for_edit_lock", progress: 1, message: "編集ロック待ち"))
+                        return;
                     await _editGate.WaitAsync(job.Cts.Token);
                     try
                     {
-                        if (job.CancelRequested) throw new OperationCanceledException();
+                        lock (_jobsLock)
+                        {
+                            if (!IsActiveJob(job)) return;
+                            if (job.CancelRequested) throw new OperationCanceledException(job.Cts.Token);
+                        }
                         await work(job, job.Cts.Token);
                     }
                     finally
