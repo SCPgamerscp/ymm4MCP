@@ -687,6 +687,14 @@ def _loudnorm_measurements(log):
     if len(measurements) != 1:
         raise ValueError("loudnorm input measurement missing or ambiguous")
     record = measurements[0]
+    # Short or silent tracks can have a usable input peak even when FFmpeg
+    # cannot measure integrated loudness. Accept its coherent sentinel
+    # record while continuing to reject isolated nonfinite metrics.
+    unmeasured_lufs = (record["input_i"] == "-inf"
+                       and record.get("output_i") == "-inf"
+                       and record.get("target_offset") == "inf")
+    silent_peak = (unmeasured_lufs and record.get("input_tp") == "-inf"
+                   and record.get("output_tp") == "-inf")
     # A valid input_i alongside corrupt auxiliary loudnorm measurements is
     # not a trustworthy first-pass result. Validate the complete measurement
     # instead of silently accepting NaN/Infinity or impossible loudness data.
@@ -694,6 +702,8 @@ def _loudnorm_measurements(log):
                                 ("input_lra", 0, 100),
                                 ("input_thresh", -100, 30),
                                 ("output_i", -100, 30)):
+        if (field == "output_i" and unmeasured_lufs) or (field == "input_tp" and silent_peak):
+            continue
         raw = record.get(field)
         if (type(raw) is not str or not re.fullmatch(
                 r"[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)", raw)):
@@ -708,7 +718,8 @@ def _loudnorm_measurements(log):
                                 ("output_lra", 0, 100),
                                 ("output_thresh", -100, 30),
                                 ("target_offset", -100, 100)):
-        if field not in record:
+        if (field not in record or (field == "target_offset" and unmeasured_lufs)
+                or (field == "output_tp" and silent_peak)):
             continue
         raw = record[field]
         if (type(raw) is not str or not re.fullmatch(
@@ -720,6 +731,8 @@ def _loudnorm_measurements(log):
     if ("normalization_type" in record
             and record["normalization_type"] not in ("dynamic", "linear")):
         raise ValueError("invalid loudnorm normalization_type")
+    if unmeasured_lufs:
+        return None, -math.inf if silent_peak else float(record["input_tp"])
     value = record["input_i"]
     if type(value) is not str or not re.fullmatch(
             r"[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)", value):
@@ -732,7 +745,10 @@ def _loudnorm_measurements(log):
 
 def _integrated_lufs_from_loudnorm(log):
     """Backward-compatible helper for LUFS-only callers and tests."""
-    return _loudnorm_measurements(log)[0]
+    integrated, _ = _loudnorm_measurements(log)
+    if integrated is None:
+        raise ValueError("loudnorm integrated loudness is unavailable")
+    return integrated
 
 
 def inspect(path, *, require_audio=True, sample_seconds=8, full_decode=False,
@@ -2063,20 +2079,28 @@ def inspect(path, *, require_audio=True, sample_seconds=8, full_decode=False,
                 issues.append({"code": "EXPORT_LOUDNESS_UNVERIFIABLE",
                                "severity": "error", "stream_ordinal": ordinal})
                 continue
-            integrated_loudness.append({"stream_ordinal": ordinal,
-                                        "integrated_lufs": round(lufs, 2)})
-            true_peaks.append({"stream_ordinal": ordinal,
-                               "true_peak_dbtp": round(true_peak, 2)})
-            if min_integrated_lufs is not None and lufs < min_integrated_lufs:
-                issues.append({"code": "EXPORT_LOUDNESS_TOO_QUIET",
-                               "severity": "error", "stream_ordinal": ordinal,
-                               "integrated_lufs": round(lufs, 2),
-                               "minimum_lufs": min_integrated_lufs})
-            if max_integrated_lufs is not None and lufs > max_integrated_lufs:
-                issues.append({"code": "EXPORT_LOUDNESS_TOO_LOUD",
-                               "severity": "error", "stream_ordinal": ordinal,
-                               "integrated_lufs": round(lufs, 2),
-                               "maximum_lufs": max_integrated_lufs})
+            peak_result = {"stream_ordinal": ordinal,
+                           "true_peak_dbtp": round(true_peak, 2) if math.isfinite(true_peak) else None}
+            if true_peak == -math.inf:
+                peak_result["silent"] = True
+            true_peaks.append(peak_result)
+            if lufs is None:
+                if min_integrated_lufs is not None or max_integrated_lufs is not None:
+                    issues.append({"code": "EXPORT_LOUDNESS_UNVERIFIABLE",
+                                   "severity": "error", "stream_ordinal": ordinal})
+            else:
+                integrated_loudness.append({"stream_ordinal": ordinal,
+                                            "integrated_lufs": round(lufs, 2)})
+                if min_integrated_lufs is not None and lufs < min_integrated_lufs:
+                    issues.append({"code": "EXPORT_LOUDNESS_TOO_QUIET",
+                                   "severity": "error", "stream_ordinal": ordinal,
+                                   "integrated_lufs": round(lufs, 2),
+                                   "minimum_lufs": min_integrated_lufs})
+                if max_integrated_lufs is not None and lufs > max_integrated_lufs:
+                    issues.append({"code": "EXPORT_LOUDNESS_TOO_LOUD",
+                                   "severity": "error", "stream_ordinal": ordinal,
+                                   "integrated_lufs": round(lufs, 2),
+                                   "maximum_lufs": max_integrated_lufs})
             if max_true_peak_dbtp is not None and true_peak > max_true_peak_dbtp:
                 issues.append({"code": "EXPORT_TRUE_PEAK_EXCEEDED",
                                "severity": "error", "stream_ordinal": ordinal,

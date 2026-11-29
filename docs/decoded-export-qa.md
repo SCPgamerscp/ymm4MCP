@@ -72,7 +72,7 @@ MCPの `get_info/decoded_export_qa` は、Python MCPサーバーが動いてい�
 {"action":"qa_gate","decoded_export_check":{"path":"C:/Videos/final.mp4","full_decode":true,"min_integrated_lufs":-24,"max_integrated_lufs":-12,"max_true_peak_dbtp":-1}}
 ```
 
-`true_peaks` に `[{"stream_ordinal":0,"true_peak_dbtp":-2.1}]` を返します。上限超過は `EXPORT_TRUE_PEAK_EXCEEDED`（error）です。測定失敗や時間切れはLUFSと同じエラーで不合格です。LUFSとTrue Peakの両方を指定しても、同一トラックのFFmpeg全尺測定は**1回**だけ実行します。`full_decode:true` が必須で、無指定時の追加測定はありません。これは**出力音声を変更・正規化する機能ではなく、完成ファイルの検品**です。トラック別のピークであり、複数トラックを再生時にミックスした合成ピークの保証ではありません。
+`true_peaks` に `[{"stream_ordinal":0,"true_peak_dbtp":-2.1}]` を返します。上限超過は `EXPORT_TRUE_PEAK_EXCEEDED`（error）です。 短い音声などでLUFSが測れなくても、有効なTrue Peakは判定に使います。完全無音は `true_peak_dbtp: null` と `silent: true` を返します。LUFSの閾値を指定した場合は、LUFSの測定不能もエラーとして報告します。測定失敗や時間切れはLUFSと同じエラーで不合格です。LUFSとTrue Peakの両方を指定しても、同一トラックのFFmpeg全尺測定は**1回**だけ実行します。`full_decode:true` が必須で、無指定時の追加測定はありません。これは**出力音声を変更・正規化する機能ではなく、完成ファイルの検品**です。トラック別のピークであり、複数トラックを再生時にミックスした合成ピークの保証ではありません。
 
 ## オプション：全トラックの末尾までの継続確認
 
