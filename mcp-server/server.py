@@ -609,17 +609,27 @@ async def create_from_template(args: dict) -> dict:
     current = await ymm4_get("/project")
     if not _template_project_is_saved(current):
         return {"success": False, "error_code": "CURRENT_PROJECT_NOT_SAVED", "details": current}
+    current_path = current.get("projectPath")
+    if ("projectPath" not in current or
+            (current_path is not None and
+             (not isinstance(current_path, str) or
+              (current_path.strip() and not is_absolute_media_path(current_path))))):
+        return {"success": False, "error_code": "TEMPLATE_CURRENT_PROJECT_UNAVAILABLE", "details": current}
+    current_path = (current_path.strip() or None) if isinstance(current_path, str) else None
     if dry_run:
         return {"success": True, "dry_run": True, "template_path": template,
-                "destination_path": destination, "current_project_path": current.get("projectPath"),
+                "destination_path": destination, "current_project_path": current_path,
                 "steps": ["open_template", "save_as_new_path", "verify_project_path"]}
     capabilities = await ymm4_get("/capabilities")
     features = capabilities.get("features") if isinstance(capabilities, dict) else None
     if (not isinstance(features, dict) or _template_receipt_outcome(capabilities) is not True or
             features.get("guarded_template_save") is not True):
         return {"success": False, "error_code": "TEMPLATE_GUARDED_SAVE_UNAVAILABLE"}
+    if features.get("guarded_template_open") is not True:
+        return {"success": False, "error_code": "TEMPLATE_GUARDED_OPEN_UNAVAILABLE"}
     try:
-        opened = await ymm4_post("/project/open", {"path": template})
+        opened = await ymm4_post("/project/open-template", {
+            "path": template, "expected_current_project_path": current_path})
     except Exception as exc:
         return {"success": False, "error_code": "TEMPLATE_OPEN_OUTCOME_UNKNOWN",
                 "outcome_unknown": True, "error": str(exc)}
@@ -628,7 +638,9 @@ async def create_from_template(args: dict) -> dict:
         return {"success": False, "error_code": "TEMPLATE_OPEN_OUTCOME_UNKNOWN",
                 "outcome_unknown": True, "details": opened}
     if open_outcome is False:
-        return {"success": False, "error_code": "TEMPLATE_OPEN_FAILED", "details": opened}
+        code = ("TEMPLATE_CURRENT_PROJECT_CHANGED" if opened.get("error_code") == "TEMPLATE_CURRENT_PROJECT_CHANGED"
+                else "TEMPLATE_OPEN_FAILED")
+        return {"success": False, "error_code": code, "details": opened}
     opened_state = None
     for attempt in range(20):
         try:

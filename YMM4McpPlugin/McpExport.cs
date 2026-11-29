@@ -164,26 +164,42 @@ namespace YMM4McpPlugin
                 result: new { output_path = outputPath, invoked = started.method });
         }
 
-        private async Task<object> OpenProject(HttpListenerRequest req)
+        private async Task<object> OpenProject(HttpListenerRequest req, bool templateOpen = false)
         {
             var body = await ReadBody(req);
             string path = RequireAbsolutePath(body, "path");
-            bool force = GetBool(body, "force", false);
+            bool force = !templateOpen && GetBool(body, "force", false);
+            string? expectedCurrent = null;
+            if (templateOpen)
+            {
+                if (!body.TryGetValue("expected_current_project_path", out var expected) ||
+                    (expected.ValueKind != JsonValueKind.Null && expected.ValueKind != JsonValueKind.String))
+                    throw new ArgumentException("expected_current_project_path must be an absolute path or null");
+                if (expected.ValueKind == JsonValueKind.String)
+                    expectedCurrent = RequireAbsolutePath(body, "expected_current_project_path");
+            }
             if (!path.EndsWith(".ymmp", StringComparison.OrdinalIgnoreCase))
                 throw new ArgumentException("project path must end with .ymmp");
             if (!File.Exists(path))
                 return Failure("FILE_NOT_FOUND", "プロジェクトファイルがありません: " + path);
             return await RunOnUi(async () =>
             {
-                var vm = GetMainViewModel();
-                var model = vm == null ? null : GetMainModel(vm);
-                object? value = vm == null ? null : GetPropValue(vm, "IsSaved") ??
-                    (model == null ? null : GetPropValue(model, "IsSaved"));
-                bool? isSaved = value is bool saved ? saved : null;
-                if (!force && isSaved == false)
-                    return Failure("UNSAVED_CHANGES", "現在のプロジェクトに未保存の変更があります。保存するか force=true を指定してください");
-                if (!force && isSaved == null)
-                    return Failure("PROJECT_SAVE_STATE_UNKNOWN", "保存状態を確認できません。現在のプロジェクトを確認してから force=true を指定してください");
+                bool? isSaved = CurrentProjectSaveState();
+                if (templateOpen)
+                {
+                    string? current = CurrentProjectPath();
+                    bool sameProject = expectedCurrent == null ? current == null :
+                        EditCheckpointSafety.SameProject(expectedCurrent, current);
+                    if (isSaved is not true || !sameProject)
+                        return Failure("TEMPLATE_CURRENT_PROJECT_CHANGED", "現在のプロジェクトが切り替わったか、保存状態を確認できません");
+                }
+                else if (!force)
+                {
+                    if (isSaved == false)
+                        return Failure("UNSAVED_CHANGES", "現在のプロジェクトに未保存の変更があります。保存するか force=true を指定してください");
+                    if (isSaved == null)
+                        return Failure("PROJECT_SAVE_STATE_UNKNOWN", "保存状態を確認できません。現在のプロジェクトを確認してから force=true を指定してください");
+                }
                 var invoked = InvokeNamed(OpenMethodHints, path);
                 if (!invoked.ok)
                     return Failure("OPEN_METHOD_UNAVAILABLE", "プロジェクトをパス指定で開く方法が見つかりません");

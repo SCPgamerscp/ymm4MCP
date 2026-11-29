@@ -238,6 +238,7 @@ namespace YMM4McpPlugin
                     ("POST", "/api/playback/stop") => await PlaybackControl("stop"),
                     ("POST", "/api/project/save") => SaveCurrentProject(),
                     ("POST", "/api/project/open") => await OpenProject(req),
+                    ("POST", "/api/project/open-template") => await OpenProject(req, templateOpen: true),
                     ("POST", "/api/project/save-as") => await SaveProjectAs(req),
                     ("POST", "/api/project/save-template-as") => await SaveProjectAs(req, templateCopy: true),
                     // ── 全機能アクセス用 汎用API ──────────────────────
@@ -299,6 +300,7 @@ namespace YMM4McpPlugin
                 resumable_jobs = true, transactions = true, scene_transactions = true,
                 checkpoints = true, keyframe_api = true,
                 automatic_visual_audio_qa = false, project_open_save_as = true, guarded_template_save = true,
+                guarded_template_open = true,
                 declarative_edits = true, idempotent_edits = true
             },
             limitations = new[] { "Native operations require an open YMM4 timeline and a compatible MainModel signature.",
