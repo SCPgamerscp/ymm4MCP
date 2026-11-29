@@ -579,7 +579,13 @@ async def restore_checkpoint_backup(checkpoint_id: str) -> dict:
     if not isinstance(restored, dict):
         return {**unknown, "details": restored}
     if restored.get("success") is False:
-        if restored.get("error_code") == "NOT_FOUND":
+        code = restored.get("error_code")
+        outcome_unknown = restored.get("outcome_unknown", False)
+        if code == "RESTORE_OUTCOME_UNKNOWN" and outcome_unknown is True:
+            return restored
+        if outcome_unknown is not False or not isinstance(code, str) or not code:
+            return {**unknown, "details": restored}
+        if code == "NOT_FOUND":
             return {"success": False, "error_code": "CHECKPOINT_RESTORE_UNAVAILABLE",
                     "checkpoint_id": checkpoint_id, "details": restored}
         return restored
@@ -594,13 +600,21 @@ async def restore_checkpoint_backup(checkpoint_id: str) -> dict:
             _same_project_path(backup, original) or
             not isinstance(digest, str) or re.fullmatch(r"[0-9a-fA-F]{64}", digest) is None):
         return {**unknown, "details": restored}
+    expected_filename = checkpoint_id + ".ymmp"
+    if ntpath.splitdrive(backup)[0]:
+        filename_matches = ntpath.normcase(ntpath.basename(backup)) == ntpath.normcase(expected_filename)
+    else:
+        filename_matches = backup.rsplit("/", 1)[-1] == expected_filename
+    if not filename_matches:
+        return {**unknown, "details": restored}
     try:
         expected_project = project_identity({"success": True, "projectPath": backup})
         opened = await ymm4_get("/project")
         opened_project = project_identity(opened)
     except (httpx.HTTPError, ValueError) as exc:
         return {**unknown, "backup_path": backup, "error": str(exc)}
-    if opened_project != expected_project or opened.get("isSaved") is not True:
+    if (opened_project != expected_project or opened.get("isSaved") is not True or
+            opened.get("outcome_unknown", False) is not False):
         return {**unknown, "backup_path": backup, "verification": opened,
                 "error": "指定したバックアップが保存済みプロジェクトとして開かれていることを確認できません"}
     return restored

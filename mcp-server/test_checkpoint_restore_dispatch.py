@@ -39,6 +39,7 @@ class CheckpointRestoreDispatchTests(unittest.IsolatedAsyncioTestCase):
             {**OPENED, "isSaved": False},
             {**OPENED, "isSaved": 1},
             {**OPENED, "error_code": "UNAVAILABLE"},
+            {**OPENED, "outcome_unknown": True},
             None,
             httpx.ReadTimeout("project readback timed out"),
             ValueError("invalid project JSON"),
@@ -115,13 +116,33 @@ class CheckpointRestoreDispatchTests(unittest.IsolatedAsyncioTestCase):
         for reply in (None, {"success": True, "removed": 3},
                       {**RESTORED, "checkpoint_id": "cp_00000000"},
                       {**RESTORED, "backup_sha256": "abc"},
-                      {**RESTORED, "backup_path": "C:/PROJECTS/original.ymmp"}):
+                      {**RESTORED, "backup_path": "C:/PROJECTS/original.ymmp"},
+                      {**RESTORED, "backup_path": "C:/checkpoints/cp_00000000.ymmp"},
+                      {**RESTORED, "backup_path": "/checkpoints/CP_12345678.ymmp"}):
             with self.subTest(reply=reply), \
-                 patch.object(server, "ymm4_post", AsyncMock(return_value=reply)) as post:
+                 patch.object(server, "ymm4_post", AsyncMock(return_value=reply)) as post, \
+                 patch.object(server, "ymm4_get", new_callable=AsyncMock) as get:
                 result = await server.dispatch(RESTORE)
             self.assertEqual(result["error_code"], "RESTORE_OUTCOME_UNKNOWN")
             self.assertTrue(result["outcome_unknown"])
             post.assert_awaited_once()
+            get.assert_not_awaited()
+
+    async def test_backup_filename_accepts_windows_case_aliases(self):
+        receipt = {**RESTORED, "backup_path": "c:\\CHECKPOINTS\\CP_12345678.YMMP"}
+        with (patch.object(server, "ymm4_post", AsyncMock(return_value=receipt)),
+              patch.object(server, "ymm4_get", AsyncMock(return_value=OPENED))):
+            self.assertEqual(await server.dispatch(RESTORE), receipt)
+
+    async def test_indeterminate_failure_cannot_claim_the_restore_route_is_unavailable(self):
+        for flag in (True, None, 0, "false"):
+            receipt = {"success": False, "error_code": "NOT_FOUND", "outcome_unknown": flag}
+            with self.subTest(flag=flag), \
+                 patch.object(server, "ymm4_post", AsyncMock(return_value=receipt)) as post:
+                result = await server.dispatch(RESTORE)
+                self.assertEqual(result["error_code"], "RESTORE_OUTCOME_UNKNOWN")
+                self.assertIs(result["outcome_unknown"], True)
+                post.assert_awaited_once()
 
     async def test_only_explicit_false_outcome_unknown_can_confirm_restore(self):
         for flag in (True, None, 0, "false", False):
