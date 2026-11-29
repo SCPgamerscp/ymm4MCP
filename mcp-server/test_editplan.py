@@ -85,6 +85,20 @@ class ParsePlanTests(unittest.TestCase):
         self.assertNotEqual(editplan.snapshot_hash(items),
                             editplan.snapshot_hash([{**items[0], "revision": "r2"}, items[1]]))
 
+    def test_snapshot_hash_uses_the_same_legacy_media_source_as_reconciliation(self):
+        current = video_item()
+        source = current["source_path"]
+        without_source = {key: value for key, value in current.items() if key != "source_path"}
+        for alias in ("path", "source"):
+            with self.subTest(alias=alias):
+                same = {**without_source, alias: source}
+                changed = {**same, alias: "C:/Videos/different.mp4"}
+                self.assertEqual(editplan.current_fingerprint(current), editplan.current_fingerprint(same))
+                self.assertEqual(editplan.snapshot_hash([current]), editplan.snapshot_hash([same]))
+                self.assertNotEqual(editplan.snapshot_hash([same]), editplan.snapshot_hash([changed]))
+        self.assertEqual(editplan.snapshot_hash([current]), editplan.snapshot_hash([
+            {**current, "path": "C:/Videos/ignored.mp4", "source": "C:/Videos/ignored.mp4"}]))
+
     def test_assigns_sequential_frames_and_hashes_stably(self):
         parsed = editplan.parse_plan(sample_plan())
         items = editplan.flatten_items(parsed)
@@ -382,6 +396,27 @@ class EditPlanDispatchTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result["error_code"], "SNAPSHOT_HASH_MISMATCH")
         self.assertNotEqual(result["expected_snapshot_hash"], result["actual_snapshot_hash"])
         post.assert_not_awaited()
+
+    async def test_reviewed_snapshot_rejects_a_legacy_media_path_change_before_writes(self):
+        item = video_item(layer=2)
+        del item["source_path"]
+        for alias in ("path", "source"):
+            with self.subTest(alias=alias):
+                original = {**item, alias: "C:/Videos/before.mp4"}
+                changed = {**item, alias: "C:/Videos/after.mp4"}
+                gets = [{"characters": []}, {"items": [original]},
+                        {"success": True, "exists": True}, {"items": [changed]},
+                        {"items": [changed, video_item("native:new")]}]
+                with (
+                    patch.object(server, "ymm4_get", AsyncMock(side_effect=gets)),
+                    patch.object(server, "ymm4_post", AsyncMock(
+                        return_value={**video_item("native:new"), "success": True})) as post,
+                ):
+                    result = await server.dispatch({"action": "apply_edit", **one_video_plan(),
+                                                    "expected_snapshot_hash": editplan.snapshot_hash([original])})
+                self.assertEqual(result.get("error_code"), "SNAPSHOT_HASH_MISMATCH")
+                self.assertFalse(result["rolled_back"])
+                post.assert_not_awaited()
 
     async def test_reviewed_snapshot_is_rechecked_after_media_and_project_validation(self):
         initial_hash = editplan.snapshot_hash([])

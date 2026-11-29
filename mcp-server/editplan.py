@@ -265,6 +265,11 @@ def snapshot_hash(items):
             raise ValueError("duplicate item_id in timeline snapshot")
         seen_ids.add(item_id)
         row = {key: item[key] for key in fields if key in item}
+        # Reconciliation also reads legacy path/source fields. Hash their
+        # effective value so changes to those clips invalidate a review.
+        source = _current_media_source(item)
+        if source:
+            row["source_path"] = source
         try:
             # The default JSON encoder permits NaN/Infinity, which are not
             # valid JSON values and must not become trusted snapshot hashes.
@@ -341,11 +346,14 @@ def _fingerprint(kind, layer, text=None, character=None, source=None):
     return (kind, layer, text)
 
 
+def _current_media_source(item):
+    return item.get("source_path") or item.get("path") or item.get("source")
+
+
 def current_fingerprint(item):
     kind = host_kind(item.get("type"))
     return _fingerprint(kind, item.get("layer"), text=item.get("text"),
-                        character=item.get("character"),
-                        source=item.get("source_path") or item.get("path") or item.get("source"))
+                        character=item.get("character"), source=_current_media_source(item))
 
 
 def desired_fingerprint(item):
