@@ -92,13 +92,12 @@ def _timeline_identity_error(before, after):
     return None
 
 
-async def verify_snapshot(get, items, *, initial_inventory=None, hash_timeline=False):
+async def verify_snapshot(get, items, *, initial_inventory=None):
     # The caller's reference snapshot can be malformed too. Fail closed
     # instead of raising before we have a chance to return a QA failure.
     try:
-        timeline_id = initial_inventory.get("timeline_id") if hash_timeline and initial_inventory is not None else None
         _validate_observable_fields(items)
-        expected = editplan.snapshot_hash(items, timeline_id=timeline_id)
+        expected = editplan.snapshot_hash(items)
     except Exception as exc:
         return {"success": False, "error_code": "SNAPSHOT_VERIFY_UNKNOWN", "error": str(exc)}
     try:
@@ -111,7 +110,7 @@ async def verify_snapshot(get, items, *, initial_inventory=None, hash_timeline=F
             if identity_error is not None:
                 return identity_error
         _validate_observable_fields(current["items"])
-        actual = editplan.snapshot_hash(current["items"], timeline_id=timeline_id)
+        actual = editplan.snapshot_hash(current["items"])
     except Exception as exc:
         return {"success": False, "error_code": "SNAPSHOT_VERIFY_UNKNOWN", "error": str(exc)}
     if actual != expected:

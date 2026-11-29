@@ -248,7 +248,7 @@ def plan_hash(plan):
     return hashlib.sha256(encoded.encode("utf-8")).hexdigest()
 
 
-def snapshot_hash(items, *, timeline_id=None):
+def snapshot_hash(items):
     """Fingerprint the observable timeline state regardless of item ordering."""
     if not isinstance(items, list) or any(not isinstance(item, dict) for item in items):
         raise ValueError("items must be an array of objects")
@@ -273,12 +273,12 @@ def snapshot_hash(items, *, timeline_id=None):
         except (TypeError, ValueError, OverflowError) as exc:
             raise ValueError("snapshot contains invalid or non-finite values") from exc
     encoded_rows.sort()
-    digest = hashlib.sha256(json.dumps(encoded_rows, ensure_ascii=False,
-                                       separators=(",", ":")).encode("utf-8")).hexdigest()
-    return bind_snapshot_hash(digest, timeline_id)
+    return hashlib.sha256(json.dumps(encoded_rows, ensure_ascii=False,
+                                     separators=(",", ":")).encode("utf-8")).hexdigest()
 
 
 def bind_snapshot_hash(digest, timeline_id):
+    """Bind a reviewed EditPlan snapshot to its live timeline when available."""
     if timeline_id is None:
         return digest
     if not isinstance(timeline_id, str) or re.fullmatch(r"timeline:[0-9a-f]{32}", timeline_id) is None:

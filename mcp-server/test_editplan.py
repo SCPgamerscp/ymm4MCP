@@ -429,7 +429,9 @@ class EditPlanDispatchTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_reviewed_snapshot_rejects_incomplete_or_switched_inventory(self):
         initial = {"items": [], "count": 0, "timeline_id": "timeline:" + "a" * 32}
+        initial_hash = editplan.bind_snapshot_hash(editplan.snapshot_hash([]), initial["timeline_id"])
         for after, code in (
+            ({**initial, "items": [video_item()], "count": 1}, "SNAPSHOT_HASH_MISMATCH"),
             ({**initial, "count": 1}, "ITEMS_INVENTORY_INCOMPLETE"),
             ({**initial, "timeline_id": "timeline:" + "b" * 32}, "TIMELINE_CHANGED"),
             ({"items": [], "count": 0}, "TIMELINE_ID_UNAVAILABLE"),
@@ -445,11 +447,14 @@ class EditPlanDispatchTests(unittest.IsolatedAsyncioTestCase):
                             **expected, "success": True})) as post,
                     ):
                         result = await server.dispatch({"action": action, **one_video_plan(),
-                                                        "expected_snapshot_hash": editplan.snapshot_hash(
-                                                            [], timeline_id=initial["timeline_id"])})
+                                                        "expected_snapshot_hash": initial_hash})
                     post.assert_not_awaited()
                     self.assertEqual(result["error_code"], code)
                     self.assertFalse(result["rolled_back"])
+                    if code == "SNAPSHOT_HASH_MISMATCH":
+                        self.assertEqual(result["expected_snapshot_hash"], initial_hash)
+                        self.assertEqual(result["actual_snapshot_hash"], editplan.bind_snapshot_hash(
+                            editplan.snapshot_hash(after["items"]), initial["timeline_id"]))
 
     async def test_expected_plan_hash_mismatch_stops_before_host_call(self):
         with patch.object(server, "ymm4_get", new_callable=AsyncMock) as get, \
