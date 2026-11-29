@@ -131,6 +131,8 @@ class DuckingDispatchTests(unittest.IsolatedAsyncioTestCase):
             ({**initial, "timeline_id": "timeline:" + "b" * 32}, "BGM_DUCKING_TIMELINE_CHANGED"),
             ({"items": ITEMS["items"], "count": 2}, "BGM_DUCKING_TIMELINE_ID_UNAVAILABLE"),
             ({**initial, "count": 3}, "BGM_DUCKING_ITEMS_INVENTORY_INCOMPLETE"),
+            ({**initial, "success": True, "outcome_unknown": True}, "BGM_DUCKING_ITEMS_UNAVAILABLE"),
+            ({**initial, "success": True, "outcome_unknown": 0}, "BGM_DUCKING_ITEMS_UNAVAILABLE"),
         ):
             with self.subTest(code=code):
                 gets = [initial, KEYS, project, current, KEYS]

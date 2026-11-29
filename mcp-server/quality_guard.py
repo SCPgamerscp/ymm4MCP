@@ -110,6 +110,8 @@ async def verify_snapshot(get, items, *, initial_inventory=None):
             if identity_error is not None:
                 return identity_error
         _validate_observable_fields(current["items"])
+        if current.get("outcome_unknown", False) is not False:
+            return {"success": False, "error_code": "ITEMS_UNAVAILABLE", "details": current}
         actual = editplan.snapshot_hash(current["items"])
     except Exception as exc:
         return {"success": False, "error_code": "SNAPSHOT_VERIFY_UNKNOWN", "error": str(exc)}
