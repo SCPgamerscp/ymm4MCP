@@ -21,6 +21,20 @@ class AssetDispatchTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(result["error_code"], code)
             self.assertNotIn("assets", result)
 
+    async def test_unused_assets_are_not_certified_for_duplicate_item_ids(self):
+        scan = {"success": True, "assets": [{"path": "C:/Media/spare.mp4"}]}
+        inventory = {"count": 2, "items": [
+            {"item_id": "duplicate", "type": "VideoItem", "source_path": "C:/Media/used.mp4"},
+            {"item_id": "duplicate", "type": "ImageItem", "source_path": "C:/Media/image.png"},
+        ]}
+        with patch.object(server, "ymm4_get", AsyncMock(side_effect=[scan, inventory])):
+            result = await server.dispatch({"action": "get_info", "sub_action": "assets",
+                                            "directory": "C:/Media", "include_usage": True,
+                                            "unused_only": True})
+        self.assertFalse(result["success"])
+        self.assertEqual(result["error_code"], "ITEM_ID_AMBIGUOUS")
+        self.assertNotIn("assets", result)
+
     async def test_usage_keeps_posix_paths_case_sensitive(self):
         scan = {"success": True, "assets": [{"path": "/media/Clip.mp4"}, {"path": "/media/clip.mp4"}]}
         items = {"count": 1, "items": [{"item_id": "native:1", "source_path": "/media/Clip.mp4"}]}

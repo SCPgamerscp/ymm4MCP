@@ -68,6 +68,19 @@ class MissingAssetTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(result["error_code"], code)
             get.assert_awaited_once_with("/items")
 
+    async def test_duplicate_item_ids_stop_before_file_availability_checks(self):
+        inventory = {"count": 2, "items": [
+            {"item_id": "duplicate", "type": "ImageItem", "source_path": "C:/Media/image.png"},
+            {"item_id": "duplicate", "type": "TextItem"},
+        ]}
+        with patch.object(server, "ymm4_get", AsyncMock(side_effect=[
+                inventory, {"success": True, "exists": True}])) as get:
+            result = await server.dispatch({"action": "get_info", "sub_action": "missing_assets"})
+        self.assertFalse(result["success"])
+        self.assertEqual(result["error_code"], "ITEM_ID_AMBIGUOUS")
+        self.assertEqual(result["item_id"], "duplicate")
+        get.assert_awaited_once_with("/items")
+
     async def test_deduplicates_paths_and_reports_unknown_sources(self):
         items = {"success": True, "items": [
             {"item_id": "a", "type": "VideoItem", "source_path": "C:/Media/x.mp4"},

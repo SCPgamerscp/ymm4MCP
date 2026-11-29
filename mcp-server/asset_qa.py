@@ -117,8 +117,15 @@ def inventory_error(snapshot: object, *, require_receipt: bool = False) -> dict 
         if type(count) is not int or count != len(items):
             return {"success": False, "error_code": "ITEMS_INVENTORY_INCOMPLETE",
                     "reported_count": count, "observed_count": len(items)}
-    if any(not isinstance(item, dict) for item in items):
-        return {"success": False, "error_code": "ITEMS_UNAVAILABLE"}
+    seen_ids = set()
+    for item in items:
+        if not isinstance(item, dict):
+            return {"success": False, "error_code": "ITEMS_UNAVAILABLE"}
+        item_id = item.get("item_id")
+        if _valid_item_id(item_id):
+            if item_id in seen_ids:
+                return {"success": False, "error_code": "ITEM_ID_AMBIGUOUS", "item_id": item_id}
+            seen_ids.add(item_id)
     return None
 
 
