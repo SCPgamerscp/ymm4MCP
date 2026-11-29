@@ -50,31 +50,39 @@ namespace YMM4McpPlugin
             var registry = new McpHttpServer();
             var request = new Dictionary<string, object?> { ["output_path"] = Path.Combine(directory, "export.mp4") };
             var acceptedIds = new Dictionary<string, string>();
-            for (int i = 0; i < 34; i++)
+            for (int i = 0; i < 84; i++)
             {
                 string key = "pending-" + i;
                 var pending = registry.CreateJob("export", request, key, source, out _, out _)!;
                 acceptedIds.Add(key, pending.Id);
                 if (i == 0) registry.UpdateJob(pending, "running");
             }
-            for (int i = 0; i < 35; i++)
+            for (int i = 0; i < 82; i++)
             {
                 var finished = registry.CreateJob("export", request, "finished-" + i, source, out _, out _)!;
                 registry.UpdateJob(finished, "completed");
                 finished.UpdatedAt = DateTime.UnixEpoch.AddMinutes(i).ToString("o");
             }
+            check(registry._jobs.Values.Count(job => job.Status == "completed") <= 80 &&
+                    registry.FindIdempotentJob("finished-0") == null,
+                "In-memory pruning must still cap finished history");
             registry.PersistJobs();
 
             for (int restart = 0; restart < 2; restart++)
             {
                 var restored = new McpHttpServer();
                 restored.RestorePersistedJobs();
+                string newKey = "new-after-restart-" + restart;
+                var next = restored.CreateJob("export", request, newKey, source, out bool created, out bool conflict);
+                check(created && !conflict && next != null, "A new job must be accepted after recovery");
+                if (next != null)
+                    acceptedIds.Add(newKey, next.Id);
                 check(acceptedIds.All(entry => restored.FindIdempotentJob(entry.Key) is McpJob job &&
-                        job.Id == entry.Value && job.Status == "interrupted"),
-                    "Queued, running and restored interrupted jobs must survive newer finished jobs");
+                        job.Id == entry.Value && job.Status == (entry.Key == newKey ? "queued" : "interrupted")),
+                    "Recovered work must stay accessible after accepting a new job");
                 check(restored._jobs.Values.Count(job => job.Status == "completed") == 30 &&
-                        restored.FindIdempotentJob("finished-4") == null &&
-                        restored.FindIdempotentJob("finished-5") != null,
+                        restored.FindIdempotentJob("finished-51") == null &&
+                        restored.FindIdempotentJob("finished-52") != null,
                     "Only the most recent thirty finished jobs should be kept in history");
                 restored.PersistJobs();
             }

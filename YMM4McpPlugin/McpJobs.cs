@@ -281,8 +281,9 @@ namespace YMM4McpPlugin
         private void PruneJobsLocked()
         {
             if (_jobs.Count <= 80) return;
-            foreach (var old in _jobs.Values.Where(j => j.Status is "completed" or "failed" or "cancelled" or "interrupted")
-                         .OrderBy(j => j.UpdatedAt).Take(_jobs.Count - 50).ToArray())
+            var history = _jobs.Values.Where(job => !NeedsRecoverySnapshot(job)).ToArray();
+            if (history.Length <= 80) return;
+            foreach (var old in history.OrderBy(job => job.UpdatedAt, StringComparer.Ordinal).Take(history.Length - 50))
             {
                 _jobs.Remove(old.Id);
                 if (!string.IsNullOrEmpty(old.IdempotencyKey))
