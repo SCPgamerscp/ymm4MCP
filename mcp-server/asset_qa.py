@@ -96,6 +96,32 @@ def _ambiguous_posix_path(path: str) -> bool:
     return any(part in ("", ".", "..") for part in parts[1:])
 
 
+def source_path_key(path: str) -> str:
+    """Match Windows path aliases without folding distinct POSIX paths."""
+    if ntpath.splitdrive(path)[0]:
+        return ntpath.normcase(ntpath.normpath(path))
+    return posixpath.normpath(path)
+
+
+def inventory_error(snapshot: object, *, require_receipt: bool = False) -> dict | None:
+    if (not isinstance(snapshot, dict) or
+            ("success" in snapshot and snapshot["success"] is not True) or
+            (require_receipt and "success" not in snapshot and "count" not in snapshot) or
+            "error" in snapshot or "error_code" in snapshot or
+            snapshot.get("outcome_unknown", False) is not False or
+            not isinstance(snapshot.get("items"), list)):
+        return {"success": False, "error_code": "ITEMS_UNAVAILABLE", "details": snapshot}
+    items = snapshot["items"]
+    if "count" in snapshot:
+        count = snapshot["count"]
+        if type(count) is not int or count != len(items):
+            return {"success": False, "error_code": "ITEMS_INVENTORY_INCOMPLETE",
+                    "reported_count": count, "observed_count": len(items)}
+    if any(not isinstance(item, dict) for item in items):
+        return {"success": False, "error_code": "ITEMS_UNAVAILABLE"}
+    return None
+
+
 def report(availability: dict) -> dict:
     if (not isinstance(availability, dict) or availability.get("success") is not True or
             "error" in availability or "error_code" in availability):
@@ -142,11 +168,7 @@ def report(availability: dict) -> dict:
         item_ids = source.get("item_ids")
         if not isinstance(item_ids, list) or not item_ids:
             raise ValueError("asset source entries require item IDs")
-        # POSIX paths are case-sensitive and backslash is a literal character.
-        # ntpath would incorrectly merge distinct source files.
-        path = source["path"]
-        canonical_path = (ntpath.normcase(ntpath.normpath(path))
-                          if ntpath.splitdrive(path)[0] else posixpath.normpath(path))
+        canonical_path = source_path_key(source["path"])
         if canonical_path in seen_paths:
             raise ValueError("asset source path appears in multiple states")
         seen_paths.add(canonical_path)

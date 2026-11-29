@@ -2,10 +2,31 @@
 import unittest
 from unittest.mock import AsyncMock, patch
 
+import httpx
 import server
 
 
 class MissingAssetTests(unittest.IsolatedAsyncioTestCase):
+    async def test_only_matching_media_receipts_count_as_checked(self):
+        snapshot = {"count": 2, "items": [
+            {"item_id": "a", "type": "VideoItem", "source_path": "/media/Clip.mp4"},
+            {"item_id": "b", "type": "AudioItem", "source_path": "/media/clip.mp4"}]}
+        for uncertain in (
+                {"success": True, "exists": True, "path": "/media/clip.mp4"},
+                {"success": True, "exists": False, "path": None},
+                {"success": True, "exists": True, "outcome_unknown": True},
+                httpx.ReadTimeout("media read timed out"),
+                ValueError("invalid media JSON")):
+            with self.subTest(uncertain=uncertain), patch.object(server, "ymm4_get", AsyncMock(
+                    side_effect=[snapshot, uncertain,
+                                 {"success": True, "exists": False, "path": "/media/clip.mp4"}])) as get:
+                result = await server.dispatch({"action": "get_info", "sub_action": "missing_assets"})
+            self.assertFalse(result["complete"])
+            self.assertEqual(result["checked_count"], 1)
+            self.assertEqual(result["unchecked"], [{"path": "/media/Clip.mp4", "item_ids": ["a"]}])
+            self.assertEqual(result["missing"], [{"path": "/media/clip.mp4", "item_ids": ["b"]}])
+            self.assertEqual(get.await_count, 3)
+
     async def test_native_inventory_without_success_flag_checks_media(self):
         snapshot = {"count": 1, "items": [{"item_id": "native:video", "type": "VideoItem",
                                           "source_path": "C:/Media/missing.mp4"}]}
