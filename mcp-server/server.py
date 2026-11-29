@@ -558,6 +558,17 @@ def _template_receipt_outcome(receipt: object) -> bool | None:
     return receipt["success"]
 
 
+def _template_write_outcome(receipt: object, action: str, path: str) -> bool | None:
+    outcome = _template_receipt_outcome(receipt)
+    if outcome is not True:
+        return outcome
+    reported = receipt.get("path")
+    if (receipt.get("action") != action or not is_absolute_media_path(reported)
+            or not _same_project_path(path, reported)):
+        return None
+    return True
+
+
 def _template_media_matches(receipt: object, path: str, exists: bool) -> bool:
     if (not isinstance(receipt, dict) or _template_receipt_outcome(receipt) is not True or
             receipt.get("exists") is not exists):
@@ -633,7 +644,7 @@ async def create_from_template(args: dict) -> dict:
     except Exception as exc:
         return {"success": False, "error_code": "TEMPLATE_OPEN_OUTCOME_UNKNOWN",
                 "outcome_unknown": True, "error": str(exc)}
-    open_outcome = _template_receipt_outcome(opened)
+    open_outcome = _template_write_outcome(opened, "open", template)
     if open_outcome is None:
         return {"success": False, "error_code": "TEMPLATE_OPEN_OUTCOME_UNKNOWN",
                 "outcome_unknown": True, "details": opened}
@@ -661,7 +672,7 @@ async def create_from_template(args: dict) -> dict:
     except Exception as exc:
         return {"success": False, "error_code": "TEMPLATE_SAVE_OUTCOME_UNKNOWN",
                 "outcome_unknown": True, "error": str(exc), "opened_template_path": template}
-    save_outcome = _template_receipt_outcome(saved)
+    save_outcome = _template_write_outcome(saved, "save-as", destination)
     if save_outcome is None:
         return {"success": False, "error_code": "TEMPLATE_SAVE_OUTCOME_UNKNOWN",
                 "outcome_unknown": True, "details": saved, "opened_template_path": template}

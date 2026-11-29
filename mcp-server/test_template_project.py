@@ -14,6 +14,8 @@ SAVED_PROJECT = {"success": True, "isSaved": True, "projectPath": "C:/projects/o
 
 TEMPLATE_FOUND = {"success": True, "exists": True, "path": ARGS["template_path"]}
 DESTINATION_AVAILABLE = {"success": True, "exists": False, "path": ARGS["path"]}
+OPENED = {"success": True, "action": "open", "path": r"c:\PROJECTS\template.ymmp"}
+SAVED = {"success": True, "action": "save-as", "path": r"c:\PROJECTS\new.ymmp"}
 
 
 class TemplateProjectTests(unittest.IsolatedAsyncioTestCase):
@@ -36,7 +38,7 @@ class TemplateProjectTests(unittest.IsolatedAsyncioTestCase):
                 {"success": True, "isSaved": True, "projectPath": "c:\\projects\\new.ymmp"},
                 {"success": True, "exists": True, "bytes": 123, "path": "c:\\projects\\new.ymmp"},
                 {"success": True, "isSaved": True, "projectPath": "c:\\projects\\new.ymmp"}])) as get, \
-             patch.object(server, "ymm4_post", AsyncMock(return_value={"success": True})) as post:
+             patch.object(server, "ymm4_post", AsyncMock(side_effect=[OPENED, SAVED])) as post:
             result = await server.dispatch(ARGS)
         self.assertTrue(result["verified"])
         self.assertEqual([call.args[0] for call in post.await_args_list],
@@ -59,7 +61,7 @@ class TemplateProjectTests(unittest.IsolatedAsyncioTestCase):
                          {"success": True, "isSaved": True, "projectPath": ARGS["template_path"]},
                          {"success": True, "isSaved": True, "projectPath": ARGS["path"]},
                          {"success": True, "exists": True, "bytes": 123, "path": ARGS["path"]}]
-                writes = [reply] if phase == "OPEN" else [{"success": True}, reply]
+                writes = [reply] if phase == "OPEN" else [OPENED, reply]
                 with self.subTest(phase=phase, reply=reply), \
                      patch.object(server, "ymm4_get", AsyncMock(side_effect=reads)) as get, \
                      patch.object(server, "ymm4_post", AsyncMock(side_effect=writes)) as post:
@@ -68,6 +70,29 @@ class TemplateProjectTests(unittest.IsolatedAsyncioTestCase):
                     self.assertTrue(result["outcome_unknown"])
                     self.assertEqual(get.await_count, 4 if phase == "OPEN" else 5)
                     self.assertEqual(post.await_count, len(writes))
+
+    async def test_success_receipt_must_identify_the_action_and_path(self):
+        for phase, expected in (("OPEN", OPENED), ("SAVE", SAVED)):
+            replies = ({"success": True},
+                       {**expected, "action": "another-operation"},
+                       {**expected, "path": "C:/projects/unrelated.ymmp"},
+                       {**expected, "path": "relative.ymmp"},
+                       {**expected, "path": None})
+            for reply in replies:
+                reads = [TEMPLATE_FOUND, DESTINATION_AVAILABLE, SAVED_PROJECT, CAPABILITIES,
+                         {"success": True, "isSaved": True, "projectPath": ARGS["template_path"]},
+                         {"success": True, "isSaved": True, "projectPath": ARGS["path"]},
+                         {"success": True, "exists": True, "bytes": 123, "path": ARGS["path"]},
+                         {"success": True, "isSaved": True, "projectPath": ARGS["path"]}]
+                writes = [reply, SAVED] if phase == "OPEN" else [OPENED, reply]
+                with self.subTest(phase=phase, reply=reply), \
+                     patch.object(server, "ymm4_get", AsyncMock(side_effect=reads)) as get, \
+                     patch.object(server, "ymm4_post", AsyncMock(side_effect=writes)) as post:
+                    result = await server.dispatch(ARGS)
+                    self.assertEqual(result["error_code"], f"TEMPLATE_{phase}_OUTCOME_UNKNOWN")
+                    self.assertTrue(result["outcome_unknown"])
+                    self.assertEqual(get.await_count, 4 if phase == "OPEN" else 5)
+                    self.assertEqual(post.await_count, 1 if phase == "OPEN" else 2)
 
     async def test_project_switch_during_destination_probe_is_not_verified(self):
         for changed in ({"success": True, "isSaved": True, "projectPath": ARGS["template_path"]},
@@ -78,7 +103,7 @@ class TemplateProjectTests(unittest.IsolatedAsyncioTestCase):
                 {"success": True, "isSaved": True, "projectPath": ARGS["template_path"]},
                 {"success": True, "isSaved": True, "projectPath": ARGS["path"]},
                 {"success": True, "exists": True, "bytes": 123, "path": ARGS["path"]}, changed,
-            ])), patch.object(server, "ymm4_post", AsyncMock(return_value={"success": True})) as post:
+            ])), patch.object(server, "ymm4_post", AsyncMock(side_effect=[OPENED, SAVED])) as post:
                 result = await server.dispatch(ARGS)
                 self.assertEqual(result["error_code"], "TEMPLATE_VERIFY_FAILED")
                 self.assertTrue(result["outcome_unknown"])
@@ -96,7 +121,7 @@ class TemplateProjectTests(unittest.IsolatedAsyncioTestCase):
                 SAVED_PROJECT, CAPABILITIES,
                 {"success": True, "isSaved": True, "projectPath": ARGS["template_path"]},
                 {"success": True, "isSaved": True, "projectPath": ARGS["path"]}, receipt,
-            ])) as get, patch.object(server, "ymm4_post", AsyncMock(return_value={"success": True})) as post:
+            ])) as get, patch.object(server, "ymm4_post", AsyncMock(side_effect=[OPENED, SAVED])) as post:
                 result = await server.dispatch(ARGS)
                 self.assertFalse(result["success"])
                 expected = ("TEMPLATE_VERIFY_OUTCOME_UNKNOWN" if isinstance(receipt, ValueError)
@@ -143,7 +168,7 @@ class TemplateProjectTests(unittest.IsolatedAsyncioTestCase):
                 SAVED_PROJECT, CAPABILITIES,
                 {"success": True, "isSaved": True, "projectPath": "C:/projects/template.ymmp"}])), \
              patch.object(server, "ymm4_post", AsyncMock(side_effect=[
-                 {"success": True}, {"success": False, "error_code": "DIRECTORY_NOT_FOUND"}])):
+                 OPENED, {"success": False, "error_code": "DIRECTORY_NOT_FOUND"}])):
             result = await server.dispatch(ARGS)
         self.assertEqual(result["error_code"], "TEMPLATE_SAVE_FAILED")
         self.assertEqual(result["opened_template_path"], ARGS["template_path"])
@@ -155,7 +180,7 @@ class TemplateProjectTests(unittest.IsolatedAsyncioTestCase):
             return next(states, {"success": True, "isSaved": True,
                                  "projectPath": "C:/projects/old.ymmp"})
         with patch.object(server, "ymm4_get", AsyncMock(side_effect=get)), \
-             patch.object(server, "ymm4_post", AsyncMock(return_value={"success": True})) as post, \
+             patch.object(server, "ymm4_post", AsyncMock(return_value=OPENED)) as post, \
              patch.object(server.asyncio, "sleep", new_callable=AsyncMock):
             result = await server.dispatch(ARGS)
         self.assertEqual(result["error_code"], "TEMPLATE_OPEN_NOT_VERIFIED")
@@ -217,7 +242,7 @@ class TemplateProjectTests(unittest.IsolatedAsyncioTestCase):
         conflict = {"success": False, "error_code": "TEMPLATE_SOURCE_CHANGED"}
         with patch.object(server, "ymm4_get", AsyncMock(side_effect=gets)) as get, \
              patch.object(server, "ymm4_post", AsyncMock(side_effect=[
-                 {"success": True}, conflict])) as post:
+                 OPENED, conflict])) as post:
             result = await server.dispatch(ARGS)
         self.assertEqual(result["error_code"], "TEMPLATE_SOURCE_CHANGED")
         self.assertEqual(result["template_path"], ARGS["template_path"])
