@@ -1,4 +1,5 @@
 using System.Net;
+using System.Text.Json;
 
 namespace YMM4McpPlugin
 {
@@ -66,6 +67,14 @@ namespace YMM4McpPlugin
             check(registry._jobs.Values.Count(job => job.Status == "completed") <= 80 &&
                     registry.FindIdempotentJob("finished-0") == null,
                 "In-memory pruning must still cap finished history");
+            using (var listed = JsonSerializer.SerializeToDocument(registry.ListJobs()))
+            {
+                var rows = listed.RootElement.GetProperty("jobs").EnumerateArray().ToArray();
+                check(rows.Length == acceptedIds.Count &&
+                    rows.Select(row => row.GetProperty("job_id").GetString()!).ToHashSet()
+                        .SetEquals(acceptedIds.Values),
+                    "All queued and running jobs must be discoverable even beyond the usual list limit");
+            }
             registry.PersistJobs();
 
             for (int restart = 0; restart < 2; restart++)
@@ -80,6 +89,12 @@ namespace YMM4McpPlugin
                 check(acceptedIds.All(entry => restored.FindIdempotentJob(entry.Key) is McpJob job &&
                         job.Id == entry.Value && job.Status == (entry.Key == newKey ? "queued" : "interrupted")),
                     "Recovered work must stay accessible after accepting a new job");
+                using var listed = JsonSerializer.SerializeToDocument(restored.ListJobs());
+                var rows = listed.RootElement.GetProperty("jobs").EnumerateArray().ToArray();
+                check(rows.Length == acceptedIds.Count &&
+                    rows.Select(row => row.GetProperty("job_id").GetString()!).ToHashSet()
+                        .SetEquals(acceptedIds.Values),
+                    "All recovered job IDs must be discoverable after a restart");
                 check(restored._jobs.Values.Count(job => job.Status == "completed") == 30 &&
                         restored.FindIdempotentJob("finished-51") == null &&
                         restored.FindIdempotentJob("finished-52") != null,
@@ -141,6 +156,10 @@ namespace YMM4McpPlugin
                 restored.FindIdempotentJob("queued-export")?.Status == "cancelled" &&
                 restored.FindIdempotentJob("completed-export")?.Status == "completed",
                 "A restart must retain the distinct terminal states");
+            check(restored.FindIdempotentJob("queued-export") is { CancelRequested: true } &&
+                restored.FindIdempotentJob("completed-export") is { CancelRequested: true } &&
+                restored.FindIdempotentJob("interrupted-export") is { CancelRequested: false },
+                "A restart must retain user cancellation requests independently of the job status");
         }
     }
 

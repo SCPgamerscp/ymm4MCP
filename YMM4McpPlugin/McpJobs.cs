@@ -13,6 +13,7 @@ namespace YMM4McpPlugin
     public partial class McpHttpServer
     {
         private const int PersistedJobHistoryLimit = 30;
+        private const int RecentJobListLimit = 50;
         private static readonly Regex JobIdPattern = new("^job_[A-Za-z0-9]{8,64}$", RegexOptions.Compiled);
         private static readonly JsonSerializerOptions JobJson = new()
         {
@@ -60,12 +61,16 @@ namespace YMM4McpPlugin
         {
             lock (_jobsLock)
             {
+                var recovery = _jobs.Values.Where(NeedsRecoverySnapshot).ToArray();
+                int historySlots = Math.Max(0, RecentJobListLimit - recovery.Length);
+                var history = _jobs.Values.Where(job => !NeedsRecoverySnapshot(job))
+                    .OrderByDescending(job => job.UpdatedAt, StringComparer.Ordinal)
+                    .Take(historySlots);
                 return new
                 {
                     success = true,
-                    jobs = _jobs.Values
-                        .OrderByDescending(j => j.UpdatedAt)
-                        .Take(50)
+                    jobs = recovery.Concat(history)
+                        .OrderByDescending(job => job.UpdatedAt, StringComparer.Ordinal)
                         .Select(DescribeJob)
                         .ToArray()
                 };
@@ -410,6 +415,7 @@ namespace YMM4McpPlugin
             public Dictionary<string, JsonElement>? Request { get; set; }
             public JsonElement? Result { get; set; }
             public JsonElement? Checkpoint { get; set; }
+            public bool CancelRequested { get; set; }
 
             public static JobSnapshot From(McpJob job) => new()
             {
@@ -427,7 +433,8 @@ namespace YMM4McpPlugin
                 ExportSource = job.ExportSource == null ? null : JsonSerializer.SerializeToElement(job.ExportSource, JobJson),
                 Request = JsonSerializer.SerializeToElement(job.Request).Deserialize<Dictionary<string, JsonElement>>(),
                 Result = job.Result == null ? null : JsonSerializer.SerializeToElement(job.Result),
-                Checkpoint = job.Checkpoint == null ? null : JsonSerializer.SerializeToElement(job.Checkpoint)
+                Checkpoint = job.Checkpoint == null ? null : JsonSerializer.SerializeToElement(job.Checkpoint),
+                CancelRequested = job.CancelRequested
             };
 
             public McpJob ToJob()
@@ -454,7 +461,8 @@ namespace YMM4McpPlugin
                     ExportSource = ExportProjectIdentity.ReadSnapshot(ExportSource, JobJson),
                     Request = request,
                     Result = Result is JsonElement r && r.ValueKind is not JsonValueKind.Undefined and not JsonValueKind.Null ? r : null,
-                    Checkpoint = Checkpoint is JsonElement c && c.ValueKind is not JsonValueKind.Undefined and not JsonValueKind.Null ? c : null
+                    Checkpoint = Checkpoint is JsonElement c && c.ValueKind is not JsonValueKind.Undefined and not JsonValueKind.Null ? c : null,
+                    CancelRequested = CancelRequested
                 };
             }
         }

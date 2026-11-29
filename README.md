@@ -129,7 +129,7 @@ PRではWindowsのGitHub Actionsが公式YMM4 LiteのDLLを参照して `.ymme` 
 | `POST /api/project/open` | `.ymmp` をパス指定で開く |
 | `POST /api/project/save-as` | 別名保存（`overwrite`で上書き）。既存ファイルは先にバックアップ |
 | `POST /api/project/export` | 完成動画書き出しを**ジョブとして投入**。すぐ `job_id` を返す |
-| `GET  /api/jobs` | 最近のジョブ一覧 |
+| `GET  /api/jobs` | 復旧対象と最近のジョブ履歴 |
 | `GET  /api/jobs/{id}` | 進捗・phase・検証結果 |
 | `POST /api/jobs/{id}/cancel` | キャンセル要求 |
 | `POST /api/jobs/{id}/resume` | 失敗/中断ジョブを再投入 |
@@ -233,7 +233,7 @@ POST /api/project/export
 
 新規または再開したジョブは、受け付けを返す前にジョブ情報をディスクへ保存します。保存できない場合は `JOB_PERSIST_FAILED` を返します。同じ `idempotency_key` の再送は、実行中または成功済みのジョブをそのまま返します。既存ファイルを消したくない場合は `overwrite` を省略してください。待機中や中断中に出力先が作られた場合も、書き出し開始時に上書き設定を確認し、許可されていなければ `FILE_EXISTS` でジョブを停止します。`resume` は元のジョブの上書き設定を引き継ぎます。
 
-実行中・待機中のジョブと、サーバーが保持している中断ジョブは再開用に保存します。完了・失敗・キャンセルの履歴は最新30件を保存します。
+実行中・待機中のジョブと、サーバーが保持している中断ジョブは再開用に保存します。完了・失敗・キャンセルの履歴は最新30件を保存します。ジョブ一覧には待機中・実行中・中断中のジョブをすべて表示し、50件に満たない場合は新しい終了済み履歴で補います。
 
 本体の出力APIはバージョン差があるため実行時に探索します。パス付きメソッドが無い場合は `EXPORT_METHOD_UNAVAILABLE` または `EXPORT_DIALOG_REQUIRED` になり、ダイアログ操作は自動化しません。
 
