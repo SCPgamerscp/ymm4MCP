@@ -159,6 +159,15 @@ Check(!EditCheckpointSafety.IsStableSavedProject("C:\\video\\one.ymmp",
         "C:\\video\\one.ymmp", null), "unknown save state accepted during backup");
 Check(!EditCheckpointSafety.IsStableSavedProject("C:\\video\\one.ymmp",
         null, true), "unknown project accepted during backup");
+Check(EditCheckpointSafety.IsStableSavedCheckpointSource("C:\\video\\one.ymmp",
+        "C:\\VIDEO\\ONE.ymmp", true, checkpointTimeline, checkpointTimeline),
+    "the saved project and original timeline must allow a checkpoint backup");
+Check(!EditCheckpointSafety.IsStableSavedCheckpointSource("C:\\video\\one.ymmp",
+        "C:\\video\\one.ymmp", true, checkpointTimeline, otherTimeline),
+    "reopening the same project during backup must invalidate the snapshot");
+Check(!EditCheckpointSafety.IsStableSavedCheckpointSource("C:\\video\\one.ymmp",
+        "C:\\video\\one.ymmp", true, checkpointTimeline, null),
+    "an unknown live timeline must not allow a checkpoint backup");
 
 string ownedDir = Path.Combine(Path.GetTempPath(), "ymm4-owned-backups");
 Check(EditCheckpointSafety.IsOwnedBackupPath(Path.Combine(ownedDir, "cp_12345678.ymmp"), ownedDir),

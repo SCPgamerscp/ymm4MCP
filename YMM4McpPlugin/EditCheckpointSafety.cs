@@ -129,6 +129,12 @@ namespace YMM4McpPlugin
             string? expected, string? current, bool? isSaved) =>
             isSaved is true && SameProject(expected, current);
 
+        internal static bool IsStableSavedCheckpointSource(
+            string? expectedProject, string? currentProject, bool? isSaved,
+            string? expectedTimeline, string? currentTimeline) =>
+            IsStableSavedProject(expectedProject, currentProject, isSaved) &&
+            ItemRollbackTimelineError(expectedTimeline, currentTimeline) == null;
+
         // Checkpoint records are restored from JSON. Never allow a forged
         // BackupPath to delete files outside the private checkpoint directory.
         internal static bool IsOwnedBackupPath(string? path, string backupDirectory)

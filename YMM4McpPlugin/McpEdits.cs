@@ -350,10 +350,8 @@ namespace YMM4McpPlugin
             {
                 if (string.IsNullOrEmpty(projectPath) || !File.Exists(projectPath))
                     backupWarning = "NO_PROJECT_FILE";
-                else if (!EditCheckpointSafety.IsStableSavedProject(
-                             projectPath, CurrentProjectPath(), captured.IsSaved) ||
-                         !EditCheckpointSafety.IsStableSavedProject(
-                             projectPath, CurrentProjectPath(), CurrentProjectSaveState()))
+                else if (captured.IsSaved is not true ||
+                         !CheckpointBackupSourceMatches(projectPath, captured.TimelineId))
                     backupWarning = "PROJECT_UNSAVED_OR_CHANGED";
                 else
                 {
@@ -365,8 +363,7 @@ namespace YMM4McpPlugin
                         // Copying is not a UI operation: edits or a project switch
                         // may occur while the source .ymmp is being read. Never
                         // advertise that copy as a restorable checkpoint.
-                        if (!EditCheckpointSafety.IsStableSavedProject(
-                                projectPath, CurrentProjectPath(), CurrentProjectSaveState()))
+                        if (!CheckpointBackupSourceMatches(projectPath, captured.TimelineId))
                         {
                             TryDeleteBackup(backupPath);
                             backupPath = null;
@@ -438,6 +435,19 @@ namespace YMM4McpPlugin
                 backup_warning = backupWarning,
                 note = "Rollback deletes items added after this snapshot. Deleted items and property edits are not restored unless you open backup_path."
             };
+        }
+
+        private bool CheckpointBackupSourceMatches(string projectPath, string? timelineId)
+        {
+            return Application.Current.Dispatcher.Invoke(() =>
+            {
+                var vm = GetMainViewModel();
+                var active = vm == null ? null : GetPropObj(vm, "ActiveTimelineViewModel");
+                var activeId = active == null ? null : GetTimelineId(GetTimelineModel(active));
+                return EditCheckpointSafety.IsStableSavedCheckpointSource(
+                    projectPath, CurrentProjectPath(), CurrentProjectSaveState(),
+                    timelineId, activeId);
+            });
         }
 
         private object ListCheckpoints()
