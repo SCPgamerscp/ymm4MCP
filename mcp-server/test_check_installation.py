@@ -134,6 +134,28 @@ class InstallationAcceptanceTests(unittest.TestCase):
         with self.assertRaisesRegex(InstallationError, "Installation files changed"):
             self.inspect()
 
+    def test_same_size_file_change_with_unchanged_metadata_is_detected(self):
+        descriptor = self.server.parent / "connection.json"
+        descriptor.write_text("test")
+        real_stat = Path.stat
+        for target, error in (
+                (self.server / "server.py", "Installation files changed"),
+                (descriptor, "Connection descriptor changed")):
+            with self.subTest(path=target.name):
+                original = target.stat()
+
+                def probe(_python, _script, *, env, expected_port):
+                    target.write_text("edit")
+                    return {"tool_count": 4, "status_port": expected_port}
+
+                def stat_with_stable_metadata(path, **options):
+                    return original if path == target else real_stat(path, **options)
+
+                self.mcp.side_effect = probe
+                with patch.object(Path, "stat", stat_with_stable_metadata):
+                    with self.assertRaisesRegex(InstallationError, error):
+                        self.inspect()
+
     def test_replacement_with_same_size_and_mtime_invalidates_accepted_installation(self):
         def probe(python, _server, *, env, expected_port):
             original = python.stat()

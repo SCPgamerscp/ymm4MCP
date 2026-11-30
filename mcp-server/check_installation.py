@@ -6,6 +6,7 @@ an authenticated YMM4 status response. Does not install, edit, or log tokens.
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -54,7 +55,12 @@ def _same_path(actual, expected):
     return os.path.normcase(os.path.abspath(actual)) == os.path.normcase(os.path.abspath(expected))
 
 
-def _installation_file_signature(path: Path, *, missing_ok: bool = False) -> tuple[int, int, int, int, int] | None:
+def _file_metadata(info: os.stat_result) -> tuple[int, int, int, int, int]:
+    # Ignore access time because reading or running a probe can update it.
+    return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
+
+
+def _installation_file_signature(path: Path, *, missing_ok: bool = False) -> tuple[int, int, int, int, int, bytes] | None:
     try:
         info = path.stat()
     except FileNotFoundError as exc:
@@ -65,8 +71,30 @@ def _installation_file_signature(path: Path, *, missing_ok: bool = False) -> tup
         raise InstallationError(f"Missing persistent installation file: {path.name}") from exc
     if not stat.S_ISREG(info.st_mode):
         raise InstallationError(f"Missing persistent installation file: {path.name}")
-    # Ignore access time because running the probe can update it.
-    return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
+    metadata = _file_metadata(info)
+    digest = hashlib.sha256()
+    changed = f"File changed during acceptance check: {path.name}"
+    flags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NONBLOCK", 0)
+    try:
+        with os.fdopen(os.open(path, flags), "rb") as stream:
+            opened = os.fstat(stream.fileno())
+            # Windows can report different device or inode values for the
+            # pathname and open handle. Compare each against its own stat.
+            if not stat.S_ISREG(opened.st_mode) or opened.st_size != info.st_size:
+                raise InstallationError(changed)
+            remaining = opened.st_size
+            while remaining:
+                block = stream.read(min(remaining, 1024 * 1024))
+                if not block:
+                    raise InstallationError(changed)
+                digest.update(block)
+                remaining -= len(block)
+            if (stream.read(1) or _file_metadata(os.fstat(stream.fileno())) != _file_metadata(opened)
+                    or _file_metadata(path.stat()) != metadata):
+                raise InstallationError(changed)
+    except OSError as exc:
+        raise InstallationError(f"Cannot read persistent installation file: {path.name}") from exc
+    return (*metadata, digest.digest())
 
 
 def _initialized_config_paths(local_appdata: Path, appdata: Path):
