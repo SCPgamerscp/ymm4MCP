@@ -61,7 +61,7 @@ class ScriptSnapshotTests(unittest.IsolatedAsyncioTestCase):
         legacy = editplan.snapshot_hash([])
         with patch.object(server, "ymm4_get", AsyncMock(side_effect=[
                 original, original, {"characters": [{"name": "A"}]}, original,
-                {**original, "count": 1, "items": [added]},
+                {**original, "count": 1, "items": [{**added, "type": "VoiceItem", "text": "hello"}]},
         ])), patch.object(server, "ymm4_post", AsyncMock(return_value=added)) as post:
             preview = await server.dispatch({**args, "dry_run": True, "expected_snapshot_hash": legacy})
             self.assertNotEqual(preview["snapshot_hash"], legacy)
@@ -158,7 +158,7 @@ class ScriptSnapshotTests(unittest.IsolatedAsyncioTestCase):
         original = {"items": [], "count": 0, "timeline_id": "timeline:" + "a" * 32}
         added = {"success": True, "item_id": "native:one", "revision": "r1",
                  "frame": 0, "layer": 0, "length": 10}
-        readback = {**original, "items": [added], "count": 1}
+        readback = {**original, "items": [{**added, "type": "VoiceItem", "text": "hello"}], "count": 1}
         with patch.object(server, "ymm4_get", AsyncMock(side_effect=[
                 {"characters": [{"name": "A"}]}, original, readback,
         ])), patch.object(server, "ymm4_post", AsyncMock(return_value=added)) as post:
@@ -169,6 +169,35 @@ class ScriptSnapshotTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(result["verified"])
         post.assert_awaited_once()
         self.assertEqual(post.await_args.args[1]["expected_timeline_id"], original["timeline_id"])
+
+    async def test_script_checks_voice_type_and_requested_dialogue_after_write(self):
+        original = {"items": [], "count": 0, "timeline_id": "timeline:" + "a" * 32}
+        line = "こんにちは\n次の行"
+        added = {"success": True, "item_id": "native:one", "revision": "r1",
+                 "frame": 0, "layer": 0, "length": 10}
+        for metadata, mismatches in (
+                ({"type": "YukkuriMovieMaker.Project.Items.VoiceItem",
+                  "text": "こんにちは\r\n次の行"}, []),
+                ({"type": "TextItem", "text": line}, ["type"]),
+                ({"type": "FakeVoiceItem", "text": line}, ["type"]),
+                ({"type": "VoiceItem", "text": "別のセリフ"}, ["text"]),
+                ({"type": "VoiceItem", "text": line + " "}, ["text"]),
+                ({}, ["type", "text"])):
+            readback = {**original, "count": 1, "items": [{**added, **metadata}]}
+            with (self.subTest(metadata=metadata),
+                  patch.object(server, "ymm4_get", AsyncMock(side_effect=[
+                      {"characters": [{"name": "A"}]}, original, readback])),
+                  patch.object(server, "ymm4_post", AsyncMock(return_value=added)) as post):
+                result = await server.dispatch({"action": "add_script", "lines": [
+                    {"text": line, "character": "A"}]})
+                post.assert_awaited_once()
+                if mismatches:
+                    self.assertEqual(result["error_code"], "SCRIPT_VERIFY_FAILED")
+                    self.assertEqual(result["verification_failures"][0]["fields"], mismatches)
+                    self.assertTrue(result["outcome_unknown"])
+                    self.assertEqual(result["added"], 1)
+                else:
+                    self.assertTrue(result["verified"])
 
     async def test_append_stops_on_a_reused_item_id_or_unverified_receipt(self):
         prior = {"item_id": "native:one", "revision": "r1", "frame": 0, "layer": 0, "length": 10}
@@ -250,7 +279,7 @@ class ScriptSnapshotTests(unittest.IsolatedAsyncioTestCase):
         added = {"success": True, "item_id": "native:new", "revision": "r2",
                  "frame": 35, "layer": 0, "length": 15}
         responses = [snapshot, {"characters": [{"name": "A"}]}, snapshot,
-                     {"items": [existing, added], "count": 2}]
+                     {"items": [existing, {**added, "type": "VoiceItem", "text": "hello"}], "count": 2}]
         with patch.object(server, "ymm4_get", AsyncMock(side_effect=responses)) as get, \
              patch.object(server, "ymm4_post", AsyncMock(return_value=added)) as post:
             result = await server.dispatch({

@@ -273,7 +273,8 @@ class FeatureTests(unittest.IsolatedAsyncioTestCase):
         lines = [{"character": "A", "text": "one"}, {"character": "A", "text": "two"}]
         added = [{"success": True, "item_id": "native:one", "revision": "r1", "frame": 10, "layer": 0, "length": 95},
                  {"success": True, "item_id": "native:two", "revision": "r2", "frame": 110, "layer": 0, "length": 10}]
-        snapshot = {"items": [{k: v for k, v in result.items() if k != "success"} for result in added]}
+        snapshot = {"items": [{**receipt, "type": "VoiceItem", "text": line["text"]}
+                              for receipt, line in zip(added, lines, strict=True)]}
         with patch.object(server, "ymm4_get", AsyncMock(side_effect=[
             {"characters": [{"name": "A"}]}, {"items": []}, snapshot,
         ])) as get, patch.object(server, "ymm4_post", AsyncMock(side_effect=added)) as post:
@@ -293,7 +294,7 @@ class FeatureTests(unittest.IsolatedAsyncioTestCase):
                  "frame": 0, "layer": 0, "length": 30}
         cases = [
             ({"items": []}, "ITEM_NOT_UNIQUE"),
-            ({"items": [{**added, "length": 40}]}, "STATE_MISMATCH"),
+            ({"items": [{**added, "length": 40, "type": "VoiceItem", "text": "one"}]}, "STATE_MISMATCH"),
         ]
         for snapshot, reason in cases:
             with self.subTest(reason=reason), patch.object(server, "ymm4_get", AsyncMock(side_effect=[
@@ -326,10 +327,11 @@ class FeatureTests(unittest.IsolatedAsyncioTestCase):
                 {"characters": [{"name": "A"}]},
                 {"items": [{"frame": 10, "layer": 0, "length": 40},
                            {"frame": 100, "layer": 2, "length": 40}]},
-                {"items": [added]}])), \
+                {"items": [{**added, "type": "VoiceItem", "text": "one"}]}])), \
              patch.object(server, "ymm4_post", AsyncMock(return_value=added)) as post:
             result = await server.add_script({"lines": [{"character": "A", "text": "one"}],
                                               "append_after_existing": True, "gap": 5})
+        self.assertTrue(result["verified"])
         self.assertEqual(result["start_frame_used"], 55)
         self.assertEqual(post.await_args.args[1]["frame"], 55)
 

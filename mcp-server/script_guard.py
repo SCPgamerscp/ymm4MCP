@@ -5,6 +5,33 @@ import re
 import editplan
 import quality_guard
 from editing import plan_script
+from scene_media import is_known_item_type
+
+
+def verify_added_lines(receipts, lines, items):
+    """Check native voice items against the accepted placement and requested text."""
+    details = [{"id": str(index), "op": "add", "item_id": receipt["item_id"], "result": receipt}
+               for index, receipt in enumerate(receipts)]
+    failures = editplan.verify_applied_items(details, items)
+    failed_ids = {failure["id"] for failure in failures}
+    items_by_id = {item["item_id"]: item for item in items
+                   if isinstance(item, dict) and isinstance(item.get("item_id"), str)}
+    for detail, line in zip(details, lines, strict=True):
+        if detail["id"] in failed_ids:
+            continue
+        item = items_by_id[detail["item_id"]]
+        mismatches = []
+        if not is_known_item_type(item.get("type"), ("voiceitem",)):
+            mismatches.append("type")
+        observed = item.get("text")
+        # Preserve dialogue content and whitespace. Windows can store LF as CRLF.
+        if (not isinstance(observed, str) or
+                observed.replace("\r\n", "\n") != line["text"].replace("\r\n", "\n")):
+            mismatches.append("text")
+        if mismatches:
+            failures.append({"id": detail["id"], "item_id": detail["item_id"],
+                             "reason": "STATE_MISMATCH", "fields": mismatches})
+    return failures
 
 
 async def read_snapshot(get, expected=None, *, expected_timeline_id=None):

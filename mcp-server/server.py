@@ -1798,9 +1798,7 @@ async def add_script(args: dict, *, expected_snapshot: str | None = None,
                 "error": "追加後のタイムラインを確認できません。itemsを確認してから再実行してください",
                 "added": len(results), "details": results, "verification": snapshot,
                 "outcome_unknown": True, "rolled_back": False}
-    details = [{"id": str(index), "op": "add", "item_id": res.get("item_id"), "result": res}
-               for index, res in enumerate(results)]
-    failures = editplan.verify_applied_items(details, snapshot["items"])
+    failures = script_guard.verify_added_lines(results, plan["details"], snapshot["items"])
     if failures:
         return {"success": False, "error_code": "SCRIPT_VERIFY_FAILED",
                 "error": "追加結果と現在のタイムラインが一致しません。itemsを確認してください",
