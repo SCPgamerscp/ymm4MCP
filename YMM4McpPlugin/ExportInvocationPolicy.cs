@@ -141,6 +141,22 @@ namespace YMM4McpPlugin
         internal static bool HasDialogOnlyMethod(IEnumerable<MethodInfo> methods, string requestedFormat) =>
             methods.Any(method => MatchesFormat(method.Name, requestedFormat)
                 && method.GetParameters().Length == 0);
+
+        internal static Task? InvokeProjectOperation(MethodInfo method, object host, string path)
+        {
+            if (method.ReturnType == typeof(bool))
+                return Task.FromResult((bool)method.Invoke(host, new object[] { path })!);
+            return InvokeProjectPathMethod(method, host, path);
+        }
+
+        internal static async Task<bool> WaitForProjectOperation(Task? task)
+        {
+            if (task is Task<bool> reported)
+                return await reported;
+            if (task != null)
+                await task;
+            return true;
+        }
     }
 
     internal sealed class ExportOutputStability

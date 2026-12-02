@@ -85,6 +85,25 @@ await opening!;
 var saveMethod = typeof(ProjectFileMethods).GetMethod(nameof(ProjectFileMethods.SaveProjectAs))!;
 Check(ExportInvocationPolicy.InvokeProjectPathMethod(saveMethod, project, "copy.ymmp") is null &&
       project.LastPath == "copy.ymmp", "Synchronous project methods must remain usable");
+Check(await ExportInvocationPolicy.WaitForProjectOperation(null) &&
+      await ExportInvocationPolicy.WaitForProjectOperation(Task.CompletedTask),
+    "Legacy methods without an explicit boolean result remain supported");
+Check(!await ExportInvocationPolicy.WaitForProjectOperation(Task.FromResult(false)),
+    "An explicit Task<bool> failure must not be acknowledged as success");
+var rejectedProject = new ProjectFileMethods();
+var resultMethod = typeof(ProjectFileMethods).GetMethod(nameof(ProjectFileMethods.OpenProjectWithResult))!;
+var resultTask = ExportInvocationPolicy.WaitForProjectOperation(
+    ExportInvocationPolicy.InvokeProjectOperation(resultMethod, rejectedProject, projectPath));
+Check(!resultTask.IsCompleted, "A pending ValueTask<bool> must be observed");
+rejectedProject.Opening.SetResult(false);
+Check(!await resultTask, "An explicit ValueTask<bool> failure must not be acknowledged as success");
+var saveResultMethod = typeof(ProjectFileMethods).GetMethod(nameof(ProjectFileMethods.SaveWithResult))!;
+Check(!await ExportInvocationPolicy.WaitForProjectOperation(
+    ExportInvocationPolicy.InvokeProjectOperation(saveResultMethod, project, "blocked.ymmp")),
+    "An explicit synchronous save failure must be preserved");
+Check(await ExportInvocationPolicy.WaitForProjectOperation(
+    ExportInvocationPolicy.InvokeProjectOperation(saveResultMethod, project, "copy.ymmp")),
+    "A synchronous save reporting success must remain usable");
 var brokenMethod = typeof(ProjectFileMethods).GetMethod(nameof(ProjectFileMethods.OpenWithoutCompletion))!;
 bool rejectedMissingTask = false;
 try { ExportInvocationPolicy.InvokeProjectPathMethod(brokenMethod, project, projectPath); }
@@ -158,6 +177,8 @@ class ProjectFileMethods
     }
 
     public void SaveProjectAs(string path) => LastPath = path;
+    public ValueTask<bool> OpenProjectWithResult(string path) => new(Opening.Task);
+    public bool SaveWithResult(string path) => path == "copy.ymmp";
     public Task? OpenWithoutCompletion(string path) => null;
 }
 

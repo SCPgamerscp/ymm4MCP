@@ -296,7 +296,8 @@ namespace YMM4McpPlugin
                 var invoked = InvokeNamed(OpenMethodHints, path);
                 if (!invoked.ok)
                     return Failure("OPEN_METHOD_UNAVAILABLE", "プロジェクトをパス指定で開く方法が見つかりません");
-                if (invoked.task != null) await invoked.task;
+                if (!await ExportInvocationPolicy.WaitForProjectOperation(invoked.task))
+                    return Failure("OPEN_PROJECT_FAILED", "YMM4がプロジェクトの読み込み失敗を返しました", true);
                 return (object)new { success = true, action = "open", path, method = invoked.method, target = invoked.target };
             });
         }
@@ -323,7 +324,10 @@ namespace YMM4McpPlugin
                     return (object)new { success = false, error_code = "SAVE_AS_METHOD_UNAVAILABLE",
                         error = "別名保存のパス指定メソッドが見つかりません", retryable = false,
                         outcome_unknown = false, backup_path = backupPath };
-                if (invoked.task != null) await invoked.task;
+                if (!await ExportInvocationPolicy.WaitForProjectOperation(invoked.task))
+                    return (object)new { success = false, error_code = "SAVE_AS_FAILED",
+                        error = "YMM4が別名保存の失敗を返しました", retryable = false,
+                        outcome_unknown = true, backup_path = backupPath };
                 return (object)new { success = true, action = "save-as", path, method = invoked.method,
                     target = invoked.target, backup_path = backupPath };
             });
@@ -674,7 +678,7 @@ namespace YMM4McpPlugin
                                 && m.GetParameters()[0].ParameterType == typeof(string));
                         if (method == null) continue;
                         return (true, method.Name, targetName,
-                            ExportInvocationPolicy.InvokeProjectPathMethod(method, host, path));
+                            ExportInvocationPolicy.InvokeProjectOperation(method, host, path));
                     }
                     foreach (var name in names.Select(n => n.EndsWith("Command", StringComparison.Ordinal) ? n : n + "Command"))
                     {
