@@ -1880,7 +1880,9 @@ async def _partial_edit_result(plan, *, error_code, error, failed_id, failed_ind
         timeline_error = rollback.get("verification", {}).get("error_code")
         if timeline_error == "ROLLBACK_TIMELINE_CHANGED":
             binding_timeline_error = "TIMELINE_CHANGED"
-        elif timeline_error == "ROLLBACK_TIMELINE_UNAVAILABLE" and timeline_id is not None:
+        elif outcome_unknown and timeline_id is not None:
+            # Binding writes target the currently open project. An uncertain rollback
+            # cannot establish that it is still the project that owns these bindings.
             binding_timeline_error = "TIMELINE_UNAVAILABLE"
         if rolled_back:
             removed_ids.update(scene_added_ids)
