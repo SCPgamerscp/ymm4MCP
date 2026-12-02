@@ -348,6 +348,8 @@ YMM4内部の Animation API をリフレクションで叩くため、対象バ�
 
 `jump_tachie` / `shake_tachie` に `voice_item_id` を渡すと、VoiceItem の開始フレームを基準に `at` を指定できます。対象の立ち絵開始からの相対位置に変換し、範囲外なら編集前に停止します。
 
+適用中は各打刻の対象・軸・フレーム・revisionを照合します。最後の読戻しでは元の基準点を含む軸全体が予定と一致することを確認します。余分なキーや重複キーがある場合は結果不明として扱い、確認済みの打刻とバックアップ先を返します。
+
 `get_info/scenes` は `scene_ranges=[{"id":"intro","start_frame":0,"end_frame":300}, ...]` を指定し、現在のタイムラインをシーン範囲ごとに読み取ります。各シーンは重なるレイヤーを二重計上しない `covered_frames` と残りの `uncovered_frames` も返します。境界をまたぐアイテムは両側に `crosses_boundary=true` で現れ、シーン内で見える半開区間を `visible_start_frame` / `visible_end_frame` とシーン相対位置で返します。どの範囲にも入らないアイテムは `unassigned_item_ids` に含まれます。範囲は呼び出し側が定義し、YMM4プロジェクトには保存されません。
 
 | action | sub_action | 説明 |

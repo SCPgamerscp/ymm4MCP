@@ -935,6 +935,20 @@ async def shake_tachie(args: dict) -> dict:
     return await _tachie_reaction(args, shake=True)
 
 
+def _tachie_axis_keys(report, item_id, revision, prop):
+    if (not isinstance(report, dict) or report.get("success") is not True or
+            "error" in report or "error_code" in report or
+            report.get("outcome_unknown", False) is not False or
+            report.get("item_id") != item_id or report.get("revision") != revision or
+            not isinstance(report.get("animations"), list)):
+        return None
+    animations = [animation for animation in report["animations"]
+                  if isinstance(animation, dict) and animation.get("prop") == prop]
+    if len(animations) != 1 or not isinstance(animations[0].get("keyframes"), list):
+        return None
+    return animations[0]["keyframes"]
+
+
 async def _tachie_reaction(args: dict, *, shake: bool) -> dict:
     """Plan a bounded reaction on an untouched axis, then verify the applied points."""
     action_name = "shake_tachie" if shake else "jump_tachie"
@@ -962,13 +976,13 @@ async def _tachie_reaction(args: dict, *, shake: bool) -> dict:
             not isinstance(snapshot.get("items"), list):
         return {"success": False, "error_code": "ITEMS_UNAVAILABLE", "details": snapshot}
     matches = [item for item in snapshot["items"] if isinstance(item, dict) and item.get("item_id") == item_id]
-    if len(matches) != 1 or not str(matches[0].get("type", "")).lower().endswith("tachieitem"):
+    if len(matches) != 1 or not scene_media.is_known_item_type(matches[0].get("type"), ("tachieitem",)):
         return {"success": False, "error_code": "TACHIE_ITEM_NOT_FOUND"}
     item = matches[0]
     if voice_id is not None:
         voices = [candidate for candidate in snapshot["items"] if isinstance(candidate, dict) and
                   candidate.get("item_id") == voice_id and
-                  str(candidate.get("type", "")).lower().endswith("voiceitem")]
+                  scene_media.is_known_item_type(candidate.get("type"), ("voiceitem",))]
         if len(voices) != 1:
             return {"success": False, "error_code": "VOICE_ITEM_NOT_FOUND"}
         at = integer(integer(voices[0].get("frame"), "voice frame") -
@@ -983,13 +997,11 @@ async def _tachie_reaction(args: dict, *, shake: bool) -> dict:
         return {"success": False, "error_code": "JUMP_OUTSIDE_ITEM"}
     key_path = f"/items/keyframes?item_id={quote(item_id, safe='')}&prop={prop}"
     state = await ymm4_get(key_path)
-    if not isinstance(state, dict) or state.get("success") is not True or state.get("revision") != revision:
+    keys = _tachie_axis_keys(state, item_id, revision, prop)
+    if keys is None:
         return {"success": False, "error_code": "TACHIE_KEYFRAMES_UNAVAILABLE", "details": state}
-    animations = [a for a in (state.get("animations") or []) if isinstance(a, dict) and a.get("prop") == prop]
-    if len(animations) != 1:
-        return {"success": False, "error_code": f"TACHIE_{prop}_UNSUPPORTED"}
-    keys = animations[0].get("keyframes")
-    if not isinstance(keys, list) or len(keys) != 1 or not isinstance(keys[0], dict) or keys[0].get("at") != 0:
+    if (len(keys) != 1 or not isinstance(keys[0], dict) or
+            type(keys[0].get("at")) is not int or keys[0]["at"] != 0):
         return {"success": False, "error_code": f"TACHIE_HAS_EXISTING_{prop}_KEYFRAMES"}
     baseline = finite_number(keys[0].get("value"), f"baseline {prop}")
     points = ([{"at": at, "value": baseline},
@@ -1014,38 +1026,46 @@ async def _tachie_reaction(args: dict, *, shake: bool) -> dict:
     if not isinstance(checkpoint, dict) or checkpoint.get("success") is not True or not isinstance(backup, str) or not backup:
         return {"success": False, "error_code": "TACHIE_BACKUP_REQUIRED", "details": checkpoint}
     applied = []
+    seen_revisions = {revision}
     for point in points:
         try:
             changed = await ymm4_post("/items/keyframe", {"item_id": item_id, "expected_revision": revision,
                                                            "prop": prop, "action": "set", **point})
-        except httpx.HTTPError as exc:
+        except (httpx.HTTPError, ValueError) as exc:
             return {"success": False, "error_code": "TACHIE_JUMP_OUTCOME_UNKNOWN", "error": str(exc),
                     "applied": applied, "backup_path": backup, "outcome_unknown": True}
-        if not isinstance(changed, dict) or changed.get("success") is not True or \
-                not isinstance(changed.get("revision"), str) or not changed["revision"]:
+        if (not isinstance(changed, dict) or changed.get("success") is not True or
+                "error" in changed or "error_code" in changed or
+                changed.get("outcome_unknown", False) is not False or
+                changed.get("item_id") != item_id or changed.get("prop") != prop or
+                changed.get("action") != "set" or type(changed.get("at")) is not int or
+                changed["at"] != point["at"] or
+                not ducking.valid_identifier(changed.get("revision"), max_length=256) or
+                changed["revision"] in seen_revisions):
             return {"success": False, "error_code": "TACHIE_JUMP_PARTIAL", "details": changed,
-                    "applied": applied, "backup_path": backup}
+                    "applied": applied, "backup_path": backup, "outcome_unknown": True}
         revision = changed["revision"]
+        seen_revisions.add(revision)
         applied.append(point)
     try:
         checked = await ymm4_get(key_path)
-    except httpx.HTTPError as exc:
+    except (httpx.HTTPError, ValueError) as exc:
         return {"success": False, "error_code": "TACHIE_JUMP_VERIFY_UNKNOWN", "error": str(exc),
                 "applied": applied, "backup_path": backup, "outcome_unknown": True}
-    found = next((a.get("keyframes", []) for a in (checked.get("animations") or [])
-                  if isinstance(a, dict) and a.get("prop") == prop), []) if isinstance(checked, dict) and checked.get("success") is True else []
-    def matches_point(key, point):
-        if not isinstance(key, dict) or key.get("at") != point["at"]:
-            return False
-        try:
-            return abs(finite_number(key.get("value"), f"{prop} value") - point["value"]) < 1e-6
-        except ValueError:
-            return False
-    if checked.get("revision") != revision or not all(
-            any(matches_point(key, point) for key in found) for point in points):
+    found = _tachie_axis_keys(checked, item_id, revision, prop)
+    expected_curve = {0: baseline}
+    expected_curve.update((point["at"], point["value"]) for point in points)
+    try:
+        actual_curve = {key["at"]: finite_number(key.get("value"), f"{prop} value")
+                        for key in (found or []) if isinstance(key, dict) and type(key.get("at")) is int}
+    except (OverflowError, ValueError):
+        actual_curve = {}
+    if (found is None or len(found) != len(expected_curve) or actual_curve.keys() != expected_curve.keys() or
+            any(abs(actual_curve[frame] - value) >= 1e-6 for frame, value in expected_curve.items())):
         return {"success": False, "error_code": "TACHIE_JUMP_VERIFY_FAILED",
-                "applied": applied, "backup_path": backup, "details": checked}
-    return {**result, "dry_run": False, "applied": applied, "backup_path": backup, "verified": True}
+                "applied": applied, "backup_path": backup, "details": checked, "outcome_unknown": True}
+    return {**result, "dry_run": False, "revision": revision, "applied": applied,
+            "backup_path": backup, "verified": True}
 
 
 async def dispatch(args: dict) -> Any:
