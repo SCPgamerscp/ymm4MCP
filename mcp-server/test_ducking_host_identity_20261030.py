@@ -240,14 +240,32 @@ class DuckingHostIdentityTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result["error_code"], "BGM_DUCKING_OUTCOME_UNKNOWN")
         self.assertEqual(len(calls), 2)
 
+    async def test_missing_write_identity_stops_after_last_confirmed_key(self):
+        first, second, *_ = mutation_receipts()
+        points = ducking.plan(BGM, [VOICE], 100.0)
+        for missing_field in ("item_id", "prop", "action", "at"):
+            incomplete = second.copy()
+            del incomplete[missing_field]
+            with self.subTest(missing_field=missing_field):
+                result, calls = await self._apply([
+                    first, incomplete, {"success": False, "outcome_unknown": True},
+                ])
+                self.assertEqual(result["error_code"], "BGM_DUCKING_OUTCOME_UNKNOWN")
+                self.assertTrue(result["outcome_unknown"])
+                self.assertEqual(result["applied"], points[:1])
+                self.assertEqual(result["backup_path"], BACKUP["backup_path"])
+                self.assertEqual(len(calls), 3)
+
     async def test_missing_curve_does_not_authorize_another_write(self):
         points = ducking.plan(BGM, [VOICE], 100.0)
-        keys = readback()["animations"][0]["keyframes"]
-        first = {"success": True, "revision": "r2", "keyframes": keys[:2]}
+        receipts = mutation_receipts()
+        first = receipts[0]
         for prior in ([], [first]):
             with self.subTest(prior=len(prior)):
+                incomplete = receipts[len(prior)].copy()
+                del incomplete["keyframes"]
                 result, calls = await self._apply([
-                    *prior, {"success": True, "revision": f"r{len(prior) + 2}"},
+                    *prior, incomplete,
                     {"success": False, "outcome_unknown": True},
                 ])
                 self.assertEqual(result["error_code"], "BGM_DUCKING_OUTCOME_UNKNOWN")
@@ -259,17 +277,20 @@ class DuckingHostIdentityTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_mutation_echo_wrong_volume_stops_chain(self):
         result, calls = await self._apply([
-            {"success": True, "revision": "r2",
-             "keyframes": [{"at": 15, "value": 12.0}]}])
+            {**mutation_receipts()[0], "keyframes": [
+                {"at": 0, "absolute_frame": 0, "value": 100.0},
+                {"at": 15, "absolute_frame": 15, "value": 12.0},
+            ]}])
         self.assertEqual(result["error_code"], "BGM_DUCKING_OUTCOME_UNKNOWN")
         self.assertEqual(result["applied"], [])
         self.assertEqual(len(calls), 2)
 
     async def test_mutation_echo_duplicate_frame_stops_chain(self):
         result, calls = await self._apply([
-            {"success": True, "revision": "r2",
-             "keyframes": [{"at": 15, "value": 100.0},
-                           {"at": 15, "value": 100.0}]}])
+            {**mutation_receipts()[0], "keyframes": [
+                {"at": 15, "absolute_frame": 15, "value": 100.0},
+                {"at": 15, "absolute_frame": 15, "value": 100.0},
+            ]}])
         self.assertEqual(result["error_code"], "BGM_DUCKING_OUTCOME_UNKNOWN")
         self.assertEqual(len(calls), 2)
 
@@ -277,7 +298,7 @@ class DuckingHostIdentityTests(unittest.IsolatedAsyncioTestCase):
         points = ducking.plan(BGM, [VOICE], 100.0)
         baseline = {"at": 0, "absolute_frame": 0, "value": 100.0}
         first, second = ({**point, "absolute_frame": point["at"]} for point in points[:2])
-        first_receipt = {"success": True, "revision": "r2", "keyframes": [baseline, first]}
+        first_receipt, second_receipt, *_ = mutation_receipts()
         for keys in (
             [baseline, {**first, "value": 99.0}, second],
             [baseline, second],
@@ -287,7 +308,7 @@ class DuckingHostIdentityTests(unittest.IsolatedAsyncioTestCase):
         ):
             with self.subTest(keys=keys):
                 result, calls = await self._apply([
-                    first_receipt, {"success": True, "revision": "r3", "keyframes": keys},
+                    first_receipt, {**second_receipt, "keyframes": keys},
                     {"success": False, "outcome_unknown": True},
                 ])
                 self.assertEqual(result["error_code"], "BGM_DUCKING_OUTCOME_UNKNOWN")

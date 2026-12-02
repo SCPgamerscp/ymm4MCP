@@ -153,7 +153,8 @@ class DuckingConsistencyTests(unittest.IsolatedAsyncioTestCase):
         points = [{"at": 0, "value": 100}, {"at": 15, "value": 100}, {"at": 20, "value": 30},
                   {"at": 30, "value": 30}, {"at": 40, "value": 100}]
         keys = [{**point, "absolute_frame": point["at"]} for point in points]
-        receipts = [{"success": True, "revision": f"r{i + 1}", "keyframes": keys[:i + 1]}
+        receipts = [{"success": True, "revision": f"r{i + 1}", "keyframes": keys[:i + 1],
+                     "item_id": "bgm:1", "prop": "Volume", "action": "set", "at": keys[i]["at"]}
                     for i in range(1, len(keys))]
         base = {"success": True, "revision": "r5", "item_id": "bgm:1", "timeline_id": ITEMS["timeline_id"],
                 "animations": [{"prop": "Volume", "keyframes": keys}]}

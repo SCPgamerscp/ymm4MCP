@@ -19,8 +19,9 @@ def mutation_receipts():
     planned = ducking.plan(ITEMS["items"][0], ITEMS["items"][1:], 100)
     keys = [{"at": 0, "value": 100.0}, *planned]
     keys = [{**key, "absolute_frame": key["at"]} for key in keys]
-    return [{"success": True, "revision": f"r{i + 2}", "keyframes": keys[:i + 2]}
-            for i in range(len(planned))]
+    return [{"success": True, "revision": f"r{i + 2}", "keyframes": keys[:i + 2],
+             "item_id": "bgm:1", "prop": "Volume", "action": "set", "at": point["at"]}
+            for i, point in enumerate(planned)]
 
 
 class DuckingPlanTests(unittest.TestCase):

@@ -899,12 +899,10 @@ async def run_bgm_ducking(args: dict) -> dict:
             return {"success": False, "error_code": "BGM_DUCKING_OUTCOME_UNKNOWN",
                     "applied": applied, "details": changed, "backup_path": backup,
                     "outcome_unknown": True}
-        # The host includes these fields. If supplied, they must identify the
-        # exact operation that was requested, not another timeline item/key.
-        if (("item_id" in changed and changed["item_id"] != item_id) or
-                ("prop" in changed and changed["prop"] != "Volume") or
-                ("action" in changed and changed["action"] != "set") or
-                ("at" in changed and (type(changed["at"]) is not int or changed["at"] != point["at"]))):
+        # A matching curve alone cannot identify the item or operation.
+        if (changed.get("item_id") != item_id or changed.get("prop") != "Volume" or
+                changed.get("action") != "set" or type(changed.get("at")) is not int or
+                changed["at"] != point["at"]):
             return {"success": False, "error_code": "BGM_DUCKING_OUTCOME_UNKNOWN",
                     "applied": applied, "details": changed, "backup_path": backup,
                     "outcome_unknown": True}
