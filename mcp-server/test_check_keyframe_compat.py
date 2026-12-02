@@ -405,6 +405,17 @@ class LiveProbeProtocolTests(unittest.TestCase):
             probe(fake)
         self.assertEqual(fake.posts, [])
 
+    def test_existing_frame_in_unrelated_animation_aborts_before_any_write(self):
+        for at, value in ((24, 42.0), (None, None)):
+            with self.subTest(at=at, value=value):
+                fake = FakeYmm4()
+                occupied = {"at": fake.item_length - 1 if at is None else at, "value": value}
+                fake.frames["Opacity"].append(occupied)
+                with self.assertRaisesRegex(ProbeError, "Opacity.*already exists"):
+                    probe(fake, at=at)
+                self.assertEqual(fake.posts, [])
+                self.assertEqual(fake.frames["Opacity"][-1], occupied)
+
     def test_missing_animation_aborts_before_any_write(self):
         fake = FakeYmm4()
         del fake.frames["X"]
@@ -436,9 +447,9 @@ class LiveProbeProtocolTests(unittest.TestCase):
 
     def test_shared_frame_without_value_is_kept_as_valid_evidence(self):
         fake = FakeYmm4()
-        fake.frames["Opacity"].append({"at": 24, "value": None})
+        fake.frames["Opacity"].append({"at": 25, "value": None})
         probe(fake)
-        self.assertEqual(fake.frames["Opacity"][-1], {"at": 24, "value": None})
+        self.assertEqual(fake.frames["Opacity"][-1], {"at": 25, "value": None})
 
     def test_wrong_absolute_frame_on_unrelated_property_stops_before_writes(self):
         for wrong in (-1, 80, 103, 2_147_483_648):
@@ -451,9 +462,9 @@ class LiveProbeProtocolTests(unittest.TestCase):
 
     def test_absolute_frame_matches_nonzero_item_start(self):
         fake = FakeYmm4()
-        fake.frames["Opacity"].append({"at": 24, "value": None, "absolute_frame": 104})
+        fake.frames["Opacity"].append({"at": 25, "value": None, "absolute_frame": 105})
         probe(fake)
-        self.assertEqual(fake.frames["Opacity"][-1]["absolute_frame"], 104)
+        self.assertEqual(fake.frames["Opacity"][-1]["absolute_frame"], 105)
 
     def test_unrelated_edit_during_initial_preflight_aborts_before_any_write(self):
         fake = FakeYmm4()
@@ -538,11 +549,13 @@ class LiveProbeProtocolTests(unittest.TestCase):
         self.assertEqual(fake.posts, [])
 
     def test_non_image_item_rejected_before_write(self):
-        fake = FakeYmm4()
-        fake.item_type = "AudioItem"
-        with self.assertRaisesRegex(ProbeError, "not an image"):
-            probe(fake)
-        self.assertEqual(fake.posts, [])
+        for item_type in ("AudioItem", "ImageEffectItem", {"type": "ImageItem"}):
+            with self.subTest(item_type=item_type):
+                fake = FakeYmm4()
+                fake.item_type = item_type
+                with self.assertRaisesRegex(ProbeError, "not an image"):
+                    probe(fake)
+                self.assertEqual(fake.posts, [])
 
     def test_missing_or_ambiguous_target_rejected_before_write(self):
         for count in (0, 2):

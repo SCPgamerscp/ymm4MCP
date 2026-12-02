@@ -14,6 +14,7 @@ from urllib.parse import quote
 
 import httpx
 
+from scene_media import is_known_item_type
 from ymm4_connection import connection_settings
 
 
@@ -168,7 +169,7 @@ def validate_test_item(client: httpx.Client, base: str,
     item = matches[0]
     if require_persistent and item.get("identity_persistent") is not True:
         raise ProbeError("Test item must have a unique persistent ID across project reloads")
-    if "image" not in str(item.get("type", "")).lower():
+    if not is_known_item_type(item.get("type"), ("imageitem",)):
         raise ProbeError("Target item is not an image; refusing edit")
     length = item.get("length")
     if type(length) is not int or not 1 <= length <= MAX_FRAME:
@@ -241,6 +242,9 @@ def run_probe(client: httpx.Client, base: str, headers: dict[str, str],
         client, base, headers, item_id, item_start_frame=item_start, require_timeline_guard=True)
     if item_revision != baseline_revision:
         raise ProbeError("Item length could not be verified against the animation revision; refusing edit")
+    for prop, frames in baseline.items():
+        if has_frame(frames, at):
+            raise ProbeError(f"{prop}: frame {at} already exists; refusing overwrite")
     for prop in values:
         if prop not in baseline:
             raise ProbeError(f"{prop}: Animation or keyframes unavailable")
@@ -249,8 +253,6 @@ def run_probe(client: httpx.Client, base: str, headers: dict[str, str],
             raise ProbeError(f"{prop}: item changed during preflight; refusing edit")
         if frames != baseline[prop]:
             raise ProbeError(f"{prop}: inconsistent preflight readback; refusing edit")
-        if has_frame(frames, at):
-            raise ProbeError(f"{prop}: frame {at} already exists; refusing overwrite")
 
     # KeyFrames can be shared by all animations on a YMM4 timeline item.
     # Test one property at a time: remove Zoom's frame before inserting X's,
