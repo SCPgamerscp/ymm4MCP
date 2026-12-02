@@ -67,6 +67,25 @@ def project_identity(project):
     raise ValueError("An absolute saved project path is required")
 
 
+def snapshot_timeline_error(project_before, snapshot, project_after):
+    """Compare the inventory with both project observations when supported."""
+    if "timeline_id" not in project_before and "timeline_id" not in project_after:
+        return None
+    if not isinstance(snapshot, dict):
+        return "RIPPLE_TIMELINE_UNAVAILABLE"
+    try:
+        before_id = snapshot_timeline_id(project_before)
+        snapshot_id = snapshot_timeline_id(snapshot)
+        after_id = snapshot_timeline_id(project_after)
+    except ValueError:
+        return "RIPPLE_TIMELINE_UNAVAILABLE"
+    if None in (before_id, snapshot_id, after_id):
+        return "RIPPLE_TIMELINE_UNAVAILABLE"
+    if before_id != snapshot_id or after_id != snapshot_id:
+        return "RIPPLE_TIMELINE_CHANGED"
+    return None
+
+
 class RippleEvidenceStore:
     TTL_SECONDS = 600
     MAX_RECORDS = 8

@@ -107,6 +107,43 @@ class RippleEvidenceDispatchTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("plan_id", result)
         self.assertEqual(get.await_count, 3)
 
+    async def test_same_path_timeline_switch_rejects_capture_and_verification(self):
+        first_id = "timeline:" + "a" * 32
+        second_id = "timeline:" + "b" * 32
+        project = {**PROJECT, "timeline_id": first_id}
+        switched = {**PROJECT, "timeline_id": second_id}
+        before = {**BEFORE, "timeline_id": first_id}
+        after = {**AFTER, "timeline_id": first_id}
+        for receipt, inventory, expected in (
+            (switched, before, "RIPPLE_TIMELINE_CHANGED"),
+            (project, {**before, "timeline_id": second_id}, "RIPPLE_TIMELINE_CHANGED"),
+            (PROJECT, before, "RIPPLE_TIMELINE_UNAVAILABLE"),
+            ({**PROJECT, "timeline_id": None}, before, "RIPPLE_TIMELINE_UNAVAILABLE"),
+            (project, BEFORE, "RIPPLE_TIMELINE_UNAVAILABLE"),
+        ):
+            with self.subTest(receipt=receipt, inventory=inventory):
+                with patch.object(server, "ymm4_get", AsyncMock(
+                        side_effect=[project, inventory, receipt])):
+                    plan = await server.dispatch(self.plan_args())
+                self.assertEqual(plan.get("error_code"), expected)
+                self.assertNotIn("plan_id", plan)
+
+        for receipts, expected in (
+            ([project, after, project], None),
+            ([switched, after, project], "RIPPLE_TIMELINE_CHANGED"),
+            ([project, after, switched], "RIPPLE_TIMELINE_CHANGED"),
+            ([project, AFTER, project], "RIPPLE_TIMELINE_UNAVAILABLE"),
+        ):
+            with self.subTest(receipts=receipts):
+                with patch.object(server, "ymm4_get", AsyncMock(
+                        side_effect=[project, before, project, *receipts])):
+                    plan = await server.dispatch(self.plan_args())
+                    self.assertTrue(plan["success"])
+                    result = await server.dispatch({
+                        "action": "verify_ripple_delete", "plan_id": plan["plan_id"]})
+                self.assertEqual(result.get("error_code"), expected)
+                self.assertEqual(result["passed"], expected is None)
+
     async def test_project_switch_after_capture_rejects_false_positive(self):
         with patch.object(server, "ymm4_get", new_callable=AsyncMock,
                           side_effect=[PROJECT, BEFORE, PROJECT,

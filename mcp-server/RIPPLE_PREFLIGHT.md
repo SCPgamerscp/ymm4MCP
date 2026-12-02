@@ -147,6 +147,10 @@ of a comparison with identity data returns `RIPPLE_TIMELINE_UNAVAILABLE`.
 When both snapshots omit the field, the legacy item comparison still runs
 and reports `timeline_identity_checked=false`.
 
+When either surrounding `/api/project` response supplies `timeline_id`,
+both project responses and the inventory must identify the same active
+timeline. This detects timeline switches within a single saved project.
+
 This is **not** a project-instance lock. Reopening the same path, switching
 away and back between individual reads, or changing the underlying file
 without changing its path cannot be ruled out by these HTTP calls. Host-side
