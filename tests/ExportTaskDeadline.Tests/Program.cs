@@ -6,15 +6,25 @@ static void Check(bool value, string message)
 }
 
 Check(await ExportTaskDeadline.WaitForCompletion(
-    Task.CompletedTask, DateTime.UtcNow.AddSeconds(2), CancellationToken.None),
+    Task.CompletedTask, DateTime.UtcNow.AddSeconds(2), CancellationToken.None) == ExportTaskOutcome.Completed,
     "A completed native export must succeed");
 
+Check(await ExportTaskDeadline.WaitForCompletion(
+    Task.FromResult(true), DateTime.UtcNow.AddSeconds(2), CancellationToken.None) == ExportTaskOutcome.Completed,
+    "A positive native result must allow output verification");
+Check(await ExportTaskDeadline.WaitForCompletion(
+    Task.FromResult(false), DateTime.UtcNow.AddSeconds(2), CancellationToken.None) == ExportTaskOutcome.Failed,
+    "A false native result must prevent output verification");
+Check(await ExportTaskDeadline.WaitForCompletion(
+    new ValueTask<bool>(false).AsTask(), DateTime.UtcNow.AddSeconds(2), CancellationToken.None) == ExportTaskOutcome.Failed,
+    "A false result from a converted ValueTask must also prevent output verification");
+
 var never = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
-Check(!await ExportTaskDeadline.WaitForCompletion(
-    never.Task, DateTime.UtcNow.AddMilliseconds(-1), CancellationToken.None),
+Check(await ExportTaskDeadline.WaitForCompletion(
+    never.Task, DateTime.UtcNow.AddMilliseconds(-1), CancellationToken.None) == ExportTaskOutcome.TimedOut,
     "An already-expired deadline must not await the native task");
-Check(!await ExportTaskDeadline.WaitForCompletion(
-    never.Task, DateTime.UtcNow.AddMilliseconds(50), CancellationToken.None),
+Check(await ExportTaskDeadline.WaitForCompletion(
+    never.Task, DateTime.UtcNow.AddMilliseconds(50), CancellationToken.None) == ExportTaskOutcome.TimedOut,
     "A hung native export must time out");
 
 bool failed = false;
@@ -68,8 +78,8 @@ var first = tracker.TryStart(() =>
 });
 Check(first?.task == active.Task,
     "The first native export must start and expose its Task");
-Check(!await ExportTaskDeadline.WaitForCompletion(
-    active.Task, DateTime.UtcNow.AddMilliseconds(-1), CancellationToken.None),
+Check(await ExportTaskDeadline.WaitForCompletion(
+    active.Task, DateTime.UtcNow.AddMilliseconds(-1), CancellationToken.None) == ExportTaskOutcome.TimedOut,
     "The MCP job may time out even while the native export is running");
 Check(tracker.TryStart(() => Start(null)) is null && invocations == 1,
     "A timed-out wait must not allow another native export while the encoder runs");

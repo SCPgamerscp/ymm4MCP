@@ -207,7 +207,16 @@ namespace YMM4McpPlugin
                 message: "書き出しを開始しました: " + started.method,
                 checkpoint: new { output_path = outputPath, method = started.method, target = started.target });
 
-            if (!await ExportTaskDeadline.WaitForCompletion(started.task, deadline, token))
+            var outcome = await ExportTaskDeadline.WaitForCompletion(started.task, deadline, token);
+            if (outcome == ExportTaskOutcome.Failed)
+            {
+                const string message = "YMM4が書き出しの失敗を返しました";
+                UpdateJob(job, "failed", phase: "failed", message: message, error: message,
+                    errorCode: "EXPORT_NATIVE_FAILED",
+                    result: new { output_path = outputPath, invoked = started.method });
+                return;
+            }
+            if (outcome == ExportTaskOutcome.TimedOut)
             {
                 UpdateJob(job, "failed", phase: "timeout",
                     message: "書き出し処理が制限時間内に完了しませんでした",
