@@ -25,6 +25,14 @@ def readback(item_id="bgm:1"):
     return report
 
 
+def mutation_receipts():
+    keys = readback()["animations"][0]["keyframes"]
+    return [{"success": True, "revision": f"r{i + 2}", "item_id": "bgm:1",
+             "prop": "Volume", "action": "set", "at": key["at"],
+             "keyframes": keys[:i + 2]}
+            for i, key in enumerate(keys[1:])]
+
+
 class ReadbackItemIdentityTests(unittest.TestCase):
     def test_correct_item_identity_verifies(self):
         points = ducking.plan(BGM, [VOICE], 100.0)
@@ -207,7 +215,7 @@ class DuckingHostIdentityTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_mutation_echo_for_other_item_stops_chain(self):
         result, calls = await self._apply([
-            {"success": True, "revision": "r2", "item_id": "bgm:other"}])
+            {**mutation_receipts()[0], "item_id": "bgm:other"}])
         self.assertEqual(result["error_code"], "BGM_DUCKING_OUTCOME_UNKNOWN")
         self.assertTrue(result["outcome_unknown"])
         self.assertEqual(result["backup_path"], BACKUP["backup_path"])
@@ -216,21 +224,37 @@ class DuckingHostIdentityTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_mutation_echo_wrong_property_stops_chain(self):
         result, calls = await self._apply([
-            {"success": True, "revision": "r2", "prop": "Opacity"}])
+            {**mutation_receipts()[0], "prop": "Opacity"}])
         self.assertEqual(result["error_code"], "BGM_DUCKING_OUTCOME_UNKNOWN")
         self.assertEqual(len(calls), 2)
 
     async def test_mutation_echo_wrong_action_stops_chain(self):
         result, calls = await self._apply([
-            {"success": True, "revision": "r2", "action": "remove"}])
+            {**mutation_receipts()[0], "action": "remove"}])
         self.assertEqual(result["error_code"], "BGM_DUCKING_OUTCOME_UNKNOWN")
         self.assertEqual(len(calls), 2)
 
     async def test_mutation_echo_wrong_frame_stops_chain(self):
         result, calls = await self._apply([
-            {"success": True, "revision": "r2", "at": 99}])
+            {**mutation_receipts()[0], "at": 99}])
         self.assertEqual(result["error_code"], "BGM_DUCKING_OUTCOME_UNKNOWN")
         self.assertEqual(len(calls), 2)
+
+    async def test_missing_curve_does_not_authorize_another_write(self):
+        points = ducking.plan(BGM, [VOICE], 100.0)
+        keys = readback()["animations"][0]["keyframes"]
+        first = {"success": True, "revision": "r2", "keyframes": keys[:2]}
+        for prior in ([], [first]):
+            with self.subTest(prior=len(prior)):
+                result, calls = await self._apply([
+                    *prior, {"success": True, "revision": f"r{len(prior) + 2}"},
+                    {"success": False, "outcome_unknown": True},
+                ])
+                self.assertEqual(result["error_code"], "BGM_DUCKING_OUTCOME_UNKNOWN")
+                self.assertTrue(result["outcome_unknown"])
+                self.assertEqual(result["backup_path"], BACKUP["backup_path"])
+                self.assertEqual(result["applied"], points[:len(prior)])
+                self.assertEqual(len(calls), len(prior) + 2)
 
 
     async def test_mutation_echo_wrong_volume_stops_chain(self):
@@ -272,28 +296,21 @@ class DuckingHostIdentityTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(len(calls), 3)
 
     async def test_revision_cycle_stops_before_third_write(self):
-        result, calls = await self._apply([
-            {"success": True, "revision": "r2"},
-            {"success": True, "revision": "r1"}])
+        first, second, *_ = mutation_receipts()
+        result, calls = await self._apply([first, {**second, "revision": "r1"}])
         self.assertEqual(result["error_code"], "BGM_DUCKING_OUTCOME_UNKNOWN")
         self.assertEqual(len(result["applied"]), 1)
         self.assertEqual(len(calls), 3)
 
     async def test_valid_echo_and_unique_revisions_still_verify(self):
-        points = ducking.plan(BGM, [VOICE], 100.0)
-        keys = readback()["animations"][0]["keyframes"]
-        replies = [
-            {"success": True, "revision": f"r{i + 2}", "item_id": "bgm:1",
-             "prop": "Volume", "action": "set", "at": point["at"],
-             "keyframes": keys[:i + 2]}
-            for i, point in enumerate(points)]
+        replies = mutation_receipts()
         result, calls = await self._apply(replies, final_readback=readback())
         self.assertTrue(result["success"])
         self.assertTrue(result["verified"])
-        self.assertEqual(len(calls), len(points) + 1)
+        self.assertEqual(len(calls), len(replies) + 1)
 
     async def test_wrong_item_final_readback_never_certifies_success(self):
-        replies = [{"success": True, "revision": f"r{i}"} for i in range(2, 6)]
+        replies = mutation_receipts()
         result, calls = await self._apply(
             replies, final_readback=readback("bgm:other"))
         self.assertEqual(result["error_code"], "BGM_DUCKING_VERIFY_FAILED")
@@ -301,7 +318,7 @@ class DuckingHostIdentityTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(calls), 5)
 
     async def test_wrong_or_missing_final_timeline_never_certifies_success(self):
-        replies = [{"success": True, "revision": f"r{i}"} for i in range(2, 6)]
+        replies = mutation_receipts()
         for timeline_id in ("timeline:" + "b" * 32, None):
             with self.subTest(timeline_id=timeline_id):
                 receipt = readback()
@@ -316,7 +333,7 @@ class DuckingHostIdentityTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(len(calls), 5)
 
     async def test_missing_item_final_readback_never_certifies_success(self):
-        replies = [{"success": True, "revision": f"r{i}"} for i in range(2, 6)]
+        replies = mutation_receipts()
         result, calls = await self._apply(replies, final_readback=readback(None))
         self.assertEqual(result["error_code"], "BGM_DUCKING_VERIFY_FAILED")
         self.assertEqual(len(calls), 5)

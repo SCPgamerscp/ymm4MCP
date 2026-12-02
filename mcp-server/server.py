@@ -908,14 +908,14 @@ async def run_bgm_ducking(args: dict) -> dict:
             return {"success": False, "error_code": "BGM_DUCKING_OUTCOME_UNKNOWN",
                     "applied": applied, "details": changed, "backup_path": backup,
                     "outcome_unknown": True}
-        if "keyframes" in changed:
-            # This is the complete Volume curve for the edited item.
-            readback = {**changed, "animations": [{"prop": "Volume", "keyframes": changed["keyframes"]}]}
-            if not ducking.verify_keyframes(readback, changed["revision"], [*applied, point], baseline,
-                                            expected_start_frame=bgm_start):
-                return {"success": False, "error_code": "BGM_DUCKING_OUTCOME_UNKNOWN",
-                        "applied": applied, "details": changed, "backup_path": backup,
-                        "outcome_unknown": True}
+        # The guarded write returns the complete Volume curve. A revision
+        # alone cannot establish that the requested point was stored.
+        readback = {**changed, "animations": [{"prop": "Volume", "keyframes": changed.get("keyframes")}]}
+        if not ducking.verify_keyframes(readback, changed["revision"], [*applied, point], baseline,
+                                        expected_start_frame=bgm_start):
+            return {"success": False, "error_code": "BGM_DUCKING_OUTCOME_UNKNOWN",
+                    "applied": applied, "details": changed, "backup_path": backup,
+                    "outcome_unknown": True}
         if changed["revision"] in seen_revisions:
             return {"success": False, "error_code": "BGM_DUCKING_OUTCOME_UNKNOWN",
                     "applied": applied, "details": changed, "backup_path": backup,

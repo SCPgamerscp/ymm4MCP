@@ -15,6 +15,14 @@ KEYS = {"success": True, "revision": "r1", "animations": [
     {"prop": "Volume", "keyframes": [{"at": 0, "value": 100.0}]}]}
 
 
+def mutation_receipts():
+    planned = ducking.plan(ITEMS["items"][0], ITEMS["items"][1:], 100)
+    keys = [{"at": 0, "value": 100.0}, *planned]
+    keys = [{**key, "absolute_frame": key["at"]} for key in keys]
+    return [{"success": True, "revision": f"r{i + 2}", "keyframes": keys[:i + 2]}
+            for i in range(len(planned))]
+
+
 class DuckingPlanTests(unittest.TestCase):
     def test_voice_span_creates_attack_hold_and_release(self):
         planned = ducking.plan(ITEMS["items"][0], ITEMS["items"][1:], 100)
@@ -250,17 +258,16 @@ class DuckingDispatchTests(unittest.IsolatedAsyncioTestCase):
         post.assert_not_awaited()
 
     async def test_apply_uses_revision_chain_and_verifies(self):
-        planned = ducking.plan(ITEMS["items"][0], ITEMS["items"][1:], 100)
+        receipts = mutation_receipts()
         args = {"action": "duck_bgm", "bgm_item_id": "bgm:1"}
         with patch.object(server, "ymm4_get", AsyncMock(side_effect=[ITEMS, KEYS])):
             preview = await server.dispatch(args)
         verified = {"success": True, "item_id": "bgm:1", "revision": "r5",
-                    "timeline_id": LIVE_TIMELINE_ID, "animations": [{"prop": "Volume", "keyframes": [
-            {"at": 0, "value": 100, "absolute_frame": 0},
-            *[{**point, "absolute_frame": point["at"]} for point in planned]]}]}
+                    "timeline_id": LIVE_TIMELINE_ID,
+                    "animations": [{"prop": "Volume", "keyframes": receipts[-1]["keyframes"]}]}
         gets = [ITEMS, KEYS, {"success": True, "isSaved": True, "projectPath": "C:/Projects/episode.ymmp"}, ITEMS, KEYS, verified]
-        posts = [{"success": True, "backup_path": "C:/backup/cp.ymmp", "project_path": "C:/Projects/episode.ymmp"}] + [
-            {"success": True, "revision": f"r{i}"} for i in range(2, 6)]
+        posts = [{"success": True, "backup_path": "C:/backup/cp.ymmp", "project_path": "C:/Projects/episode.ymmp"},
+                 *receipts]
         with patch.object(server, "ymm4_get", AsyncMock(side_effect=gets)), \
              patch.object(server, "ymm4_post", AsyncMock(side_effect=posts)) as post:
             result = await server.dispatch({**args, "dry_run": False,
@@ -277,7 +284,7 @@ class DuckingDispatchTests(unittest.IsolatedAsyncioTestCase):
                  ITEMS, KEYS, {"success": True, "isSaved": True, "projectPath": "C:/Projects/episode.ymmp"}, ITEMS, KEYS])), \
              patch.object(server, "ymm4_post", AsyncMock(side_effect=[
                  {"success": True, "backup_path": "C:/backup/cp.ymmp", "project_path": "C:/Projects/episode.ymmp"},
-                 {"success": True, "revision": "r2"},
+                 mutation_receipts()[0],
                  {"success": False, "error_code": "KEYFRAME_METHOD_UNAVAILABLE"}])):
             result = await server.dispatch({"action": "duck_bgm", "bgm_item_id": "bgm:1", "dry_run": False})
         self.assertEqual(result["error_code"], "BGM_DUCKING_OUTCOME_UNKNOWN")
@@ -294,7 +301,7 @@ class DuckingDispatchTests(unittest.IsolatedAsyncioTestCase):
             for code in ("KEYFRAME_TIMELINE_CHANGED", "BGM_DUCKING_VOICE_CONFLICT", "BGM_DUCKING_PROJECT_CONFLICT",
                          "BGM_DUCKING_VOLUME_CONFLICT", "BGM_DUCKING_GUARD_UNAVAILABLE"):
                 conflict = {"success": False, "error_code": code, "outcome_unknown": False}
-                posts = [backup, *([{"success": True, "revision": "r2"}] * completed), conflict]
+                posts = [backup, *mutation_receipts()[:completed], conflict]
                 with self.subTest(completed=completed, code=code), \
                      patch.object(server, "ymm4_get", AsyncMock(side_effect=gets)), \
                      patch.object(server, "ymm4_post", AsyncMock(side_effect=posts)) as post:
@@ -329,8 +336,8 @@ class DuckingDispatchTests(unittest.IsolatedAsyncioTestCase):
             "all_voices": False, "items": [{"item_id": "voice:2", "frame": 40, "length": 10}]})
 
     async def test_verification_failure_preserves_backup_path(self):
-        posts = [{"success": True, "backup_path": "C:/backup/cp.ymmp", "project_path": "C:/Projects/episode.ymmp"}] + [
-            {"success": True, "revision": f"r{i}"} for i in range(2, 6)]
+        posts = [{"success": True, "backup_path": "C:/backup/cp.ymmp", "project_path": "C:/Projects/episode.ymmp"},
+                 *mutation_receipts()]
         with patch.object(server, "ymm4_get", AsyncMock(side_effect=[
                  ITEMS, KEYS, {"success": True, "isSaved": True, "projectPath": "C:/Projects/episode.ymmp"}, ITEMS, KEYS,
                  TimeoutError("read timed out")])), \
