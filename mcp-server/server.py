@@ -682,23 +682,30 @@ async def create_from_template(args: dict) -> dict:
                     "template_path": template, "destination_path": destination}
         return {"success": False, "error_code": "TEMPLATE_SAVE_FAILED", "details": saved,
                 "opened_template_path": template}
-    failed = await _verify_template_destination_project(destination)
-    if failed is not None:
-        return failed
-    try:
-        written = await ymm4_get(destination_info_path)
-    except (httpx.HTTPError, ValueError) as exc:
-        return {"success": False, "error_code": "TEMPLATE_VERIFY_OUTCOME_UNKNOWN",
-                "outcome_unknown": True, "check": "destination_file",
-                "error": str(exc), "destination_path": destination}
-    if (not _template_media_matches(written, destination, True) or
-            type(written.get("bytes")) is not int or written["bytes"] <= 0):
-        return {"success": False, "error_code": "TEMPLATE_VERIFY_FAILED", "outcome_unknown": True,
-                "check": "destination_file", "details": written, "destination_path": destination}
-    # The file probe can complete after the editor has switched projects again.
-    failed = await _verify_template_destination_project(destination)
-    if failed is not None:
-        return failed
+    # Recheck both observations: the project can switch during the file query,
+    # and the file can disappear or change during the project query.
+    prior_file_state = None
+    for _ in range(2):
+        failed = await _verify_template_destination_project(destination)
+        if failed is not None:
+            return failed
+        try:
+            written = await ymm4_get(destination_info_path)
+        except (httpx.HTTPError, ValueError) as exc:
+            return {"success": False, "error_code": "TEMPLATE_VERIFY_OUTCOME_UNKNOWN",
+                    "outcome_unknown": True, "check": "destination_file",
+                    "error": str(exc), "destination_path": destination}
+        if (not _template_media_matches(written, destination, True) or
+                type(written.get("bytes")) is not int or written["bytes"] <= 0 or
+                ("last_write_utc" in written and
+                 (not isinstance(written["last_write_utc"], str) or not written["last_write_utc"].strip()))):
+            return {"success": False, "error_code": "TEMPLATE_VERIFY_FAILED", "outcome_unknown": True,
+                    "check": "destination_file", "details": written, "destination_path": destination}
+        file_state = (written["bytes"], written.get("last_write_utc"))
+        if prior_file_state is not None and file_state != prior_file_state:
+            return {"success": False, "error_code": "TEMPLATE_VERIFY_FAILED", "outcome_unknown": True,
+                    "check": "destination_file", "details": written, "destination_path": destination}
+        prior_file_state = file_state
     return {"success": True, "dry_run": False, "template_path": template,
             "destination_path": destination, "verified": True}
 
