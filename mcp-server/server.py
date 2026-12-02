@@ -706,6 +706,9 @@ async def create_from_template(args: dict) -> dict:
             return {"success": False, "error_code": "TEMPLATE_VERIFY_FAILED", "outcome_unknown": True,
                     "check": "destination_file", "details": written, "destination_path": destination}
         prior_file_state = file_state
+    failed = await _verify_template_destination_project(destination)
+    if failed is not None:
+        return failed
     return {"success": True, "dry_run": False, "template_path": template,
             "destination_path": destination, "verified": True}
 

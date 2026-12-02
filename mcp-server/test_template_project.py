@@ -40,7 +40,8 @@ class TemplateProjectTests(unittest.IsolatedAsyncioTestCase):
                  "last_write_utc": "2026-12-02T15:00:00.0000000Z"},
                 {"success": True, "isSaved": True, "projectPath": "c:\\projects\\new.ymmp"},
                 {"success": True, "exists": True, "bytes": 123, "path": "c:\\projects\\new.ymmp",
-                 "last_write_utc": "2026-12-02T15:00:00.0000000Z"}])) as get, \
+                 "last_write_utc": "2026-12-02T15:00:00.0000000Z"},
+                {"success": True, "isSaved": True, "projectPath": "c:\\projects\\new.ymmp"}])) as get, \
              patch.object(server, "ymm4_post", AsyncMock(side_effect=[OPENED, SAVED])) as post:
             result = await server.dispatch(ARGS)
         self.assertTrue(result["verified"])
@@ -51,8 +52,8 @@ class TemplateProjectTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(post.await_args_list[-1].args[1], {
             "path": ARGS["path"], "expected_template_path": ARGS["template_path"]})
         target_info = f"/media/info?path={quote(ARGS['path'], safe='')}"
-        self.assertEqual([call.args[0] for call in get.await_args_list[-4:]],
-                         ["/project", target_info, "/project", target_info])
+        self.assertEqual([call.args[0] for call in get.await_args_list[-5:]],
+                         ["/project", target_info, "/project", target_info, "/project"])
 
     async def test_unconfirmed_write_receipt_stops_without_retry(self):
         for phase in ("OPEN", "SAVE"):
@@ -167,10 +168,24 @@ class TemplateProjectTests(unittest.IsolatedAsyncioTestCase):
         with patch.object(server, "ymm4_get", AsyncMock(side_effect=[
             TEMPLATE_FOUND, DESTINATION_AVAILABLE, SAVED_PROJECT, CAPABILITIES,
             {"success": True, "isSaved": True, "projectPath": ARGS["template_path"]},
-            live_destination, written, live_destination, written,
+            live_destination, written, live_destination, written, live_destination,
         ])), patch.object(server, "ymm4_post", AsyncMock(side_effect=[OPENED, SAVED])):
             result = await server.dispatch(ARGS)
         self.assertTrue(result["verified"])
+
+    async def test_project_switch_during_final_file_probe_is_not_verified(self):
+        written = {"success": True, "exists": True, "bytes": 123, "path": ARGS["path"]}
+        live_destination = {"success": True, "isSaved": True, "projectPath": ARGS["path"]}
+        with patch.object(server, "ymm4_get", AsyncMock(side_effect=[
+            TEMPLATE_FOUND, DESTINATION_AVAILABLE, SAVED_PROJECT, CAPABILITIES,
+            {"success": True, "isSaved": True, "projectPath": ARGS["template_path"]},
+            live_destination, written, live_destination, written, SAVED_PROJECT,
+        ])), patch.object(server, "ymm4_post", AsyncMock(side_effect=[OPENED, SAVED])) as post:
+            result = await server.dispatch(ARGS)
+        self.assertFalse(result["success"])
+        self.assertEqual(result["error_code"], "TEMPLATE_VERIFY_FAILED")
+        self.assertTrue(result["outcome_unknown"])
+        self.assertEqual(post.await_count, 2)
 
     async def test_existing_destination_and_unsaved_project_do_not_open(self):
         for results, expected in (
