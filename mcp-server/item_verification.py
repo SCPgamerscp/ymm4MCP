@@ -57,7 +57,8 @@ def read_item_inventory(snapshot, *, max_items=MAX_SNAPSHOT, allow_missing_count
     """Index a complete /api/items snapshot, or return its validation failure."""
     if (not isinstance(snapshot, dict) or
             ("success" in snapshot and snapshot["success"] is not True) or
-            "error" in snapshot or "error_code" in snapshot):
+            "error" in snapshot or "error_code" in snapshot or
+            snapshot.get("outcome_unknown", False) is not False):
         return None, {"success": False, "passed": False, "error_code": "ITEMS_UNAVAILABLE"}
     items = snapshot.get("items")
     if not isinstance(items, list) or len(items) > max_items:

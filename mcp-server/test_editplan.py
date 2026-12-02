@@ -464,6 +464,7 @@ class EditPlanDispatchTests(unittest.IsolatedAsyncioTestCase):
             ({"items": [], "timeline_id": ROLLBACK_TIMELINE_ID}, "ITEMS_SNAPSHOT_INVALID"),
             ({"items": [], "count": 0, "error_code": "ITEMS_UNAVAILABLE"}, "ITEMS_UNAVAILABLE"),
             ({"items": [], "count": 0, "success": 1}, "ITEMS_UNAVAILABLE"),
+            ({"items": [], "count": 0, "success": True, "outcome_unknown": True}, "ITEMS_UNAVAILABLE"),
         ):
             with self.subTest(snapshot=snapshot), patch.object(
                     server, "ymm4_get", AsyncMock(side_effect=[{"characters": []}, snapshot])), \
@@ -601,6 +602,8 @@ class EditPlanDispatchTests(unittest.IsolatedAsyncioTestCase):
             ({"items": [], "count": 0}, 2, [], True),
             ({"success": False, "error_code": "ITEMS_UNAVAILABLE"}, 2, [], True),
             ({"items": [], "count": 0, "error_code": "ITEMS_UNAVAILABLE"}, 2, [], True),
+            ({"success": True, "items": [], "count": 0, "timeline_id": ROLLBACK_TIMELINE_ID,
+              "outcome_unknown": True}, 2, [], True),
             (httpx.ConnectError("readback disconnected"), 2, [], True),
         ):
             with self.subTest(readback=readback):
