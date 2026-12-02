@@ -11,7 +11,7 @@ import wave
 def inspect_wav(path, *, silence_db=-50.0, min_silence_seconds=1.0,
                 clip_threshold=0.999, max_bytes=256_000_000,
                 max_stereo_imbalance_db=None, max_dc_offset_dbfs=None):
-    """Return deterministic clipping/silence findings without loading the whole file."""
+    """Inspect PCM in chunks and require two channels for a requested stereo gate."""
     if not isinstance(path, (str, os.PathLike)):
         raise ValueError("path must be a filesystem path")
     if type(max_bytes) is not int or max_bytes <= 0:
@@ -135,7 +135,11 @@ def inspect_wav(path, *, silence_db=-50.0, min_silence_seconds=1.0,
             issues.append({"code": "AUDIO_LONG_SILENCE", **interval})
         if silent_channels:
             issues.append({"code": "AUDIO_SILENT_CHANNEL", "channels": silent_channels})
-        if imbalance_failed:
+        if max_stereo_imbalance_db is not None and channels != 2:
+            issues.append({"code": "AUDIO_STEREO_CHANNELS_UNVERIFIABLE",
+                           "channels": channels,
+                           "max_allowed_db": max_stereo_imbalance_db})
+        elif imbalance_failed:
             issues.append({"code": "AUDIO_STEREO_IMBALANCE",
                            "imbalance_db": stereo_imbalance_db,
                            "max_allowed_db": max_stereo_imbalance_db})

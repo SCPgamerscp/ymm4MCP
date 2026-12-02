@@ -43,6 +43,25 @@ class StructuredAudioQaTests(unittest.TestCase):
         make_stereo(self.path, [10000] * 30, [1000] * 30)
         self.assertTrue(inspect_wav(self.path)["passed"])
 
+    def test_strict_imbalance_rejects_non_stereo_wav(self):
+        for channels in (1, 3):
+            with self.subTest(channels=channels):
+                with wave.open(self.path, "wb") as output:
+                    output.setnchannels(channels)
+                    output.setsampwidth(2)
+                    output.setframerate(10)
+                    output.writeframes((10000).to_bytes(2, "little", signed=True)
+                                       * channels * 30)
+                self.assertTrue(inspect_wav(self.path)["passed"])
+                result = inspect_wav(self.path, max_stereo_imbalance_db=3)
+                self.assertFalse(result["passed"])
+                self.assertIsNone(result["stereo_imbalance_db"])
+                self.assertEqual(result["issues"], [{
+                    "code": "AUDIO_STEREO_CHANNELS_UNVERIFIABLE",
+                    "channels": channels,
+                    "max_allowed_db": 3,
+                }])
+
     def test_silent_channel_never_passes_imbalance_gate(self):
         make_stereo(self.path, [10000] * 30, [0] * 30)
         result = inspect_wav(self.path, max_stereo_imbalance_db=120)
