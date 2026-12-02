@@ -363,10 +363,10 @@ namespace YMM4McpPlugin
                         source_path = GetPropObj(info.item, "FilePath")?.ToString(),
                     });
                 }
-                var timelineId = GetTimelineId(timelineModel);
+                var timelineId = ReferenceEquals(timelineModel, GetTimelineModel(tvm))
+                    ? GetTimelineId(timelineModel) : null;
                 return (object)new { items, count = items.Count,
-                    timeline_id = timelineId != null && IsCurrentTimeline(vm, tvm, timelineId)
-                        ? timelineId : null };
+                    timeline_id = timelineId };
             });
         }
 
