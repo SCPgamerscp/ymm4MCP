@@ -83,48 +83,6 @@ def plan(bgm: dict, voices: list[dict], base_volume: float, *, ratio: float = .3
     return [{"at": at, "value": value} for at, value in sorted(points.items())]
 
 
-def verify_mutation_point(keyframes: list, point: dict) -> bool:
-    """Check a host mutation echo before allowing the next write."""
-    if (not isinstance(keyframes, list) or len(keyframes) > 2001 or
-            not isinstance(point, dict) or type(point.get("at")) is not int or not 0 <= point["at"] <= 2_147_483_647 or
-            isinstance(point.get("value"), bool) or
-            not isinstance(point.get("value"), (int, float))):
-        return False
-    # An incomplete or malformed host snapshot cannot prove a successful write.
-    if any(not isinstance(key, dict) or type(key.get("at")) is not int or
-           not 0 <= key["at"] <= 2_147_483_647 for key in keyframes):
-        return False
-    # A snapshot with duplicate frames or malformed unrelated values is not a
-    # trustworthy read-back of the host curve, even when the target matches.
-    seen_frames = set()
-    for key in keyframes:
-        at = key["at"]
-        value = key.get("value")
-        if at in seen_frames or isinstance(value, bool) or not isinstance(value, (int, float)):
-            return False
-        try:
-            if finite_number(value, "keyframe.value") <= 0:
-                return False
-        except (ValueError, OverflowError):
-            return False
-        seen_frames.add(at)
-    matches = [key for key in keyframes if key["at"] == point["at"]]
-    # Host echoes must preserve JSON number types; numeric strings are not proof
-    # that the requested keyframe was actually stored as a numeric value.
-    if len(matches) == 1 and (isinstance(matches[0].get("value"), bool) or
-                              not isinstance(matches[0].get("value"), (int, float))):
-        return False
-    if len(matches) != 1:
-        return False
-    try:
-        actual = finite_number(matches[0].get("value"), "keyframe.value")
-        expected = finite_number(point["value"], "keyframe.value")
-    except (ValueError, OverflowError, KeyError):
-        return False
-    return actual > 0 and expected > 0 and math.isclose(
-        actual, expected, rel_tol=1e-9, abs_tol=0.0)
-
-
 def verify_keyframes(report: dict, revision: str, points: list[dict], base_volume: float,
                      *, expected_item_id: str | None = None,
                      expected_start_frame: int | None = None,

@@ -904,15 +904,18 @@ async def run_bgm_ducking(args: dict) -> dict:
         if (("item_id" in changed and changed["item_id"] != item_id) or
                 ("prop" in changed and changed["prop"] != "Volume") or
                 ("action" in changed and changed["action"] != "set") or
-                ("at" in changed and changed["at"] != point["at"])):
+                ("at" in changed and (type(changed["at"]) is not int or changed["at"] != point["at"]))):
             return {"success": False, "error_code": "BGM_DUCKING_OUTCOME_UNKNOWN",
                     "applied": applied, "details": changed, "backup_path": backup,
                     "outcome_unknown": True}
-        if ("keyframes" in changed and
-                not ducking.verify_mutation_point(changed["keyframes"], point)):
-            return {"success": False, "error_code": "BGM_DUCKING_OUTCOME_UNKNOWN",
-                    "applied": applied, "details": changed, "backup_path": backup,
-                    "outcome_unknown": True}
+        if "keyframes" in changed:
+            # This is the complete Volume curve for the edited item.
+            readback = {**changed, "animations": [{"prop": "Volume", "keyframes": changed["keyframes"]}]}
+            if not ducking.verify_keyframes(readback, changed["revision"], [*applied, point], baseline,
+                                            expected_start_frame=bgm_start):
+                return {"success": False, "error_code": "BGM_DUCKING_OUTCOME_UNKNOWN",
+                        "applied": applied, "details": changed, "backup_path": backup,
+                        "outcome_unknown": True}
         if changed["revision"] in seen_revisions:
             return {"success": False, "error_code": "BGM_DUCKING_OUTCOME_UNKNOWN",
                     "applied": applied, "details": changed, "backup_path": backup,

@@ -48,17 +48,6 @@ class ReadbackItemIdentityTests(unittest.TestCase):
                 self.assertFalse(ducking.verify_keyframes(
                     readback(), "r5", points, 100.0, expected_item_id=value))
 
-    def test_per_write_echo_requires_matching_value(self):
-        point = {"at": 15, "value": 100.0}
-        self.assertFalse(ducking.verify_mutation_point(
-            [{"at": 15, "value": 10.0}], point))
-        self.assertFalse(ducking.verify_mutation_point(
-            [{"at": 15, "value": float("nan")}], point))
-        self.assertFalse(ducking.verify_mutation_point(
-            [{"at": 15, "value": 100.0}, {"at": 15, "value": 100.0}], point))
-        self.assertTrue(ducking.verify_mutation_point(
-            [{"at": 15, "value": 100.0}], point))
-
     def test_final_absolute_frame_mismatch_is_rejected(self):
         points = ducking.plan(BGM, [VOICE], 100.0)
         report = readback()
@@ -260,6 +249,28 @@ class DuckingHostIdentityTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result["error_code"], "BGM_DUCKING_OUTCOME_UNKNOWN")
         self.assertEqual(len(calls), 2)
 
+    async def test_mutation_echo_checks_previous_and_unplanned_keys_before_next_write(self):
+        points = ducking.plan(BGM, [VOICE], 100.0)
+        baseline = {"at": 0, "absolute_frame": 0, "value": 100.0}
+        first, second = ({**point, "absolute_frame": point["at"]} for point in points[:2])
+        first_receipt = {"success": True, "revision": "r2", "keyframes": [baseline, first]}
+        for keys in (
+            [baseline, {**first, "value": 99.0}, second],
+            [baseline, second],
+            [baseline, first, second, {"at": 33, "absolute_frame": 33, "value": 60.0}],
+            [baseline, first, {**second, "absolute_frame": 999}],
+            [baseline, first, {**second, "value": float("nan")}],
+        ):
+            with self.subTest(keys=keys):
+                result, calls = await self._apply([
+                    first_receipt, {"success": True, "revision": "r3", "keyframes": keys},
+                    {"success": False, "outcome_unknown": True},
+                ])
+                self.assertEqual(result["error_code"], "BGM_DUCKING_OUTCOME_UNKNOWN")
+                self.assertEqual(result["applied"], points[:1])
+                self.assertEqual(result["backup_path"], BACKUP["backup_path"])
+                self.assertEqual(len(calls), 3)
+
     async def test_revision_cycle_stops_before_third_write(self):
         result, calls = await self._apply([
             {"success": True, "revision": "r2"},
@@ -270,10 +281,11 @@ class DuckingHostIdentityTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_valid_echo_and_unique_revisions_still_verify(self):
         points = ducking.plan(BGM, [VOICE], 100.0)
+        keys = readback()["animations"][0]["keyframes"]
         replies = [
             {"success": True, "revision": f"r{i + 2}", "item_id": "bgm:1",
              "prop": "Volume", "action": "set", "at": point["at"],
-             "keyframes": [{"at": point["at"], "value": point["value"]}]}
+             "keyframes": keys[:i + 2]}
             for i, point in enumerate(points)]
         result, calls = await self._apply(replies, final_readback=readback())
         self.assertTrue(result["success"])
