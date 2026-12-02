@@ -350,6 +350,12 @@ def _current_media_source(item):
     return item.get("source_path") or item.get("path") or item.get("source")
 
 
+def _matches_media_source(current, expected_source):
+    observed_source = _current_media_source(current) or current.get("text")
+    return (is_absolute_media_path(observed_source)
+            and media_path_identity(observed_source) == media_path_identity(expected_source))
+
+
 def current_fingerprint(item):
     kind = host_kind(item.get("type"))
     return _fingerprint(kind, item.get("layer"), text=item.get("text"),
@@ -423,10 +429,13 @@ def binding_conflict(plan, current_items, record):
             changed.append({"id": item["id"], "item_id": bound["item_id"],
                             "expected_revision": expected_revision,
                             "actual_revision": actual_revision})
+        elif "source" in item and not _matches_media_source(current, item["source"]):
+            changed.append({"id": item["id"], "item_id": bound["item_id"],
+                            "reason": "MEDIA_SOURCE_UNVERIFIED"})
     if changed:
         return {
             "success": False, "error_code": "EDIT_STATE_CONFLICT",
-            "error": "Bound items changed or their revisions cannot be verified",
+            "error": "Bound items changed or their current state cannot be verified",
             "idempotency_key": plan.get("idempotency_key"),
             "conflicts": changed, "rolled_back": False,
         }
@@ -478,6 +487,9 @@ def verify_applied_items(details, current_items):
                       if not valid(field, expected.get(field))
                       or not valid(field, current.get(field))
                       or current[field] != expected[field]]
+        source = detail.get("requested_source_path")
+        if source is not None and not _matches_media_source(current, source):
+            mismatches.append("source_path")
         if mismatches:
             failures.append({"id": detail["id"], "item_id": item_id,
                              "reason": "STATE_MISMATCH", "fields": mismatches})

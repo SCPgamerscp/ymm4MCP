@@ -2112,6 +2112,8 @@ async def run_edit_plan(args: dict, dry_run: bool) -> dict:
                 next_frame = payload.get("frame", 0) + op.get("length", 1) + gap
             # Explicit overlays can end before an earlier operation in the same scene.
             cursor[scene_id] = max(cursor[scene_id], next_frame)
+            if op["id"] in media:
+                scene_details[-1]["requested_source_path"] = media[op["id"]]
         bindings.extend(scene_bindings)
         details.extend(scene_details)
         committed.append(scene_id)

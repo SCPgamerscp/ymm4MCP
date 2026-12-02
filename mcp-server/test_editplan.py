@@ -243,7 +243,8 @@ class DiffAndReplayTests(unittest.TestCase):
             ],
         }
         current = [
-            {"item_id": "native:bg", "type": "VideoItem", "layer": 0, "frame": 0, "length": 900, "text": "x", "revision": "r0"},
+            {"item_id": "native:bg", "type": "VideoItem", "layer": 0, "frame": 0,
+             "length": 900, "source_path": "C:/Videos/play.mp4", "text": "x", "revision": "r0"},
             {"item_id": "native:line", "type": "VoiceItem", "layer": 7, "frame": 0, "length": 80, "text": "こんにちは", "revision": "r1"},
             {"item_id": "native:cap", "type": "TextItem", "layer": 9, "frame": 0, "length": 90, "text": "こんにちは", "revision": "r2"},
             {"item_id": "native:extra", "type": "AudioItem", "layer": 1, "frame": 0, "length": 30, "text": "bgm.wav"},
@@ -1102,6 +1103,53 @@ class EditPlanDispatchTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(posted.await_count, 1)
         self.assertEqual(result["error_code"], "EDIT_VERIFY_FAILED")
         self.assertEqual(result["verification_failures"][0]["fields"], ["frame"])
+
+    async def test_post_apply_checks_live_media_source_before_saving_binding(self):
+        args = {**one_video_plan(), "idempotency_key": "edit-clip"}
+        item = video_item()
+        legacy = {key: value for key, value in item.items() if key != "source_path"}
+        for live, passes in (
+            (item, True),
+            ({**legacy, "text": item["source_path"]}, True),
+            ({**legacy, "path": item["source_path"]}, True),
+            ({**item, "source_path": "C:/Videos/other.mp4"}, False),
+            ({**item, "source_path": "play.mp4"}, False),
+            (legacy, False),
+        ):
+            for action in ("apply_edit", "reconcile_edit"):
+                with self.subTest(live=live, action=action):
+                    with (
+                        patch.object(server, "ymm4_get", AsyncMock(side_effect=[
+                            {"characters": []}, {"items": []}, {"bindings": []},
+                            {"success": True, "exists": True}, {"items": [live]},
+                        ])),
+                        patch.object(server, "ymm4_post", AsyncMock(side_effect=[
+                            {**item, "success": True}, {"success": True},
+                        ])) as post,
+                    ):
+                        result = await server.dispatch({"action": action, **args})
+                    self.assertEqual(result["success"], passes)
+                    if passes:
+                        self.assertEqual(post.await_args.args[0], "/edits/bindings")
+                    else:
+                        self.assertEqual(result["error_code"], "EDIT_VERIFY_FAILED")
+                        self.assertEqual(result["verification_failures"][0]["fields"], ["source_path"])
+                        self.assertTrue(result["outcome_unknown"])
+                        self.assertEqual(post.await_count, 1)
+
+    async def test_replay_rejects_saved_media_binding_for_another_file(self):
+        args = {**one_video_plan(), "idempotency_key": "edit-clip"}
+        binding = {"idempotency_key": "edit-clip",
+                   "plan_hash": editplan.plan_hash(editplan.parse_plan(args)),
+                   "items": [{"id": "clip", "item_id": "native:clip", "revision": "r1"}]}
+        with patch.object(server, "ymm4_get", AsyncMock(side_effect=[
+                {"characters": []}, {"items": [video_item(source_path="C:/Videos/other.mp4")]},
+                {"bindings": [binding]},
+        ])), patch.object(server, "ymm4_post", new_callable=AsyncMock) as post:
+            result = await server.dispatch({"action": "reconcile_edit", **args})
+        self.assertEqual(result.get("error_code"), "EDIT_STATE_CONFLICT")
+        self.assertEqual(result["conflicts"][0]["reason"], "MEDIA_SOURCE_UNVERIFIED")
+        post.assert_not_awaited()
 
     async def test_retry_after_mismatch_stops_without_adding(self):
         current = [{"item_id": "native:caption", "revision": "r1", "type": "TextItem",
