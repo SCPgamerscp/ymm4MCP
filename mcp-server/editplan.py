@@ -10,6 +10,7 @@ from pathlib import Path
 
 from editing import integer, validate_timeline
 from jobs import MAX_IDEMPOTENCY, is_absolute_media_path
+from scene_media import is_known_item_type
 
 MAX_SCENES = 200
 MAX_ITEMS = 1000
@@ -429,9 +430,14 @@ def binding_conflict(plan, current_items, record):
             changed.append({"id": item["id"], "item_id": bound["item_id"],
                             "expected_revision": expected_revision,
                             "actual_revision": actual_revision})
-        elif "source" in item and not _matches_media_source(current, item["source"]):
-            changed.append({"id": item["id"], "item_id": bound["item_id"],
-                            "reason": "MEDIA_SOURCE_UNVERIFIED"})
+        elif "source" in item:
+            reason = None
+            if not is_known_item_type(current.get("type"), (item["kind"] + "item",)):
+                reason = "MEDIA_TYPE_UNVERIFIED"
+            elif not _matches_media_source(current, item["source"]):
+                reason = "MEDIA_SOURCE_UNVERIFIED"
+            if reason is not None:
+                changed.append({"id": item["id"], "item_id": bound["item_id"], "reason": reason})
     if changed:
         return {
             "success": False, "error_code": "EDIT_STATE_CONFLICT",
@@ -488,8 +494,11 @@ def verify_applied_items(details, current_items):
                       or not valid(field, current.get(field))
                       or current[field] != expected[field]]
         source = detail.get("requested_source_path")
-        if source is not None and not _matches_media_source(current, source):
-            mismatches.append("source_path")
+        if source is not None:
+            if not is_known_item_type(current.get("type"), (detail["kind"] + "item",)):
+                mismatches.append("type")
+            if not _matches_media_source(current, source):
+                mismatches.append("source_path")
         if mismatches:
             failures.append({"id": detail["id"], "item_id": item_id,
                              "reason": "STATE_MISMATCH", "fields": mismatches})

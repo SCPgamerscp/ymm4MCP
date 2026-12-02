@@ -1183,6 +1183,46 @@ class EditPlanDispatchTests(unittest.IsolatedAsyncioTestCase):
                         }])
                         post.assert_not_awaited()
 
+    async def test_media_readback_requires_the_planned_item_type(self):
+        args = {**one_video_plan(), "idempotency_key": "verify-media-type"}
+        original = video_item()
+        for existing in ([], [original]):
+            for kind in ("AudioItem", "VideoEffectItem", None):
+                with self.subTest(existing=bool(existing), kind=kind):
+                    live = {**original, "type": kind}
+                    reads = [{"characters": []}, {"items": existing}, {"bindings": []}]
+                    if not existing:
+                        reads.append({"success": True, "exists": True})
+                    reads.append({"items": [live]})
+                    with (
+                        patch.object(server, "ymm4_get", AsyncMock(side_effect=reads)),
+                        patch.object(server, "ymm4_post", AsyncMock(side_effect=[
+                            {**original, "success": True}, {"success": True},
+                        ])) as post,
+                    ):
+                        result = await server.dispatch({"action": "apply_edit", **args})
+                    self.assertEqual(result.get("error_code"), "EDIT_VERIFY_FAILED")
+                    self.assertEqual(result["verification_failures"][0]["fields"], ["type"])
+                    self.assertEqual([call.args[0] for call in post.await_args_list],
+                                     [] if existing else ["/items/video"])
+
+    async def test_replay_rejects_saved_media_binding_for_another_item_type(self):
+        args = {**one_video_plan(), "idempotency_key": "verify-media-type"}
+        binding = {"idempotency_key": args["idempotency_key"],
+                   "plan_hash": editplan.plan_hash(editplan.parse_plan(args)),
+                   "items": [{"id": "clip", "item_id": "native:clip", "revision": "r1"}]}
+        with (
+            patch.object(server, "ymm4_get", AsyncMock(side_effect=[
+                {"characters": []}, {"items": [{**video_item(), "type": "AudioItem"}]},
+                {"bindings": [binding]},
+            ])),
+            patch.object(server, "ymm4_post", new_callable=AsyncMock) as post,
+        ):
+            result = await server.dispatch({"action": "reconcile_edit", **args})
+        self.assertEqual(result.get("error_code"), "EDIT_STATE_CONFLICT")
+        self.assertEqual(result["conflicts"][0]["reason"], "MEDIA_TYPE_UNVERIFIED")
+        post.assert_not_awaited()
+
     async def test_retry_after_mismatch_stops_without_adding(self):
         current = [{"item_id": "native:caption", "revision": "r1", "type": "TextItem",
                     "text": "hello", "frame": 5, "layer": 1, "length": 10}]

@@ -2043,6 +2043,7 @@ async def run_edit_plan(args: dict, dry_run: bool) -> dict:
                        "revision": op.get("revision"), "scene_id": scene_id}
                 if "source" in op:
                     row["requested_source_path"] = op["source"]
+                    row["kind"] = op["kind"]
                 scene_bindings.append({"id": op["id"], "item_id": op.get("item_id"), "revision": op.get("revision")})
                 scene_details.append(row)
                 scene_kept += 1
