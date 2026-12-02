@@ -1007,6 +1007,13 @@ async def _tachie_reaction(args: dict, *, shake: bool) -> dict:
     return {**result, "dry_run": False, "applied": applied, "backup_path": backup, "verified": True}
 
 
+async def _read_ripple_host_state(path: str) -> dict | None:
+    try:
+        return await ymm4_get(path)
+    except (httpx.HTTPError, ValueError):
+        return None
+
+
 async def dispatch(args: dict) -> Any:
     action = args.get("action")
     sub_action = args.get("sub_action")
@@ -1038,21 +1045,21 @@ async def dispatch(args: dict) -> Any:
             # A captured plan must be tied to a named project. Read the
             # identity on both sides of the inventory fetch to detect a
             # project switch while planning (best effort, not an atomic read).
-            project_before = await ymm4_get("/project") if capture else None
+            project_before = await _read_ripple_host_state("/project") if capture else None
             if capture:
                 try:
                     before_identity = project_identity(project_before)
                 except ValueError:
                     return {"success": False, "dry_run": True, "executable": False,
                             "error_code": "RIPPLE_PROJECT_UNAVAILABLE"}
-            snapshot = await ymm4_get("/items")
+            snapshot = await _read_ripple_host_state("/items")
             # Capturing evidence already requires an explicit count in the store.
             plan = plan_ripple_delete(snapshot, start_frame=start, end_frame=end,
                                       layers=layers, expected_revisions=revisions,
                                       require_count=not capture)
             if not capture or not plan["success"]:
                 return plan
-            project_after = await ymm4_get("/project")
+            project_after = await _read_ripple_host_state("/project")
             try:
                 after_identity = project_identity(project_after)
             except ValueError:
@@ -1086,14 +1093,20 @@ async def dispatch(args: dict) -> Any:
                 if record is None:
                     return {"success": False, "passed": False,
                             "error_code": "RIPPLE_EVIDENCE_UNAVAILABLE"}
-                project_before = await ymm4_get("/project")
+                project_before = await _read_ripple_host_state("/project")
                 try:
                     before_identity = project_identity(project_before)
                 except ValueError:
                     return {"success": False, "passed": False,
                             "error_code": "RIPPLE_PROJECT_UNAVAILABLE"}
-                after = await ymm4_get("/items")
-                project_after = await ymm4_get("/project")
+                if before_identity != record.project_path:
+                    return {"success": False, "passed": False,
+                            "error_code": "RIPPLE_PROJECT_CHANGED"}
+                after = await _read_ripple_host_state("/items")
+                if after is None:
+                    return {"success": False, "passed": False,
+                            "error_code": "RIPPLE_AFTER_SNAPSHOT_INVALID"}
+                project_after = await _read_ripple_host_state("/project")
                 try:
                     after_identity = project_identity(project_after)
                 except ValueError:
@@ -1116,7 +1129,7 @@ async def dispatch(args: dict) -> Any:
             before = args.get("before_snapshot")
             if not isinstance(before, dict):
                 raise ValueError("verify_ripple_delete requires before_snapshot or plan_id")
-            after = await ymm4_get("/items")
+            after = await _read_ripple_host_state("/items")
             return verify_ripple_result(before, after, start_frame=start, end_frame=end,
                                         layers=args.get("layers"),
                                         expected_revisions=args.get("expected_revisions"))

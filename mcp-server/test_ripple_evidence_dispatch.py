@@ -2,6 +2,8 @@
 import unittest
 from unittest.mock import AsyncMock, patch
 
+import httpx
+
 import server
 
 
@@ -58,6 +60,38 @@ class RippleEvidenceDispatchTests(unittest.IsolatedAsyncioTestCase):
                 {"action": "verify_ripple_delete", "plan_id": "not-a-real-id"})
             self.assertEqual(result["error_code"], "RIPPLE_EVIDENCE_UNAVAILABLE")
             get.assert_not_awaited()
+
+    async def test_capture_connection_failures_have_structured_errors(self):
+        for reads, code in (
+            ([httpx.ConnectError("project disconnected")], "RIPPLE_PROJECT_UNAVAILABLE"),
+            ([PROJECT, ValueError("malformed inventory JSON")], "RIPPLE_SNAPSHOT_UNAVAILABLE"),
+            ([PROJECT, BEFORE, httpx.ReadTimeout("project timed out")], "RIPPLE_PROJECT_UNAVAILABLE"),
+        ):
+            with self.subTest(code=code, reads=len(reads)), patch.object(
+                    server, "ymm4_get", AsyncMock(side_effect=reads)) as get:
+                result = await server.dispatch(self.plan_args())
+                self.assertFalse(result["success"])
+                self.assertFalse(result["executable"])
+                self.assertEqual(result["error_code"], code)
+                self.assertNotIn("plan_id", result)
+                self.assertEqual(get.await_count, len(reads))
+
+    async def test_verification_can_be_retried_after_host_read_failure(self):
+        for reads, code in (
+            ([httpx.ConnectError("project disconnected")], "RIPPLE_PROJECT_UNAVAILABLE"),
+            ([PROJECT, ValueError("malformed inventory JSON")], "RIPPLE_AFTER_SNAPSHOT_INVALID"),
+            ([PROJECT, AFTER, httpx.ReadTimeout("project timed out")], "RIPPLE_PROJECT_UNAVAILABLE"),
+        ):
+            with self.subTest(code=code, reads=len(reads)), patch.object(server, "ymm4_get", AsyncMock(
+                    side_effect=[PROJECT, BEFORE, PROJECT, *reads, PROJECT, AFTER, PROJECT])) as get:
+                plan = await server.dispatch(self.plan_args())
+                verify = {"action": "verify_ripple_delete", "plan_id": plan["plan_id"]}
+                result = await server.dispatch(verify)
+                self.assertFalse(result["success"])
+                self.assertFalse(result["passed"])
+                self.assertEqual(result["error_code"], code)
+                self.assertEqual(get.await_count, 3 + len(reads))
+                self.assertTrue((await server.dispatch(verify))["passed"])
 
     async def test_incomplete_host_snapshot_cannot_be_captured(self):
         with patch.object(server, "ymm4_get", new_callable=AsyncMock,
@@ -147,14 +181,14 @@ class RippleEvidenceDispatchTests(unittest.IsolatedAsyncioTestCase):
     async def test_project_switch_after_capture_rejects_false_positive(self):
         with patch.object(server, "ymm4_get", new_callable=AsyncMock,
                           side_effect=[PROJECT, BEFORE, PROJECT,
-                                       OTHER_PROJECT, AFTER, OTHER_PROJECT]) as get:
+                                       OTHER_PROJECT]) as get:
             plan = await server.dispatch(self.plan_args())
             self.assertTrue(plan["success"])
             result = await server.dispatch({
                 "action": "verify_ripple_delete", "plan_id": plan["plan_id"]})
         self.assertEqual(result["error_code"], "RIPPLE_PROJECT_CHANGED")
         self.assertFalse(result["passed"])
-        self.assertEqual(get.await_count, 6)
+        self.assertEqual(get.await_count, 4)
 
     async def test_posix_case_only_project_switch_is_detected_by_dispatch(self):
         original = {"success": True, "projectPath": "/home/editor/Movie.ymmp"}
