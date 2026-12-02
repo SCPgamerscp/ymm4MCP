@@ -216,6 +216,19 @@ class ExportQualityGateTests(unittest.TestCase):
         self.assertIn("EXPORT_SAMPLE_STEREO_METRICS_UNAVAILABLE",
                       {i["code"] for i in report["issues"]})
 
+    def test_stereo_balance_gate_requires_exactly_two_observed_channels(self):
+        stereo_log = "Channel: 1\nPeak level dB: -5\nChannel: 2\nPeak level dB: -6"
+        report = self.inspect(max_stereo_imbalance_db=12, audio_log=stereo_log)
+        self.assertTrue(report["passed"], report)
+
+        contradictory_log = stereo_log + "\nChannel: 3"
+        report = self.inspect(audio_log=contradictory_log)
+        self.assertTrue(report["passed"], report)
+        report = self.inspect(max_stereo_imbalance_db=12, audio_log=contradictory_log)
+        self.assertFalse(report["passed"], report)
+        self.assertIn("EXPORT_SAMPLE_STEREO_METRICS_UNAVAILABLE",
+                      {issue["code"] for issue in report["issues"]})
+
     def test_stereo_gate_rejects_unknown_or_mono_layout(self):
         for channels in (None, 1):
             with self.subTest(channels=channels):

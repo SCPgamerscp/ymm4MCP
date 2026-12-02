@@ -1630,7 +1630,8 @@ def inspect(path, *, require_audio=True, sample_seconds=8, full_decode=False,
                         "sample_start_seconds": round(start, 6),
                         "declared_channels": declared_channels})
                 if max_stereo_imbalance_db is not None and declared_channels == 2:
-                    if set(channel_peaks) != {1, 2}:
+                    if (not complete_channels or invalid_headers
+                            or observed_headers != channel_peaks.keys()):
                         issues.append({
                             "code": "EXPORT_SAMPLE_STEREO_METRICS_UNAVAILABLE",
                             "severity": "error", "stream_ordinal": ordinal,
