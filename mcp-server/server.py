@@ -1147,7 +1147,7 @@ async def dispatch(args: dict) -> Any:
                             info = await ymm4_get(f"/media/info?path={quote(path, safe='')}")
                         except (httpx.HTTPError, ValueError):
                             info = None
-                        reported_path = info.get("path", path) if isinstance(info, dict) else None
+                        reported_path = info.get("path") if isinstance(info, dict) else None
                         if (not isinstance(info, dict) or info.get("success") is not True or
                                 "error" in info or "error_code" in info or
                                 info.get("outcome_unknown", False) is not False or

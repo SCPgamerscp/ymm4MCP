@@ -23,9 +23,28 @@ class AssetQaTests(unittest.IsolatedAsyncioTestCase):
             if path == "/items":
                 return items
             self.assertEqual(path, "/media/info?path=C%3A%2Flost.mp4")
-            return {"success": True, "exists": False}
+            return {"success": True, "exists": False, "path": "C:/lost.mp4"}
         with patch.object(server, "ymm4_get", AsyncMock(side_effect=get)):
             result = await server.dispatch({"action": "qa_gate", "assets_check": {},
                                             "include_gaps": False})
         self.assertEqual(result["decision"], "repair")
         self.assertEqual(result["qa"]["issues"][0]["code"], "ASSET_MISSING")
+
+    async def test_gate_requires_the_probed_path_before_accepting_assets(self):
+        items = {"count": 1, "items": [{"item_id": "v", "type": "VideoItem",
+                                       "source_path": "C:/clip.mp4", "frame": 0,
+                                       "length": 10, "layer": 1}]}
+
+        async def get(path):
+            if path == "/items":
+                return items
+            self.assertEqual(path, "/media/info?path=C%3A%2Fclip.mp4")
+            return {"success": True, "exists": True}
+
+        with patch.object(server, "ymm4_get", AsyncMock(side_effect=get)):
+            result = await server.dispatch({"action": "qa_gate", "assets_check": {},
+                                            "include_gaps": False})
+        self.assertEqual(result["decision"], "repair")
+        issue = next(i for i in result["qa"]["issues"] if i["code"] == "ASSET_CHECK_UNAVAILABLE")
+        self.assertEqual(issue["path"], "C:/clip.mp4")
+        self.assertEqual(issue["item_ids"], ["v"])

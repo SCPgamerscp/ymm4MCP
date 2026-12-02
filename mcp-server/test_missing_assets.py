@@ -1,5 +1,6 @@
 """Missing assets are checked on the host, not on the MCP process machine."""
 import unittest
+from urllib.parse import parse_qs, urlsplit
 from unittest.mock import AsyncMock, patch
 
 import httpx
@@ -14,6 +15,8 @@ class MissingAssetTests(unittest.IsolatedAsyncioTestCase):
         for uncertain in (
                 {"success": True, "exists": True, "path": "/media/clip.mp4"},
                 {"success": True, "exists": False, "path": None},
+                {"success": True, "exists": False},
+                {"success": True, "exists": True},
                 {"success": True, "exists": True, "outcome_unknown": True},
                 httpx.ReadTimeout("media read timed out"),
                 ValueError("invalid media JSON")):
@@ -21,17 +24,17 @@ class MissingAssetTests(unittest.IsolatedAsyncioTestCase):
                     side_effect=[snapshot, uncertain,
                                  {"success": True, "exists": False, "path": "/media/clip.mp4"}])) as get:
                 result = await server.dispatch({"action": "get_info", "sub_action": "missing_assets"})
-            self.assertFalse(result["complete"])
-            self.assertEqual(result["checked_count"], 1)
-            self.assertEqual(result["unchecked"], [{"path": "/media/Clip.mp4", "item_ids": ["a"]}])
-            self.assertEqual(result["missing"], [{"path": "/media/clip.mp4", "item_ids": ["b"]}])
-            self.assertEqual(get.await_count, 3)
+                self.assertFalse(result["complete"])
+                self.assertEqual(result["checked_count"], 1)
+                self.assertEqual(result["unchecked"], [{"path": "/media/Clip.mp4", "item_ids": ["a"]}])
+                self.assertEqual(result["missing"], [{"path": "/media/clip.mp4", "item_ids": ["b"]}])
+                self.assertEqual(get.await_count, 3)
 
     async def test_native_inventory_without_success_flag_checks_media(self):
         snapshot = {"count": 1, "items": [{"item_id": "native:video", "type": "VideoItem",
                                           "source_path": "C:/Media/missing.mp4"}]}
         with patch.object(server, "ymm4_get", AsyncMock(side_effect=[
-                snapshot, {"success": True, "exists": False}])) as get:
+                snapshot, {"success": True, "exists": False, "path": r"c:\MEDIA\missing.mp4"}])) as get:
             result = await server.dispatch({"action": "get_info", "sub_action": "missing_assets"})
         self.assertTrue(result["complete"])
         self.assertEqual(result["checked_count"], 1)
@@ -47,7 +50,7 @@ class MissingAssetTests(unittest.IsolatedAsyncioTestCase):
             if path == "/items":
                 return snapshot
             self.assertEqual(path, "/media/info?path=C%3A%2FMedia%2Fmissing.mp4")
-            return {"success": True, "exists": False}
+            return {"success": True, "exists": False, "path": "C:/Media/missing.mp4"}
 
         with patch.object(server, "ymm4_get", AsyncMock(side_effect=get)):
             result = await server.dispatch({"action": "qa_gate", "assets_check": {}})
@@ -88,7 +91,7 @@ class MissingAssetTests(unittest.IsolatedAsyncioTestCase):
             {"item_id": "c", "type": "AudioItem"},
             {"item_id": "d", "type": "TextItem"}]}
         with patch.object(server, "ymm4_get", AsyncMock(side_effect=[
-                items, {"success": True, "exists": False}])) as get:
+                items, {"success": True, "exists": False, "path": "C:/Media/x.mp4"}])) as get:
             result = await server.dispatch({"action": "get_info", "sub_action": "missing_assets"})
         self.assertEqual(result["missing"], [{"path": "C:/Media/x.mp4", "item_ids": ["a", "b"]}])
         self.assertEqual(result["unknown_source_item_ids"], ["c"])
@@ -113,7 +116,8 @@ class MissingAssetTests(unittest.IsolatedAsyncioTestCase):
         async def get(path):
             if path == "/items":
                 return snapshot
-            return {"success": True, "exists": True}
+            requested = parse_qs(urlsplit(path).query)["path"][0]
+            return {"success": True, "exists": True, "path": requested}
 
         with patch.object(server, "ymm4_get", AsyncMock(side_effect=get)) as host:
             result = await server.dispatch({"action": "get_info", "sub_action": "missing_assets"})
