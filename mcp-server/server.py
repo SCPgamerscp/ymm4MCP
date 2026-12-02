@@ -1728,22 +1728,19 @@ async def add_script(args: dict, *, expected_snapshot: str | None = None,
         raise ValueError(f"キャラ名は一覧から一意の完全一致名を指定してください: {unknown[0]}")
     frame = args.get("start_frame", 0)
     gap = args.get("gap", 0)
-    timeline_id = None
-    seen_item_ids = set()
-    if append or expected_snapshot is not None:
-        snapshot, failure = await script_guard.read_snapshot(
-            ymm4_get, expected_snapshot, expected_timeline_id=expected_timeline_id)
-        if failure is not None:
-            return failure
-        timeline_id = snapshot.get("timeline_id")
-        items = snapshot["items"]
-        seen_item_ids.update(item["item_id"] for item in items
-                             if isinstance(item, dict) and isinstance(item.get("item_id"), str))
-        if append:
-            start = _script_append_start(plan, args, items)
-            if isinstance(start, dict):
-                return start
-            frame = start
+    snapshot, failure = await script_guard.read_snapshot(
+        ymm4_get, expected_snapshot, expected_timeline_id=expected_timeline_id)
+    if failure is not None:
+        return failure
+    timeline_id = snapshot.get("timeline_id")
+    items = snapshot["items"]
+    seen_item_ids = {item["item_id"] for item in items
+                     if isinstance(item, dict) and isinstance(item.get("item_id"), str)}
+    if append:
+        start = _script_append_start(plan, args, items)
+        if isinstance(start, dict):
+            return start
+        frame = start
     start_frame_used = frame
     results = []
     for index, line in enumerate(plan["details"]):

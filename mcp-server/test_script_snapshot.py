@@ -7,6 +7,38 @@ import server
 
 
 class ScriptSnapshotTests(unittest.IsolatedAsyncioTestCase):
+    async def test_explicit_start_pins_every_voice_and_rejects_switched_readback(self):
+        original = {"items": [], "count": 0, "timeline_id": "timeline:" + "a" * 32}
+        adds = [
+            {"success": True, "item_id": f"native:{index}", "revision": "r1",
+             "frame": 40 + index * 10, "layer": 0, "length": 10}
+            for index in range(2)
+        ]
+        switched = {"items": adds, "count": 2, "timeline_id": "timeline:" + "b" * 32}
+        with patch.object(server, "ymm4_get", AsyncMock(side_effect=[
+                {"characters": [{"name": "A"}]}, original, switched,
+        ])), patch.object(server, "ymm4_post", AsyncMock(side_effect=adds)) as post:
+            result = await server.dispatch({
+                "action": "add_script", "start_frame": 40,
+                "lines": [{"text": text, "character": "A"} for text in ("one", "two")],
+            })
+        self.assertEqual(result["error_code"], "SCRIPT_VERIFY_FAILED")
+        self.assertTrue(result["outcome_unknown"])
+        self.assertEqual(result["added"], 2)
+        self.assertEqual([entry.args[1]["expected_timeline_id"] for entry in post.await_args_list],
+                         [original["timeline_id"]] * 2)
+
+    async def test_explicit_start_rejects_uncertain_inventory_before_first_write(self):
+        with patch.object(server, "ymm4_get", AsyncMock(side_effect=[
+                {"characters": [{"name": "A"}]}, {"items": [], "outcome_unknown": True},
+        ])), patch.object(server, "ymm4_post", AsyncMock(return_value={"success": False})) as post:
+            result = await server.dispatch({
+                "action": "add_script", "start_frame": 40,
+                "lines": [{"text": "one", "character": "A"}],
+            })
+        self.assertEqual(result["error_code"], "ITEMS_UNAVAILABLE")
+        post.assert_not_awaited()
+
     async def test_append_preview_hash_cannot_be_used_on_a_different_empty_timeline(self):
         original = {"items": [], "count": 0, "timeline_id": "timeline:" + "a" * 32}
         switched = {**original, "timeline_id": "timeline:" + "b" * 32}

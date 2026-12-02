@@ -275,7 +275,7 @@ class FeatureTests(unittest.IsolatedAsyncioTestCase):
                  {"success": True, "item_id": "native:two", "revision": "r2", "frame": 110, "layer": 0, "length": 10}]
         snapshot = {"items": [{k: v for k, v in result.items() if k != "success"} for result in added]}
         with patch.object(server, "ymm4_get", AsyncMock(side_effect=[
-            {"characters": [{"name": "A"}]}, snapshot,
+            {"characters": [{"name": "A"}]}, {"items": []}, snapshot,
         ])) as get, patch.object(server, "ymm4_post", AsyncMock(side_effect=added)) as post:
             result = await server.add_script({"start_frame": 10, "gap": 5, "lines": lines})
             self.assertEqual(post.await_args_list[1].args[1]["frame"], 110)
@@ -297,7 +297,7 @@ class FeatureTests(unittest.IsolatedAsyncioTestCase):
         ]
         for snapshot, reason in cases:
             with self.subTest(reason=reason), patch.object(server, "ymm4_get", AsyncMock(side_effect=[
-                {"characters": [{"name": "A"}]}, snapshot,
+                {"characters": [{"name": "A"}]}, {"items": []}, snapshot,
             ])), patch.object(server, "ymm4_post", AsyncMock(return_value=added)) as post:
                 result = await server.add_script({"lines": [{"character": "A", "text": "one"}]})
                 self.assertEqual(result["error_code"], "SCRIPT_VERIFY_FAILED")
@@ -310,7 +310,9 @@ class FeatureTests(unittest.IsolatedAsyncioTestCase):
                          {"item_id": "id", "revision": "r", "frame": 0, "layer": 2, "length": 30},
                          {"frame": 0, "layer": 0, "length": 30}):
             with self.subTest(response=response), \
-                 patch.object(server, "ymm4_get", AsyncMock(return_value={"characters": [{"name": "A"}]})), \
+                 patch.object(server, "ymm4_get", AsyncMock(side_effect=[
+                     {"characters": [{"name": "A"}]}, {"items": []},
+                 ])), \
                  patch.object(server, "ymm4_post", AsyncMock(return_value={"success": True, **response})) as post:
                 result = await server.add_script({"lines": [{"character": "A", "text": "one"}] * 2})
             self.assertEqual(result["error_code"], "VOICE_PLACEMENT_UNVERIFIED")
@@ -377,7 +379,7 @@ class FeatureTests(unittest.IsolatedAsyncioTestCase):
         ]
         for response in responses:
             with self.subTest(response=response), patch.object(server, "ymm4_get", AsyncMock(side_effect=[
-                {"characters": [{"name": "A"}]}, response,
+                {"characters": [{"name": "A"}]}, {"items": []}, response,
             ])), patch.object(server, "ymm4_post", AsyncMock(return_value=added)) as post:
                 result = await server.add_script({"lines": [{"character": "A", "text": "one"}]})
                 self.assertEqual(result["error_code"], "SCRIPT_VERIFY_FAILED")
@@ -387,9 +389,16 @@ class FeatureTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_partial_failure_and_unknown_length_stop(self):
         for failure in ({"success": False, "error": "failed"}, {"success": True, "frame": 10, "length": -1}, httpx.ReadTimeout("")):
-            with self.subTest(failure=failure), patch.object(server, "ymm4_get", AsyncMock(return_value={"characters": [{"name": "A"}]})), patch.object(server, "ymm4_post", AsyncMock(side_effect=[
-                {"success": True, "item_id": "native:first", "revision": "r1", "frame": 0, "layer": 0, "length": 10}, failure,
-            ])) as post:
+            with (
+                self.subTest(failure=failure),
+                patch.object(server, "ymm4_get", AsyncMock(side_effect=[
+                    {"characters": [{"name": "A"}]}, {"items": []},
+                ])),
+                patch.object(server, "ymm4_post", AsyncMock(side_effect=[
+                    {"success": True, "item_id": "native:first", "revision": "r1", "frame": 0, "layer": 0, "length": 10},
+                    failure,
+                ])) as post,
+            ):
                 result = await server.add_script({"lines": [{"character": "A", "text": "x"}] * 3})
                 self.assertFalse(result["success"])
                 self.assertEqual(result["failed_line"], 1)
