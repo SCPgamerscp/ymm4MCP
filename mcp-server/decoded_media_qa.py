@@ -334,6 +334,12 @@ def _audio_channel_headers(log):
     return observed, invalid
 
 
+def _stereo_peak_difference(left, right):
+    if left == right == -math.inf:
+        return 0.0
+    return abs(left - right)
+
+
 def _audio_overall_peak(log):
     """Return the highest peak from a complete set of astats Overall summaries."""
     in_overall = False
@@ -1638,10 +1644,7 @@ def inspect(path, *, require_audio=True, sample_seconds=8, full_decode=False,
                             "sample_start_seconds": round(start, 6)})
                     else:
                         left, right = channel_peaks[1], channel_peaks[2]
-                        delta = (abs(left - right)
-                                 if math.isfinite(left) and math.isfinite(right)
-                                 else 0.0 if left == right == -math.inf
-                                 else math.inf)
+                        delta = _stereo_peak_difference(left, right)
                         if delta > max_stereo_imbalance_db:
                             issues.append({
                                 "code": "EXPORT_SAMPLE_STEREO_IMBALANCE_EXCEEDED",
@@ -1837,6 +1840,7 @@ def inspect(path, *, require_audio=True, sample_seconds=8, full_decode=False,
     full_decode_ok = False
     full_signal_scan_ok = False
     full_audio_peaks = []
+    full_stereo_peaks = []
     if full_decode and videos:
         full_decode_ok = True
         # -map 0:v / 0:a checks every video/audio stream, not only stream 0.
@@ -1919,7 +1923,9 @@ def inspect(path, *, require_audio=True, sample_seconds=8, full_decode=False,
                     if kind == "video" else
                     "asetpts=PTS-STARTPTS,"
                     f"silencedetect=noise=-50dB:d={silence_detect_seconds:.6f}")
-                if kind == "audio" and max_audio_peak_dbfs is not None:
+                measure_peaks = kind == "audio" and (
+                    max_audio_peak_dbfs is not None or max_stereo_imbalance_db is not None)
+                if measure_peaks:
                     filters += (",astats=metadata=0:reset=0:"
                                 "measure_overall=none:measure_perchannel=Peak_level")
                 selector = (f"0:{stream['index']}" if kind == "video" and has_cover_art
@@ -1959,25 +1965,48 @@ def inspect(path, *, require_audio=True, sample_seconds=8, full_decode=False,
                 offset = track_start - container_start
                 active_duration = track_duration
                 diagnostics = (scanned.stderr or "")
-                if kind == "audio" and max_audio_peak_dbfs is not None:
+                if measure_peaks:
                     channels = audio_details[ordinal]["channels"]
                     peaks = _audio_channel_peaks(diagnostics)
                     headers, invalid_headers = _audio_channel_headers(diagnostics)
-                    if (channels is None or not peaks or invalid_headers or
-                            _invalid_audio_peak_metrics(diagnostics) or
-                            headers != set(range(1, channels + 1)) or headers != peaks.keys()):
+                    complete = (channels is not None and bool(peaks) and not invalid_headers
+                                and headers == set(range(1, channels + 1)) == peaks.keys()
+                                and not _invalid_audio_peak_metrics(diagnostics))
+                    if not complete:
                         full_signal_scan_ok = False
-                        issues.append({"code": "EXPORT_FULL_AUDIO_PEAK_UNVERIFIABLE",
-                                       "severity": "error", "stream_ordinal": ordinal})
-                    else:
-                        peak = max(peaks.values())
-                        measured = {"stream_ordinal": ordinal,
-                                    "peak_dbfs": peak if math.isfinite(peak) else None}
-                        full_audio_peaks.append(measured)
-                        if peak > max_audio_peak_dbfs:
-                            issues.append({"code": "EXPORT_FULL_AUDIO_PEAK_TOO_HIGH",
-                                           "severity": "error",
-                                           "max_dbfs": max_audio_peak_dbfs, **measured})
+                    if max_audio_peak_dbfs is not None:
+                        if not complete:
+                            issues.append({"code": "EXPORT_FULL_AUDIO_PEAK_UNVERIFIABLE",
+                                           "severity": "error", "stream_ordinal": ordinal})
+                        else:
+                            peak = max(peaks.values())
+                            measured = {"stream_ordinal": ordinal,
+                                        "peak_dbfs": peak if math.isfinite(peak) else None}
+                            full_audio_peaks.append(measured)
+                            if peak > max_audio_peak_dbfs:
+                                issues.append({"code": "EXPORT_FULL_AUDIO_PEAK_TOO_HIGH",
+                                               "severity": "error",
+                                               "max_dbfs": max_audio_peak_dbfs, **measured})
+                    if max_stereo_imbalance_db is not None:
+                        if channels != 2 or not complete:
+                            full_signal_scan_ok = False
+                            issues.append({"code": "EXPORT_FULL_STEREO_METRICS_UNAVAILABLE",
+                                           "severity": "error", "stream_ordinal": ordinal,
+                                           "declared_channels": channels})
+                        else:
+                            left, right = peaks[1], peaks[2]
+                            delta = _stereo_peak_difference(left, right)
+                            stereo = {
+                                "stream_ordinal": ordinal,
+                                "left_peak_dbfs": left if math.isfinite(left) else None,
+                                "right_peak_dbfs": right if math.isfinite(right) else None,
+                                "difference_db": round(delta, 3) if math.isfinite(delta) else None,
+                            }
+                            full_stereo_peaks.append(stereo)
+                            if delta > max_stereo_imbalance_db:
+                                issues.append({"code": "EXPORT_FULL_STEREO_IMBALANCE_EXCEEDED",
+                                               "severity": "error",
+                                               "max_db": max_stereo_imbalance_db, **stereo})
                 definitions = ([("black_start", "black_end", "video",
                                  "EXPORT_SAMPLE_BLACK_FRAMES", black_frames),
                                 ("freeze_start", "freeze_end", "freeze",
@@ -2161,6 +2190,7 @@ def inspect(path, *, require_audio=True, sample_seconds=8, full_decode=False,
             "fps": video_details[0]["fps"] if video_details else None,
             "long_silences": long_silences, "audio_peaks": audio_peaks,
             "full_audio_peaks": full_audio_peaks,
+            "full_stereo_peaks": full_stereo_peaks,
             "integrated_loudness": integrated_loudness,
             "true_peaks": true_peaks,
             # Highest observed sample peak across every audio track/window.

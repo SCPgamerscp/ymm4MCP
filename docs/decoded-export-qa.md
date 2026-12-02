@@ -114,7 +114,9 @@ MCPの `get_info/decoded_export_qa` は、Python MCPサーバーが動いてい�
 
 全尺信号走査も15分の全尺デコード予算を共有し、フィルタ失敗・タイムアウト・不正な診断は `EXPORT_FULL_SIGNAL_FAILED` / `EXPORT_FULL_SIGNAL_TIMEOUT` / `EXPORT_FULL_SIGNAL_TIMESTAMP_INVALID` で不合格になります。`full_signal_scan` 単独指定は拒否します。処理時間とCPU負荷が増えるため、既定値は `false` です。
 
-`max_audio_peak_dbfs` も指定すると、全尺走査で各音声トラックの全チャンネルを計測し、最大サンプルピークを `full_audio_peaks` に返します。完全無音の値は `null` です。上限を超えたトラックは `EXPORT_FULL_AUDIO_PEAK_TOO_HIGH`、全チャンネルの値を確認できない場合は `EXPORT_FULL_AUDIO_PEAK_UNVERIFIABLE` で不合格にします。`min_audio_peak_dbfs`、`max_stereo_imbalance_db`、`audio_peak_db` はサンプル区間を対象とします。
+`max_audio_peak_dbfs` も指定すると、全尺走査で各音声トラックの全チャンネルを計測し、最大サンプルピークを `full_audio_peaks` に返します。完全無音の値は `null` です。上限を超えたトラックは `EXPORT_FULL_AUDIO_PEAK_TOO_HIGH`、全チャンネルの値を確認できない場合は `EXPORT_FULL_AUDIO_PEAK_UNVERIFIABLE` で不合格にします。`min_audio_peak_dbfs` と `audio_peak_db` はサンプル区間を対象とします。
+
+`max_stereo_imbalance_db` を指定した全尺走査は、各トラックの全尺で得た左右それぞれの最大サンプルピークとその差を `full_stereo_peaks` に返します。差が上限を超えた場合は `EXPORT_FULL_STEREO_IMBALANCE_EXCEEDED`、左右両方の値を確認できない場合は `EXPORT_FULL_STEREO_METRICS_UNAVAILABLE` で不合格にします。完全無音のチャンネルのピークは `null` で、両側が無音なら差は0、片側だけが無音なら差は `null` となり不合格です。全尺の最大値が左右で同等でも、任意の短い区間に限った左右差はサンプル窓内でのみ判定します。
 
 **重要な制約:** 通常の `full_decode:true` だけでは黒画面・無音・フリーズの検出はサンプル範囲のみ（`signal_scope:"sampled_only"`）です。全尺信号走査を指定しても、字幕の見切れ・意図的な演出かどうか・True Peak / LUFS・主観的品質は判定できません。YMM4実機での再生確認と併用してください。
 

@@ -67,6 +67,33 @@ class ExportQualityGateTests(unittest.TestCase):
                               {issue["code"] for issue in report["issues"]})
                 self.assertEqual(report["full_audio_peaks"], [])
 
+    def test_full_stereo_scan_rejects_unverifiable_channel_measurements(self):
+        sample = "Channel: 1\nPeak level dB: -9\nChannel: 2\nPeak level dB: -10"
+        for full_log in ("", "Channel: 1\nPeak level dB: -9", sample + "\nChannel: 3"):
+            with self.subTest(full_log=full_log):
+                report = self.inspect(audio_log=sample, full_audio_log=full_log,
+                                      max_stereo_imbalance_db=12,
+                                      full_decode=True, full_signal_scan=True)
+                self.assertFalse(report["passed"], report)
+                self.assertIn("EXPORT_FULL_STEREO_METRICS_UNAVAILABLE",
+                              {issue["code"] for issue in report["issues"]})
+                self.assertEqual(report["full_stereo_peaks"], [])
+
+    def test_full_stereo_scan_rejects_one_silent_channel_with_both_peak_gates(self):
+        sample = "Channel: 1\nPeak level dB: -9\nChannel: 2\nPeak level dB: -10"
+        full_log = "Channel: 1\nPeak level dB: -9\nChannel: 2\nPeak level dB: -inf"
+        report = self.inspect(audio_log=sample, full_audio_log=full_log,
+                              max_stereo_imbalance_db=120, max_audio_peak_dbfs=-6,
+                              full_decode=True, full_signal_scan=True)
+        self.assertFalse(report["passed"], report)
+        self.assertEqual(report["full_stereo_peaks"], [{
+            "stream_ordinal": 0, "left_peak_dbfs": -9.0,
+            "right_peak_dbfs": None, "difference_db": None,
+        }])
+        self.assertEqual(report["full_audio_peaks"], [{"stream_ordinal": 0, "peak_dbfs": -9.0}])
+        self.assertIn("EXPORT_FULL_STEREO_IMBALANCE_EXCEEDED",
+                      {issue["code"] for issue in report["issues"]})
+
     def test_expected_video_codec_rejects_mismatch_and_missing(self):
         for codec, code in (("hevc", "EXPORT_VIDEO_CODEC_MISMATCH"),
                             (None, "EXPORT_VIDEO_CODEC_UNKNOWN")):

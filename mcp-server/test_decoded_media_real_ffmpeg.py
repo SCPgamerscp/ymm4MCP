@@ -140,6 +140,38 @@ class RealFfmpegExportQaTests(unittest.TestCase):
         self.assertEqual(report["full_audio_peaks"],
                          [{"stream_ordinal": 0, "peak_dbfs": None}])
 
+    def test_full_signal_scan_detects_stereo_peak_difference_between_samples(self):
+        video = Path(self.directory.name) / "unbalanced-between-samples.mp4"
+        subprocess.run([
+            "ffmpeg", "-hide_banner", "-loglevel", "error", "-nostdin", "-y",
+            "-f", "lavfi", "-i", "color=c=white:s=64x64:r=10:d=16",
+            "-f", "lavfi", "-i",
+            "aevalsrc='if(between(t,4,6),0.8,0.05)*sin(2*PI*440*t)"
+            "|0.05*sin(2*PI*440*t)':s=48000:d=16:c=stereo",
+            "-c:v", "mpeg4", "-q:v", "5", "-c:a", "aac", str(video),
+        ], check=True, capture_output=True, timeout=30)
+        options = dict(sample_seconds=2, full_decode=True, max_stereo_imbalance_db=12)
+        sampled = qa.inspect(str(video), **options)
+        self.assertTrue(sampled["passed"], sampled)
+
+        scanned = qa.inspect(str(video), full_signal_scan=True, **options)
+        self.assertFalse(scanned["passed"], scanned)
+        self.assertEqual(len(scanned["full_stereo_peaks"]), 1, scanned)
+        peaks = scanned["full_stereo_peaks"][0]
+        self.assertEqual(peaks["stream_ordinal"], 0)
+        self.assertGreater(peaks["left_peak_dbfs"] - peaks["right_peak_dbfs"], 12)
+        self.assertIn("EXPORT_FULL_STEREO_IMBALANCE_EXCEEDED",
+                      {issue["code"] for issue in scanned["issues"]})
+
+    def test_full_stereo_scan_accepts_two_silent_channels(self):
+        report = self.inspect(full_decode=True, full_signal_scan=True,
+                              max_stereo_imbalance_db=0)
+        self.assertTrue(report["passed"], report)
+        self.assertEqual(report["full_stereo_peaks"], [{
+            "stream_ordinal": 0, "left_peak_dbfs": None,
+            "right_peak_dbfs": None, "difference_db": 0.0,
+        }])
+
     def test_strict_black_limit_includes_last_frames_display_time(self):
         # The final six frames are black. Their timestamps span 0.5s at
         # 10 FPS, but the last frame remains visible up to the 3.0s EOF.
