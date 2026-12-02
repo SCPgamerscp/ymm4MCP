@@ -20,6 +20,42 @@ Check(openTask is { IsCompleted: false } && observableOpen.Path == "backup.ymmp"
 observableOpen.Loaded.SetResult();
 Check(openTask is { IsCompletedSuccessfully: true }, "Completion must come from the selected load");
 
+Check(await EditCheckpointSafety.VerifyBackupOpenAsync(() => null, () => true)
+        == EditCheckpointSafety.BackupOpenResult.Unavailable,
+    "An unsupported load method must remain distinguishable from a possible project change");
+int verifiedLoads = 0;
+bool VerifyOpenedProject()
+{
+    verifiedLoads++;
+    return true;
+}
+var falseResultMethod = typeof(ObservableBackupOpen).GetMethod(nameof(ObservableBackupOpen.RejectAsync))!;
+Check(ExportInvocationPolicy.AcceptsObservableProjectOpen(falseResultMethod),
+    "The reflected load must retain the typed ValueTask result");
+Check(await EditCheckpointSafety.VerifyBackupOpenAsync(
+        () => ExportInvocationPolicy.InvokeProjectPathMethod(falseResultMethod, observableOpen, "backup.ymmp"),
+        VerifyOpenedProject) == EditCheckpointSafety.BackupOpenResult.Unverified,
+    "An explicitly rejected load cannot be confirmed from a matching project path");
+Check(await EditCheckpointSafety.VerifyBackupOpenAsync(
+        () => Task.FromException(new IOException()), VerifyOpenedProject)
+        == EditCheckpointSafety.BackupOpenResult.Unverified,
+    "A project load that faults after invocation must report an unknown outcome");
+Check(await EditCheckpointSafety.VerifyBackupOpenAsync(
+        () => Task.FromCanceled(new CancellationToken(true)), VerifyOpenedProject)
+        == EditCheckpointSafety.BackupOpenResult.Unverified,
+    "Cancellation cannot prove that the host left the original project unchanged");
+Check(await EditCheckpointSafety.VerifyBackupOpenAsync(
+        () => throw new InvalidOperationException(), VerifyOpenedProject)
+        == EditCheckpointSafety.BackupOpenResult.Unverified,
+    "A synchronous host exception must report an unknown outcome");
+Check(verifiedLoads == 0, "Rejected loads must not attempt to certify the live project");
+Check(await EditCheckpointSafety.VerifyBackupOpenAsync(() => Task.FromResult(true), VerifyOpenedProject)
+        == EditCheckpointSafety.BackupOpenResult.Verified && verifiedLoads == 1,
+    "An affirmative load still requires readback of the saved project");
+Check(await EditCheckpointSafety.VerifyBackupOpenAsync(() => Task.CompletedTask, () => false)
+        == EditCheckpointSafety.BackupOpenResult.Unverified,
+    "A void asynchronous load must not bypass the saved-project check");
+
 var seen = new HashSet<string>(StringComparer.Ordinal);
 EditCheckpointSafety.ValidateBinding("scene-1", "native:item-1", seen);
 Check(seen.Count == 1, "valid binding rejected");
@@ -341,5 +377,6 @@ class ObservableBackupOpen
     }
 
     public Task OpenAsync() => Task.CompletedTask;
+    public ValueTask<bool> RejectAsync(string path) => ValueTask.FromResult(false);
     public void OpenWithoutCompletion(string path) { }
 }

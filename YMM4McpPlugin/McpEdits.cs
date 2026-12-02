@@ -575,13 +575,14 @@ namespace YMM4McpPlugin
                 if (CurrentProjectSaveState() is not true)
                     return (object)Failure("UNSAVED_CHANGES",
                         "保存状態が不明か未保存の変更があります。保存してから復元してください");
-                Task? load = StartObservableBackupOpen(backup.BackupPath);
-                if (load == null)
+                var result = await EditCheckpointSafety.VerifyBackupOpenAsync(
+                    () => StartObservableBackupOpen(backup.BackupPath),
+                    () => EditCheckpointSafety.IsStableSavedProject(
+                        backup.BackupPath, CurrentProjectPath(), CurrentProjectSaveState()));
+                if (result == EditCheckpointSafety.BackupOpenResult.Unavailable)
                     return (object)Failure("OPEN_METHOD_UNAVAILABLE",
                         "YMM4でバックアップの読み込み完了を確認できるメソッドが見つかりません");
-                await load;
-                if (!EditCheckpointSafety.IsStableSavedProject(
-                        backup.BackupPath, CurrentProjectPath(), CurrentProjectSaveState()))
+                if (result != EditCheckpointSafety.BackupOpenResult.Verified)
                     return (object)new
                     {
                         success = false,

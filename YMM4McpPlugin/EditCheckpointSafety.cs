@@ -4,6 +4,7 @@ using System.IO;
 using System.Linq;
 using System.Runtime.InteropServices;
 using System.Security.Cryptography;
+using System.Threading.Tasks;
 using Microsoft.Win32.SafeHandles;
 
 namespace YMM4McpPlugin
@@ -354,6 +355,36 @@ namespace YMM4McpPlugin
             {
                 if (!verified)
                     backup?.Dispose();
+            }
+        }
+
+        internal enum BackupOpenResult
+        {
+            Unavailable,
+            Unverified,
+            Verified
+        }
+
+        internal static async Task<BackupOpenResult> VerifyBackupOpenAsync(
+            Func<Task?> open, Func<bool> verifySavedProject)
+        {
+            try
+            {
+                var load = open();
+                if (load == null)
+                    return BackupOpenResult.Unavailable;
+                await load;
+                // A host may complete normally but report a rejected load.
+                // The resulting project path alone cannot override that result.
+                if (load is Task<bool> reported && !reported.Result)
+                    return BackupOpenResult.Unverified;
+                return verifySavedProject() ? BackupOpenResult.Verified : BackupOpenResult.Unverified;
+            }
+            catch (Exception)
+            {
+                // Invoking or awaiting the host can fail after it changes the
+                // active project. Never report a verified restore or retry it.
+                return BackupOpenResult.Unverified;
             }
         }
 
