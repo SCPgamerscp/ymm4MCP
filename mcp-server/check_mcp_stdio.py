@@ -65,7 +65,11 @@ def check_stdio(python: Path, server: Path, *, env: dict[str, str],
                             except (ValueError, RecursionError):
                                 raise McpStdioProbeError("Installed MCP server returned invalid YMM4 status") from None
                             if (not isinstance(status, dict) or status.get("status") != "running" or
-                                    type(status.get("port")) is not int or status["port"] != expected_port):
+                                    ("success" in status and status["success"] is not True) or
+                                    "error" in status or "error_code" in status or
+                                    status.get("outcome_unknown", False) is not False):
+                                raise McpStdioProbeError("Installed MCP server returned an unconfirmed YMM4 status")
+                            if type(status.get("port")) is not int or status["port"] != expected_port:
                                 raise McpStdioProbeError("Installed MCP server did not reach YMM4 on the expected port")
                             report["status_port"] = status["port"]
                             if "version" in status:

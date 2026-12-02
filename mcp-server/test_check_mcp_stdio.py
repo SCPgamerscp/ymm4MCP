@@ -19,7 +19,7 @@ class McpStdioAcceptanceTests(unittest.TestCase):
         self.assertGreaterEqual(result["tool_count"], 3)
         self.assertNotIn("token", repr(result).lower())
 
-    def start_status_server(self, *, report_wrong_port=False, version="1.5.0"):
+    def start_status_server(self, *, report_wrong_port=False, version="1.5.0", extra_status=None):
         requests = []
 
         class StatusHandler(BaseHTTPRequestHandler):
@@ -31,7 +31,8 @@ class McpStdioAcceptanceTests(unittest.TestCase):
                 port = self.server.server_port
                 if report_wrong_port:
                     port = port + 1 if port < 65535 else port - 1
-                report = json.dumps({"status": "running", "port": port, "version": version}).encode("utf-8")
+                report = json.dumps({"status": "running", "port": port, "version": version,
+                                     **(extra_status or {})}).encode("utf-8")
                 self.send_response(200)
                 self.send_header("Content-Type", "application/json")
                 self.send_header("Content-Length", str(len(report)))
@@ -74,6 +75,22 @@ class McpStdioAcceptanceTests(unittest.TestCase):
             check_stdio(Path(sys.executable), Path(__file__).with_name("server.py"),
                         env=env, expected_port=port, timeout_seconds=25.0)
         self.assertEqual(requests, ["/api/status"])
+
+    def test_running_status_with_failure_or_unknown_marker_is_rejected(self):
+        for extra_status, reason in (
+            ({"success": False}, "could not read YMM4 status"),
+            ({"error": "status unavailable"}, "could not read YMM4 status"),
+            ({"success": 1}, "unconfirmed YMM4 status"),
+            ({"error_code": "STATUS_UNAVAILABLE"}, "unconfirmed YMM4 status"),
+            ({"outcome_unknown": True}, "unconfirmed YMM4 status"),
+            ({"outcome_unknown": 0}, "unconfirmed YMM4 status"),
+        ):
+            with self.subTest(extra_status=extra_status):
+                port, env, requests = self.start_status_server(extra_status=extra_status)
+                with self.assertRaisesRegex(McpStdioProbeError, reason):
+                    check_stdio(Path(sys.executable), Path(__file__).with_name("server.py"),
+                                env=env, expected_port=port, timeout_seconds=25.0)
+                self.assertEqual(requests, ["/api/status"])
 
     def test_missing_server_rejected(self):
         with self.assertRaises(McpStdioProbeError):
