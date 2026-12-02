@@ -220,26 +220,25 @@ namespace YMM4McpPlugin
                     !expectedTemplate.EndsWith(".ymmp", StringComparison.OrdinalIgnoreCase) ||
                     EditCheckpointSafety.SameProject(expectedTemplate, path)))
                 throw new ArgumentException("Template saves require a different .ymmp path without overwrite");
-            if (File.Exists(path) && !overwrite)
-                return Failure("FILE_EXISTS", "保存先が既に存在します。overwrite=true で上書きしてください");
+            if (!ProjectBackup.CanUseSaveDestination(path, overwrite))
+                return Failure("FILE_EXISTS", "保存先に既存のファイルまたはフォルダがあります");
             var parent = Path.GetDirectoryName(path);
             if (string.IsNullOrEmpty(parent) || !Directory.Exists(parent))
                 return Failure("DIRECTORY_NOT_FOUND", "保存先フォルダがありません: " + parent);
             string? backupPath;
-            try { backupPath = templateCopy ? null : BackupProjectFile(path); }
+            try { backupPath = overwrite ? BackupProjectFile(path) : null; }
             catch (Exception ex) { return Failure("BACKUP_FAILED", "既存プロジェクトを退避できません: " + ex.Message); }
             return await RunOnUi(async () =>
             {
                 // The caller's earlier GET cannot prevent the active project
                 // changing before the save request reaches the dispatcher.
-                if (expectedTemplate != null)
-                {
-                    if (!EditCheckpointSafety.IsStableSavedProject(expectedTemplate, CurrentProjectPath(),
-                            CurrentProjectSaveState()))
-                        return Failure("TEMPLATE_SOURCE_CHANGED", "テンプレートが切り替わったか、未保存の変更があります");
-                    if (File.Exists(path))
-                        return Failure("FILE_EXISTS", "保存先が既に存在します");
-                }
+                if (expectedTemplate != null &&
+                    !EditCheckpointSafety.IsStableSavedProject(expectedTemplate, CurrentProjectPath(),
+                        CurrentProjectSaveState()))
+                    return Failure("TEMPLATE_SOURCE_CHANGED", "テンプレートが切り替わったか、未保存の変更があります");
+                // The destination may have been created while the UI was busy.
+                if (!ProjectBackup.CanUseSaveDestination(path, overwrite))
+                    return Failure("FILE_EXISTS", "保存先に既存のファイルまたはフォルダがあります");
                 var invoked = InvokeNamed(SaveAsMethodHints, path);
                 if (!invoked.ok)
                     return (object)new { success = false, error_code = "SAVE_AS_METHOD_UNAVAILABLE",

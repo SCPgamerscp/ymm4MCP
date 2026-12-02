@@ -11,6 +11,20 @@ try
 {
     string source = Path.Combine(root, "project.ymmp");
     string backups = Path.Combine(root, "backups");
+    Check(ProjectBackup.CanUseSaveDestination(source, overwrite: false),
+        "a new destination must pass the initial save check");
+    File.WriteAllText(source, "created while the save waits for the UI");
+    Check(!ProjectBackup.CanUseSaveDestination(source, overwrite: false),
+        "a file created while the save waited must block a no-overwrite save");
+    Check(ProjectBackup.CanUseSaveDestination(source, overwrite: true) &&
+          File.ReadAllText(source) == "created while the save waits for the UI",
+        "an explicit overwrite may proceed without modifying the file during validation");
+    File.Delete(source);
+    Directory.CreateDirectory(source);
+    Check(!ProjectBackup.CanUseSaveDestination(source, overwrite: false) &&
+          !ProjectBackup.CanUseSaveDestination(source, overwrite: true),
+        "an existing directory cannot be used as a save file");
+    Directory.Delete(source);
     Check(ProjectBackup.BeforeOverwrite(source, backups) == null,
         "missing project must not create a backup");
     File.WriteAllText(source, "original project");
