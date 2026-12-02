@@ -235,6 +235,8 @@ POST /api/project/export
 
 実行中・待機中のジョブと、サーバーが保持している中断ジョブは再開用に保存します。完了・失敗・キャンセルの履歴は最新30件を保存します。ジョブ一覧には待機中・実行中・中断中のジョブをすべて表示し、50件に満たない場合は新しい終了済み履歴で補います。
 
+再開を受け付けた元ジョブは `resumed_job_id` を返します。同じ元ジョブへの `resume` は、保持されている同じ再開先を返します。元ジョブが残っていても再開先の履歴が整理済みの場合は `JOB_RESUME_HISTORY_EXPIRED` で停止し、自動で再投入しません。
+
 本体の出力APIはバージョン差があるため実行時に探索します。パス付きメソッドが無い場合は `EXPORT_METHOD_UNAVAILABLE` または `EXPORT_DIALOG_REQUIRED` になり、ダイアログ操作は自動化しません。
 
 完成ファイルを期待値と照合する場合は `get_info/export_qa` を使います。`path` に MP4 の絶対パスを指定し、必要に応じて `expected_duration_seconds`、`duration_tolerance_seconds`（既定1秒）、`expected_width`、`expected_height`、`expected_fps`、`fps_tolerance`（既定0.1）、`require_audio=True`、`expected_audio_sample_rate`、`expected_audio_channels` を渡します。結果の `passed` と `issues` に尺・解像度・平均FPS・音声トラック・音声形式の不一致が返ります。平均FPSは映像トラックの `mdhd` と `stts` のサンプル時刻から計算し、音声形式は `mp4a` サンプル記述から取得します。対応するメタデータを取得できないMP4に期待値を指定した場合は不一致になります。MP4 コンテナのメタデータ検査であり、実際の映像・音声のデコード検査ではありません。

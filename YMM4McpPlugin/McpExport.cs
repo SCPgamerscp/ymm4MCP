@@ -88,11 +88,11 @@ namespace YMM4McpPlugin
             if (string.IsNullOrEmpty(parent) || !Directory.Exists(parent))
                 return Failure("DIRECTORY_NOT_FOUND", "出力先フォルダがありません: " + parent);
 
-            var job = CreateJob("export", request, parsed.key, source, out bool created, out bool conflict);
+            var job = CreateJob("export", request, parsed.key, source, out bool created, out string? errorCode);
+            if (errorCode == "IDEMPOTENCY_KEY_CONFLICT")
+                return Failure("IDEMPOTENCY_KEY_CONFLICT", "idempotency_key は別の書き出し要求に使用されています");
             if (job == null)
                 return Failure("JOB_PERSIST_FAILED", "書き出しジョブを保存できなかったため、開始しませんでした");
-            if (conflict)
-                return Failure("IDEMPOTENCY_KEY_CONFLICT", "idempotency_key は別の書き出し要求に使用されています");
             if (created)
                 _ = RunJob(job, (running, token) => ExecuteExportJob(running, parsed.path, parsed.format, parsed.timeout, token));
             return DescribeJob(job);
@@ -115,11 +115,15 @@ namespace YMM4McpPlugin
             // The predecessor ID makes repeated resume calls idempotent even when the
             // original request had no key. A failed successor can itself be resumed.
             var job = CreateJob("export", request, previous.Id + ":resume", source,
-                out bool created, out bool conflict);
+                out bool created, out string? errorCode, resumedFrom: previous);
+            if (errorCode == "JOB_RESUME_HISTORY_EXPIRED")
+                return Failure(errorCode, "再開先の履歴が保持期間を過ぎました。同じジョブを再投入しません");
+            if (errorCode == "JOB_NOT_FOUND")
+                return Failure(errorCode, "元のジョブの履歴が見つかりません: " + previous.Id);
+            if (errorCode == "IDEMPOTENCY_KEY_CONFLICT")
+                return Failure(errorCode, "再開キーは別の書き出し要求に使用されています");
             if (job == null)
                 return Failure("JOB_PERSIST_FAILED", "再開ジョブを保存できなかったため、開始しませんでした");
-            if (conflict)
-                return Failure("IDEMPOTENCY_KEY_CONFLICT", "再開キーは別の書き出し要求に使用されています");
             if (created)
                 _ = RunJob(job, (running, token) => ExecuteExportJob(running, path, format, timeout, token));
             return DescribeJob(job);

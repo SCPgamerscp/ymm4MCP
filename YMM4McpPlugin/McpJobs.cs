@@ -204,7 +204,8 @@ namespace YMM4McpPlugin
             }
         }
 
-        private bool TryWriteJobsSnapshot(IEnumerable<McpJob> jobs)
+        private bool TryWriteJobsSnapshot(IEnumerable<McpJob> jobs, McpJob? resumedFrom = null,
+            string? resumedJobId = null)
         {
             try
             {
@@ -213,7 +214,9 @@ namespace YMM4McpPlugin
                 var ordered = jobs.OrderByDescending(job => job.UpdatedAt, StringComparer.Ordinal).ToArray();
                 var snapshots = ordered.Where(NeedsRecoverySnapshot)
                     .Concat(ordered.Where(job => !NeedsRecoverySnapshot(job)).Take(PersistedJobHistoryLimit))
-                    .Select(JobSnapshot.From).ToArray();
+                    .Select(job => JobSnapshot.From(job,
+                        ReferenceEquals(job, resumedFrom) ? resumedJobId : job.ResumedJobId))
+                    .ToArray();
                 JobSnapshotSafety.WriteAtomic(JobsFilePath, JsonSerializer.Serialize(snapshots, JobJson));
                 return true;
             }
@@ -240,16 +243,49 @@ namespace YMM4McpPlugin
 
         private McpJob? CreateJob(string kind, Dictionary<string, object?> request, string? idempotencyKey,
             ExportProjectIdentity source,
-            out bool created, out bool conflict)
+            out bool created, out string? errorCode, McpJob? resumedFrom = null)
         {
             lock (_persistJobsLock)
             lock (_jobsLock)
             {
+                created = false;
+                errorCode = null;
+                if (resumedFrom != null)
+                {
+                    if (!_jobs.TryGetValue(resumedFrom.Id, out var previous) || !ReferenceEquals(previous, resumedFrom))
+                    {
+                        errorCode = "JOB_NOT_FOUND";
+                        return null;
+                    }
+                    if (resumedFrom.ResumedJobId is string successorId)
+                    {
+                        if (_jobs.TryGetValue(successorId, out var successor)
+                            && successor.IdempotencyKey == idempotencyKey
+                            && SameJobRequest(successor, kind, request, source))
+                            return successor;
+                        errorCode = "JOB_RESUME_HISTORY_EXPIRED";
+                        return null;
+                    }
+                }
                 if (!string.IsNullOrEmpty(idempotencyKey) && _jobKeys.TryGetValue(idempotencyKey, out var existingId)
                     && _jobs.TryGetValue(existingId, out var existing))
                 {
-                    created = false;
-                    conflict = !SameJobRequest(existing, kind, request, source);
+                    if (!SameJobRequest(existing, kind, request, source))
+                    {
+                        errorCode = "IDEMPOTENCY_KEY_CONFLICT";
+                        return null;
+                    }
+                    // An older snapshot can still have a retained successor
+                    // indexed by the original synthetic resume key.
+                    if (resumedFrom != null)
+                    {
+                        if (!TryWriteJobsSnapshot(_jobs.Values, resumedFrom, existing.Id))
+                        {
+                            errorCode = "JOB_PERSIST_FAILED";
+                            return null;
+                        }
+                        resumedFrom.ResumedJobId = existing.Id;
+                    }
                     return existing;
                 }
                 var job = new McpJob
@@ -266,19 +302,19 @@ namespace YMM4McpPlugin
                 };
                 // Publish only after saving. An idempotent retry may otherwise
                 // return this job before the worker has recorded it on disk.
-                if (!TryWriteJobsSnapshot(_jobs.Values.Prepend(job)))
+                if (!TryWriteJobsSnapshot(_jobs.Values.Prepend(job), resumedFrom, job.Id))
                 {
                     job.Cts.Dispose();
-                    created = false;
-                    conflict = false;
+                    errorCode = "JOB_PERSIST_FAILED";
                     return null;
                 }
+                if (resumedFrom != null)
+                    resumedFrom.ResumedJobId = job.Id;
                 _jobs[job.Id] = job;
                 if (!string.IsNullOrEmpty(idempotencyKey))
                     _jobKeys[idempotencyKey] = job.Id;
                 PruneJobsLocked();
                 created = true;
-                conflict = false;
                 return job;
             }
         }
@@ -370,6 +406,7 @@ namespace YMM4McpPlugin
             created_at = job.CreatedAt,
             updated_at = job.UpdatedAt,
             idempotency_key = job.IdempotencyKey,
+            resumed_job_id = job.ResumedJobId,
             source_project_path = job.ExportSource?.ProjectPath,
             request = job.Request,
             checkpoint = job.Checkpoint,
@@ -390,6 +427,7 @@ namespace YMM4McpPlugin
             public string CreatedAt { get; init; } = "";
             public string UpdatedAt { get; set; } = "";
             public string? IdempotencyKey { get; init; }
+            public string? ResumedJobId { get; set; }
             public ExportProjectIdentity? ExportSource { get; init; }
             public Dictionary<string, object?> Request { get; init; } = new();
             public object? Result { get; set; }
@@ -411,13 +449,14 @@ namespace YMM4McpPlugin
             public string CreatedAt { get; set; } = "";
             public string UpdatedAt { get; set; } = "";
             public string? IdempotencyKey { get; set; }
+            public string? ResumedJobId { get; set; }
             public JsonElement? ExportSource { get; set; }
             public Dictionary<string, JsonElement>? Request { get; set; }
             public JsonElement? Result { get; set; }
             public JsonElement? Checkpoint { get; set; }
             public bool CancelRequested { get; set; }
 
-            public static JobSnapshot From(McpJob job) => new()
+            public static JobSnapshot From(McpJob job, string? resumedJobId) => new()
             {
                 Id = job.Id,
                 Kind = job.Kind,
@@ -430,6 +469,7 @@ namespace YMM4McpPlugin
                 CreatedAt = job.CreatedAt,
                 UpdatedAt = job.UpdatedAt,
                 IdempotencyKey = job.IdempotencyKey,
+                ResumedJobId = resumedJobId,
                 ExportSource = job.ExportSource == null ? null : JsonSerializer.SerializeToElement(job.ExportSource, JobJson),
                 Request = JsonSerializer.SerializeToElement(job.Request).Deserialize<Dictionary<string, JsonElement>>(),
                 Result = job.Result == null ? null : JsonSerializer.SerializeToElement(job.Result),
@@ -458,6 +498,7 @@ namespace YMM4McpPlugin
                     CreatedAt = CreatedAt,
                     UpdatedAt = UpdatedAt,
                     IdempotencyKey = IdempotencyKey,
+                    ResumedJobId = ResumedJobId,
                     ExportSource = ExportProjectIdentity.ReadSnapshot(ExportSource, JobJson),
                     Request = request,
                     Result = Result is JsonElement r && r.ValueKind is not JsonValueKind.Undefined and not JsonValueKind.Null ? r : null,

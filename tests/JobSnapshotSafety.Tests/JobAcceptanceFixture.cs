@@ -25,23 +25,101 @@ namespace YMM4McpPlugin
             // A directory with the destination name rejects the atomic file replacement.
             Directory.CreateDirectory(JobsFilePath);
             var rejected = registry.CreateJob("export", request, "export-test", source,
-                out bool created, out bool conflict);
-            check(rejected == null && !created && !conflict && registry.FindIdempotentJob("export-test") == null,
+                out bool created, out string? errorCode);
+            check(rejected == null && !created && errorCode == "JOB_PERSIST_FAILED" &&
+                registry.FindIdempotentJob("export-test") == null,
                 "a job whose first snapshot failed must not be registered or acknowledged");
             Directory.Delete(JobsFilePath);
 
             // Start no worker. The accepted job must already survive an immediate restart.
-            var accepted = registry.CreateJob("export", request, "export-test", source, out created, out conflict);
-            check(accepted != null && created && !conflict, "the same key must remain retryable after a failed write");
+            var accepted = registry.CreateJob("export", request, "export-test", source, out created, out errorCode);
+            check(accepted != null && created && errorCode == null, "the same key must remain retryable after a failed write");
             var restored = new McpHttpServer();
             restored.RestorePersistedJobs();
             var pending = restored.FindIdempotentJob("export-test");
             check(pending != null && pending.Id == accepted!.Id && pending.Status == "interrupted",
                 "the accepted job ID must be recoverable before the export worker runs");
 
-            var retried = registry.CreateJob("export", request, "export-test", source, out created, out conflict);
-            check(ReferenceEquals(retried, accepted) && !created && !conflict,
+            var retried = registry.CreateJob("export", request, "export-test", source, out created, out errorCode);
+            check(ReferenceEquals(retried, accepted) && !created && errorCode == null,
                 "retrying an accepted request must return the original job");
+        }
+
+        internal static void CheckResumeHistory(string directory, ExportProjectIdentity source,
+            Action<bool, string> check)
+        {
+            McpSettings.DirectoryPath = directory;
+            var registry = new McpHttpServer();
+            var request = new Dictionary<string, object?> { ["output_path"] = Path.Combine(directory, "export.mp4") };
+            var original = registry.CreateJob("export", request, "original", source, out _, out _)!;
+            registry.CancelAndPersistJobs();
+            string key = original.Id + ":resume";
+
+            string savedSnapshot = JobsFilePath + ".saved";
+            File.Move(JobsFilePath, savedSnapshot);
+            Directory.CreateDirectory(JobsFilePath);
+            var rejected = registry.CreateJob("export", request, key, source, out bool created,
+                out string? errorCode, resumedFrom: original);
+            check(rejected == null && !created && errorCode == "JOB_PERSIST_FAILED" &&
+                original.ResumedJobId == null && registry.FindIdempotentJob(key) == null,
+                "a failed resume snapshot must leave the original retryable");
+            Directory.Delete(JobsFilePath);
+            File.Move(savedSnapshot, JobsFilePath);
+
+            var successor = registry.CreateJob("export", request, key, source, out created,
+                out errorCode, resumedFrom: original)!;
+            check(created && errorCode == null && original.ResumedJobId == successor.Id,
+                "the accepted snapshot must record the successor before acknowledging resume");
+            registry.UpdateJob(successor, "completed");
+            successor.UpdatedAt = DateTime.UnixEpoch.ToString("o");
+
+            var restarted = new McpHttpServer();
+            restarted.RestorePersistedJobs();
+            var restoredOriginal = restarted.FindIdempotentJob("original")!;
+            var same = restarted.CreateJob("export", request, key, source, out created,
+                out errorCode, resumedFrom: restoredOriginal);
+            check(!created && errorCode == null && same?.Id == successor.Id,
+                "a resume retry after restart must return the original accepted successor");
+
+            for (int i = 0; i < 82; i++)
+            {
+                var finished = registry.CreateJob("export", request, "history-" + i, source, out _, out _)!;
+                registry.UpdateJob(finished, "completed");
+            }
+            check(!registry._jobs.ContainsKey(successor.Id), "the finished successor should age out of history");
+            var expired = registry.CreateJob("export", request, key, source, out created,
+                out errorCode, resumedFrom: original);
+            check(expired == null && !created && errorCode == "JOB_RESUME_HISTORY_EXPIRED",
+                "the original resume must not create a second export after pruning");
+
+            restarted = new McpHttpServer();
+            restarted.RestorePersistedJobs();
+            restoredOriginal = restarted.FindIdempotentJob("original")!;
+            expired = restarted.CreateJob("export", request, key, source, out created,
+                out errorCode, resumedFrom: restoredOriginal);
+            check(expired == null && !created && errorCode == "JOB_RESUME_HISTORY_EXPIRED" &&
+                restoredOriginal.ResumedJobId == successor.Id && restarted.FindIdempotentJob(key) == null,
+                "expiry must survive another restart with no successor snapshot");
+        }
+
+        internal static void CheckLegacyResumeHistory(string directory, ExportProjectIdentity source,
+            Action<bool, string> check)
+        {
+            McpSettings.DirectoryPath = directory;
+            var registry = new McpHttpServer();
+            var request = new Dictionary<string, object?> { ["output_path"] = Path.Combine(directory, "export.mp4") };
+            var original = registry.CreateJob("export", request, "legacy", source, out _, out _)!;
+            registry.CancelAndPersistJobs();
+            string key = original.Id + ":resume";
+            var legacy = registry.CreateJob("export", request, key, source, out _, out _)!;
+            check(original.ResumedJobId == null, "legacy acceptance had no explicit successor ID");
+            var existing = registry.CreateJob("export", request, key, source, out bool created,
+                out string? errorCode, resumedFrom: original);
+            check(!created && errorCode == null && existing?.Id == legacy.Id, "reuse an existing legacy resume");
+            var restored = new McpHttpServer();
+            restored.RestorePersistedJobs();
+            check(restored.FindIdempotentJob("legacy")?.ResumedJobId == legacy.Id,
+                "a retained legacy successor is persisted when the client retries");
         }
 
         internal static void CheckSnapshotRetention(string directory, ExportProjectIdentity source,
@@ -82,8 +160,8 @@ namespace YMM4McpPlugin
                 var restored = new McpHttpServer();
                 restored.RestorePersistedJobs();
                 string newKey = "new-after-restart-" + restart;
-                var next = restored.CreateJob("export", request, newKey, source, out bool created, out bool conflict);
-                check(created && !conflict && next != null, "A new job must be accepted after recovery");
+                var next = restored.CreateJob("export", request, newKey, source, out bool created, out string? errorCode);
+                check(created && errorCode == null && next != null, "A new job must be accepted after recovery");
                 if (next != null)
                     acceptedIds.Add(newKey, next.Id);
                 check(acceptedIds.All(entry => restored.FindIdempotentJob(entry.Key) is McpJob job &&
