@@ -2041,6 +2041,8 @@ async def run_edit_plan(args: dict, dry_run: bool) -> dict:
                     pass
                 row = {"id": op["id"], "op": "keep", "item_id": op.get("item_id"),
                        "revision": op.get("revision"), "scene_id": scene_id}
+                if "source" in op:
+                    row["requested_source_path"] = op["source"]
                 scene_bindings.append({"id": op["id"], "item_id": op.get("item_id"), "revision": op.get("revision")})
                 scene_details.append(row)
                 scene_kept += 1
@@ -2136,7 +2138,7 @@ async def run_edit_plan(args: dict, dry_run: bool) -> dict:
     verification_failures = editplan.verify_applied_items(details, verified_snapshot["items"])
     if verification_failures:
         return {"success": False, "error_code": "EDIT_VERIFY_FAILED",
-                "error": "追加結果と現在のタイムラインが一致しません。itemsを確認してください",
+                "error": "追加・再利用したアイテムを現在のタイムラインで確認できません。itemsを確認してください",
                 "added": added, "details": details, "verification_failures": verification_failures,
                 "outcome_unknown": True, "rolled_back": False, "atomic_scenes": atomic,
                 "committed_scenes": committed, "scenes": scene_reports}

@@ -443,7 +443,7 @@ def binding_conflict(plan, current_items, record):
 
 
 def verify_applied_items(details, current_items):
-    """Compare claimed additions with a fresh, type-safe timeline snapshot."""
+    """Compare added and reused items with a fresh, type-safe timeline snapshot."""
     if not isinstance(current_items, list):
         return [{"code": "ITEMS_UNAVAILABLE"}]
     current_by_id = {}

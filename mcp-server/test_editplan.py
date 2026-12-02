@@ -1151,6 +1151,38 @@ class EditPlanDispatchTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result["conflicts"][0]["reason"], "MEDIA_SOURCE_UNVERIFIED")
         post.assert_not_awaited()
 
+    async def test_reused_media_requires_same_source_at_readback(self):
+        args = {**one_video_plan(), "idempotency_key": "reuse-clip"}
+        original = video_item()
+        legacy = {key: value for key, value in original.items() if key != "source_path"}
+        for live, passes in (
+            ({**legacy, "path": "C:/Videos/play.mp4"}, True),
+            ({**original, "source_path": "C:/Videos/replaced.mp4"}, False),
+            (legacy, False),
+        ):
+            for action in ("apply_edit", "reconcile_edit"):
+                with (
+                    self.subTest(live=live, action=action),
+                    patch.object(server, "ymm4_get", AsyncMock(side_effect=[
+                        {"characters": []}, {"items": [original]}, {"bindings": []},
+                        {"items": [live]},
+                    ])),
+                    patch.object(server, "ymm4_post", AsyncMock(return_value={"success": True})) as post,
+                ):
+                    result = await server.dispatch({"action": action, **args})
+                    self.assertEqual(result["success"], passes)
+                    self.assertEqual(result["added"], 0)
+                    if passes:
+                        self.assertEqual([call.args[0] for call in post.await_args_list],
+                                         ["/edits/bindings"])
+                    else:
+                        self.assertEqual(result["error_code"], "EDIT_VERIFY_FAILED")
+                        self.assertEqual(result["verification_failures"], [{
+                            "id": "clip", "item_id": original["item_id"],
+                            "reason": "STATE_MISMATCH", "fields": ["source_path"],
+                        }])
+                        post.assert_not_awaited()
+
     async def test_retry_after_mismatch_stops_without_adding(self):
         current = [{"item_id": "native:caption", "revision": "r1", "type": "TextItem",
                     "text": "hello", "frame": 5, "layer": 1, "length": 10}]
