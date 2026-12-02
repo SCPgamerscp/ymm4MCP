@@ -166,6 +166,22 @@ def probe(fake, at=24):
 
 
 class LiveProbeProtocolTests(unittest.TestCase):
+    def test_resize_at_explicit_frame_stops_before_first_write(self):
+        fake = FakeYmm4()
+        inventory_reads = 0
+
+        def resize_after_inventory(request):
+            nonlocal inventory_reads
+            if request.url.path == "/api/items":
+                inventory_reads += 1
+                if inventory_reads == 2:
+                    fake.item_length -= 1
+            return fake(request)
+
+        with self.assertRaisesRegex(ProbeError, "item length or revision changed"):
+            probe(resize_after_inventory)
+        self.assertEqual(fake.posts, [])
+
     def test_missing_timeline_identity_prevents_writes(self):
         fake = FakeYmm4()
 

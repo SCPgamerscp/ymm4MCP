@@ -143,8 +143,8 @@ def valid_timeline_id(value: object) -> bool:
 
 def validate_test_item(client: httpx.Client, base: str,
                        headers: dict[str, str], item_id: str, at: int | None,
-                       *, require_persistent: bool = False) -> tuple[int, str | None, str | None, int]:
-    """Resolve the test frame, revision, timeline, and placement from one inventory."""
+                       *, require_persistent: bool = False) -> tuple[int, str | None, str | None, int, int]:
+    """Resolve the test frame, revision, timeline, start and length from one inventory."""
     try:
         response = client.get(base + "/items", headers=headers)
         response.raise_for_status()
@@ -183,7 +183,7 @@ def validate_test_item(client: httpx.Client, base: str,
     timeline_id = payload.get("timeline_id")
     if "timeline_id" in payload and not valid_timeline_id(timeline_id):
         raise ProbeError("Live timeline identity is unavailable")
-    return frame, revision if isinstance(revision, str) else None, timeline_id, start
+    return frame, revision if isinstance(revision, str) else None, timeline_id, start, length
 
 
 
@@ -214,18 +214,19 @@ def _unacknowledged_insert_is_isolated(current: dict[str, list[dict]],
 def run_probe(client: httpx.Client, base: str, headers: dict[str, str],
               item_id: str, at: int | None, values: dict[str, float]) -> None:
     last_frame = at is None
-    at, item_revision, timeline_id, item_start = validate_test_item(client, base, headers, item_id, at)
+    at, item_revision, timeline_id, item_start, item_length = validate_test_item(
+        client, base, headers, item_id, at)
     if timeline_id is None:
         raise ProbeError("Probe requires a live timeline identity; refusing edit")
 
     def verify_active_item(prop: str, expected_revision: str) -> None:
-        current_at, revision, current_timeline_id, current_start = validate_test_item(
+        current_at, revision, current_timeline_id, current_start, current_length = validate_test_item(
             client, base, headers, item_id, None if last_frame else at)
         if current_timeline_id != timeline_id:
             raise ProbeError(f"{prop}: live timeline changed or became unavailable")
         if current_start != item_start:
             raise ProbeError(f"{prop}: item start frame changed; refusing edit")
-        if current_at != at or revision != expected_revision:
+        if current_length != item_length or current_at != at or revision != expected_revision:
             raise ProbeError(f"{prop}: item length or revision changed; refusing edit")
 
     def mutate(prop: str, revision: str, action: str, **parameters: float) -> dict:

@@ -70,9 +70,9 @@ def _project_sha256(path: str, expected: os.stat_result) -> str:
 
 
 def _state(client: httpx.Client, base: str, headers: dict,
-           item_id: str, at: int | None, values: dict[str, float]) -> tuple[dict, int, str | None, int]:
+           item_id: str, at: int | None, values: dict[str, float]) -> tuple[dict, int, str | None, int, int]:
     initial = validate_test_item(client, base, headers, item_id, at, require_persistent=True)
-    resolved_at, item_revision, timeline_id, item_start = initial
+    resolved_at, item_revision, timeline_id, item_start, item_length = initial
     animations, revision = snapshot_all_animations(
         client, base, headers, item_id, item_start_frame=item_start)
     if item_revision != revision:
@@ -89,7 +89,7 @@ def _state(client: httpx.Client, base: str, headers: dict,
             raise ProbeError(f"{prop}: expected {expected}, got {actual!r}")
     if validate_test_item(client, base, headers, item_id, at, require_persistent=True) != initial:
         raise ProbeError("Image or live timeline changed during snapshot")
-    return animations, resolved_at, timeline_id, item_start
+    return animations, resolved_at, timeline_id, item_start, item_length
 
 
 def capture(client: httpx.Client, base: str, headers: dict, item_id: str,
@@ -99,7 +99,8 @@ def capture(client: httpx.Client, base: str, headers: dict, item_id: str,
         raise ProbeError("Edit the disposable project before capture; isSaved must be false")
     saved_digest = _project_sha256(project_name, project_file)
     last_frame = at is None
-    animations, at, timeline_id, item_start = _state(client, base, headers, item_id, at, values)
+    animations, at, timeline_id, item_start, item_length = _state(
+        client, base, headers, item_id, at, values)
     # Guard against a concurrent project switch or save while reading.
     second_name, second_file, second_saved = _project(client, base, headers)
     if second_name != project_name or second_saved or not _same_project_file(project_file, second_file):
@@ -107,7 +108,7 @@ def capture(client: httpx.Client, base: str, headers: dict, item_id: str,
     payload = {"schema": SCHEMA, "project_path": project_name,
                "project_mtime_ns": project_file.st_mtime_ns,
                "project_sha256": saved_digest,
-               "item_id": item_id, "item_start_frame": item_start,
+               "item_id": item_id, "item_start_frame": item_start, "item_length": item_length,
                "at": at, "last_frame": last_frame, "values": values,
                "animations": animations}
     if timeline_id is not None:
@@ -139,6 +140,8 @@ def verify(client: httpx.Client, base: str, headers: dict, snapshot: Path) -> No
             or type(data.get("at")) is not int or data["at"] <= 0
             or ("item_start_frame" in data and
                 (type(data["item_start_frame"]) is not int or not 0 <= data["item_start_frame"] <= MAX_FRAME))
+            or ("item_length" in data and
+                (type(data["item_length"]) is not int or not data["at"] < data["item_length"] <= MAX_FRAME))
             or type(data.get("last_frame", False)) is not bool
             or ("timeline_id" in data and not valid_timeline_id(data["timeline_id"]))
             or not isinstance(data.get("values"), dict)
@@ -162,9 +165,9 @@ def verify(client: httpx.Client, base: str, headers: dict, snapshot: Path) -> No
         raise ProbeError("Project file was not saved after capture")
     if _project_sha256(project_name, project_file) == saved_digest:
         raise ProbeError("Project contents did not change after capture")
-    current, at, timeline_id, item_start = _state(client, base, headers, data["item_id"],
-                                                 None if data.get("last_frame") else data["at"],
-                                                 data["values"])
+    current, at, timeline_id, item_start, item_length = _state(
+        client, base, headers, data["item_id"], None if data.get("last_frame") else data["at"],
+        data["values"])
     previous_timeline_id = data.get("timeline_id")
     if previous_timeline_id is not None:
         if timeline_id is None:
@@ -175,6 +178,8 @@ def verify(client: httpx.Client, base: str, headers: dict, snapshot: Path) -> No
         raise ProbeError("Image last frame differs after save/reopen")
     if "item_start_frame" in data and item_start != data["item_start_frame"]:
         raise ProbeError("Image start frame differs after save/reopen")
+    if "item_length" in data and item_length != data["item_length"]:
+        raise ProbeError("Image length differs after save/reopen")
     if current != data["animations"]:
         raise ProbeError("Animation inventory differs after save/reopen")
     second_name, second_file, second_saved = _project(client, base, headers)

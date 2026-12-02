@@ -165,10 +165,31 @@ class KeyframePersistenceTests(unittest.TestCase):
         with self.assertRaisesRegex(ProbeError, "Image start frame differs"):
             verify(self.client, BASE, HEADERS, self.snapshot)
 
+    def test_verify_rejects_shortened_image_at_explicit_frame(self):
+        self.capture(at=24)
+        self.save()
+        self.fake.length -= 1
+        with self.assertRaisesRegex(ProbeError, "Image length differs"):
+            verify(self.client, BASE, HEADERS, self.snapshot)
+
+    def test_capture_rejects_length_change_during_readback(self):
+        def resize_after_read(request):
+            response = self.fake(request)
+            if request.url.params.get("prop") == "X":
+                self.fake.length -= 1
+            return response
+
+        with httpx.Client(transport=httpx.MockTransport(resize_after_read), trust_env=False) as client:
+            with self.assertRaisesRegex(ProbeError, "Image or live timeline changed"):
+                capture(client, BASE, HEADERS, "native:test", 24,
+                        {"Zoom": 1.25, "X": 80.0}, self.snapshot)
+        self.assertFalse(self.snapshot.exists())
+
     def test_legacy_capture_without_item_start_frame_still_verifies(self):
         self.capture()
         data = json.loads(self.snapshot.read_text())
         data.pop("item_start_frame")
+        data.pop("item_length", None)
         self.snapshot.write_text(json.dumps(data))
         self.save()
         verify(self.client, BASE, HEADERS, self.snapshot)
