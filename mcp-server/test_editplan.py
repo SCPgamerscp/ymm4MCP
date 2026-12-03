@@ -623,6 +623,39 @@ class EditPlanDispatchTests(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual(result["conflicts"][0]["reason"], "VOICE_CHARACTER_UNAVAILABLE")
             posted.assert_not_awaited()
 
+    async def test_unconfirmed_reused_voice_timing_stops_later_edits(self):
+        request = {**one_voice_plan(), "idempotency_key": "reuse-voice"}
+        request["plan"]["scenes"][0]["items"].append(
+            {"id": "caption", "type": "text", "text": "after the voice", "layer": 9, "length": 15})
+        original = voice_item(character="ゆっくり霊夢")
+        record = {"idempotency_key": request["idempotency_key"],
+                  "plan_hash": editplan.plan_hash(editplan.parse_plan(request)),
+                  "items": [{"id": "line", "item_id": original["item_id"], "revision": "r1"}]}
+        for timing in ({"length": 0}, {"frame": None}, {"length": True},
+                       {"frame": 2_147_483_647}, {"length": None}):
+            for bindings in ([], [record]):
+                with self.subTest(timing=timing, saved_binding=bool(bindings)):
+                    current = {**original, **timing}
+                    for action in ("plan_edit", "apply_edit", "reconcile_edit"):
+                        with (
+                            self.subTest(action=action),
+                            patch.object(server, "ymm4_get", AsyncMock(side_effect=[
+                                {"characters": [{"name": "ゆっくり霊夢"}]},
+                                {"items": [current]}, {"bindings": bindings},
+                            ])),
+                            patch.object(server, "ymm4_post", AsyncMock(return_value={"success": False})) as post,
+                        ):
+                            result = await server.dispatch({"action": action, **request})
+                        post.assert_not_awaited()
+                        if action == "plan_edit":
+                            self.assertFalse(result["passed"], result)
+                            conflicts = result["warnings"]
+                        else:
+                            self.assertEqual(result["error_code"], "EDIT_STATE_CONFLICT")
+                            conflicts = result["conflicts"]
+                        conflict = next(row for row in conflicts if row.get("reason") == "VOICE_TIMING_UNVERIFIED")
+                        self.assertEqual(conflict["item_id"], original["item_id"])
+
     async def test_ambiguous_media_prevents_new_writes_in_apply_and_reconcile(self):
         current = [video_item(), video_item("native:duplicate")]
         for action in ("apply_edit", "reconcile_edit"):

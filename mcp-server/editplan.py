@@ -687,6 +687,22 @@ def diff_plan(plan, current_items=None, bindings=None, character_names=None):
             continue
         ops.append({**item, "op": "add", "payload": add_payload(item), "reason": "missing"})
 
+    # Later sequential items use the actual end of a retained voice as their
+    # placement cursor. An estimate cannot substitute for unreadable timing.
+    for op in ops:
+        if op["op"] != "keep" or op["kind"] != "voice":
+            continue
+        current = current_by_id[op["item_id"]]
+        try:
+            frame = integer(current.get("frame"), "voice frame")
+            length = integer(current.get("length"), "voice length", 1)
+            integer(frame + length + plan["gap"], "next frame")
+        except ValueError:
+            warnings.append({"code": "CONTENT_STATE_CONFLICT", "severity": "error",
+                             "reason": "VOICE_TIMING_UNVERIFIED", "id": op["id"],
+                             "item_id": op["item_id"],
+                             "message": "再利用する音声の開始位置または実尺を確認できません"})
+
     for current in current_items:
         if isinstance(current, dict) and current.get("item_id") not in claimed:
             warnings.append({"code": "EXTRA_ITEM", "severity": "warning",
