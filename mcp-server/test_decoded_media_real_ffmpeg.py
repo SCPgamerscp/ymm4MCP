@@ -316,6 +316,30 @@ class RealFfmpegExportQaTests(unittest.TestCase):
                 self.assertEqual(spans, [(0, 8), (8, 16), (16, 24)] if scene_changes
                                  else [(0, duration)])
 
+    def test_freeze_limit_includes_last_frame_display_time(self):
+        video = Path(self.directory.name) / "freeze-at-eof.mp4"
+        # Six identical frames starting at 2.3s have timestamps 0.5s apart,
+        # but remain visible for 0.6s through EOF at 2.9s.
+        subprocess.run([
+            "ffmpeg", "-hide_banner", "-loglevel", "error", "-nostdin", "-y",
+            "-f", "lavfi", "-i", "testsrc2=s=64x64:r=10:d=2.4",
+            "-vf", "tpad=stop_mode=clone:stop_duration=0.5",
+            "-c:v", "mpeg4", "-q:v", "5", "-g", "1", str(video),
+        ], check=True, capture_output=True, timeout=30)
+        for scan in (False, True):
+            with self.subTest(full_signal_scan=scan):
+                options = dict(require_audio=False, sample_seconds=2,
+                               full_decode=scan, full_signal_scan=scan)
+                report = qa.inspect(str(video), max_freeze_seconds=0.55, **options)
+                self.assertFalse(report["passed"], report)
+                failures = [issue for issue in report["issues"]
+                            if issue["code"] == "EXPORT_FREEZE_DURATION_EXCEEDED"]
+                self.assertEqual(len(failures), 1, report)
+                self.assertAlmostEqual(failures[0]["video_start_seconds"], 2.3)
+                self.assertAlmostEqual(failures[0]["video_end_seconds"], 2.9)
+                self.assertAlmostEqual(failures[0]["duration_seconds"], 0.6)
+                self.assertTrue(qa.inspect(str(video), max_freeze_seconds=0.6, **options)["passed"])
+
     def test_freeze_limit_counts_different_adjacent_still_scenes_separately(self):
         video = Path(self.directory.name) / "adjacent-still-scenes.mp4"
         subprocess.run([

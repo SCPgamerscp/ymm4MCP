@@ -887,13 +887,20 @@ def inspect(path, *, require_audio=True, sample_seconds=8, full_decode=False,
     black_tail_minimum = black_detect_seconds if max_black_seconds is not None else None
     black_metadata = "," + _BLACK_METADATA_FILTERS if black_tail_minimum is not None else ""
 
-    def video_filters(black_seconds, freeze_seconds):
+    def video_filters(black_seconds, fps, *, bridge_sample_windows=False):
+        freeze_seconds = freeze_detect_seconds
+        if max_freeze_seconds is not None and fps is not None:
+            # FFmpeg compares frame timestamps. At the end of a stream the
+            # last frame can remain visible for a nominal frame period after its PTS.
+            # Detect early enough to measure through EOF, then apply the
+            # caller's original limit to the measured interval.
+            freeze_seconds = min(freeze_seconds, max(0.001, max_freeze_seconds - 1 / fps))
+        if bridge_sample_windows:
+            freeze_seconds = min(freeze_seconds, sample_seconds / 2)
         return (f"blackdetect=d={black_seconds:.6f}:pix_th=0.10:pic_th=0.98,"
                 f"freezedetect=n=-60dB:d={freeze_seconds:.6f}{black_metadata}")
 
     check_sample_continuity = max_freeze_seconds is not None and not full_signal_scan
-    sample_freeze_seconds = (min(freeze_detect_seconds, sample_seconds / 2)
-                             if check_sample_continuity else freeze_detect_seconds)
     target = Path(path)
     try:
         exists = target.is_file()
@@ -1414,7 +1421,6 @@ def inspect(path, *, require_audio=True, sample_seconds=8, full_decode=False,
     sample_black_seconds = (0.001 if adjacent_samples and max_black_seconds is not None
                             else black_detect_seconds)
     sample_black_tail_minimum = sample_black_seconds if black_tail_minimum is not None else None
-    sample_video_filters = video_filters(sample_black_seconds, sample_freeze_seconds)
     samples = []
     black_frames = []
     frozen_frames = []
@@ -1524,7 +1530,8 @@ def inspect(path, *, require_audio=True, sample_seconds=8, full_decode=False,
             # Keep the decode check and add non-blocking signal hints. The
             # filters emit bounded info logs for the sampled windows only.
             signal_filter = (
-                sample_video_filters if kind == "video" else
+                video_filters(sample_black_seconds, video_details[ordinal]["fps"],
+                              bridge_sample_windows=check_sample_continuity) if kind == "video" else
                 f"silencedetect=noise=-50dB:d={sample_silence_seconds:.6f},"
                 "astats=metadata=0:reset=0")
             command = ["ffmpeg", "-hide_banner", "-nostdin", "-nostats",
@@ -1927,7 +1934,7 @@ def inspect(path, *, require_audio=True, sample_seconds=8, full_decode=False,
                 # The original track start is restored in public video-time
                 # coordinates below (late-starting audio is not at t=0).
                 filters = (
-                    f"setpts=PTS-STARTPTS,{video_filters(black_detect_seconds, freeze_detect_seconds)}"
+                    "setpts=PTS-STARTPTS," + video_filters(black_detect_seconds, video_details[ordinal]["fps"])
                     if kind == "video" else
                     "asetpts=PTS-STARTPTS,"
                     f"silencedetect=noise=-50dB:d={silence_detect_seconds:.6f}")
