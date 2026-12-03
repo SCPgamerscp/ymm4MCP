@@ -131,6 +131,14 @@ namespace YMM4McpPlugin
 
         private async Task ExecuteExportJob(McpJob job, string outputPath, string format, int timeoutSeconds, CancellationToken token)
         {
+            var finished = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            try { await RunExportAndVerify(job, outputPath, format, timeoutSeconds, finished.Task, token); }
+            finally { finished.SetResult(); }
+        }
+
+        private async Task RunExportAndVerify(McpJob job, string outputPath, string format, int timeoutSeconds,
+            Task finished, CancellationToken token)
+        {
             if (!UpdateJob(job, "running", phase: "prepare", progress: 5, message: "出力パイプラインを探索中",
                 checkpoint: new { output_path = outputPath, format }))
                 return;
@@ -162,7 +170,7 @@ namespace YMM4McpPlugin
                 }
                 var invocation = NativeExports.TryStart(() =>
                     StartNativeExport(discovery, outputPath, format, token, out completionUnavailable),
-                    token);
+                    finished, token);
                 if (invocation is null)
                     startErrorCode = NativeExports.CompletionUnknown
                         ? "EXPORT_COMPLETION_UNAVAILABLE" : "EXPORT_NATIVE_BUSY";
@@ -173,7 +181,7 @@ namespace YMM4McpPlugin
                 string message = startErrorCode switch
                 {
                     "EXPORT_PROJECT_CHANGED" => "書き出し元のプロジェクトを確認できないため開始しませんでした",
-                    "EXPORT_NATIVE_BUSY" => "前回のYMM4書き出しが実行中です。完了後に再開してください",
+                    "EXPORT_NATIVE_BUSY" => "前回のYMM4書き出しまたは出力検証が進行中です。完了後に再開してください",
                     "EXPORT_COMPLETION_UNAVAILABLE" => "前回のYMM4書き出しの終了を確認できません",
                     _ => "出力先が既に存在するため書き出しを開始しませんでした"
                 };

@@ -43,24 +43,32 @@ namespace YMM4McpPlugin
     internal sealed class NativeExportTaskTracker
     {
         private Task? pending;
+        private Task? jobFinished;
         private bool starting;
         internal bool CompletionUnknown { get; private set; }
 
         internal (bool invoked, string method, string target, Task? task)? TryStart(
             Func<(bool invoked, string method, string target, Task? task)> start,
+            Task finished,
             CancellationToken cancellationToken = default)
         {
             cancellationToken.ThrowIfCancellationRequested();
-            if (starting || CompletionUnknown || pending is { IsCompleted: false })
+            if (starting || CompletionUnknown || pending is { IsCompleted: false } ||
+                jobFinished is { IsCompleted: false })
                 return null;
 
             pending = null;
+            jobFinished = null;
             // A native call can pump the dispatcher before returning a Task.
             starting = true;
             try
             {
                 var invocation = start();
                 pending = invocation.task;
+                // Hold the exporter through file verification so another MCP job
+                // cannot overwrite the result before this job records its outcome.
+                if (invocation.invoked)
+                    jobFinished = finished;
                 CompletionUnknown = invocation.invoked && pending == null;
 
                 // A failure may arrive after the MCP job stopped waiting.
