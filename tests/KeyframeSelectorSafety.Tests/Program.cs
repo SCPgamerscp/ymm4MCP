@@ -66,14 +66,24 @@ Check(DuckingVoiceGuard.MatchesBaseVolume(100, [], [100.0], null) &&
 Check(!DuckingVoiceGuard.MatchesBaseVolume(100, [15], [100.0, 60.0], null) &&
     !DuckingVoiceGuard.MatchesBaseVolume(100, [], [60.0], null),
     "A manually inserted key or changed baseline must stop ducking at the host");
-Check(DuckingVoiceGuard.CanWriteVolumeAt(0, 100, [0], [100.0], null),
+Check(DuckingVoiceGuard.CanWriteVolumeAt(0, 100, null, [0], [100.0], null),
     "Only the initial point may update a verified baseline at frame zero");
-Check(DuckingVoiceGuard.CanWriteVolumeAt(20, null, [0, 15], [100.0, 100.0], null),
-    "A later point can be inserted at an unoccupied frame");
-Check(!DuckingVoiceGuard.CanWriteVolumeAt(20, null, [0, 15, 20], [100.0, 100.0, 70.0], null),
+string knownVolume = DuckingVoiceGuard.VolumeRevision([0, 15], [100.0, 100.0], null);
+Check(DuckingVoiceGuard.CanWriteVolumeAt(20, null, knownVolume, [0, 15], [100.0, 100.0], null),
+    "A later key can be inserted when the prior curve remains unchanged");
+Check(!DuckingVoiceGuard.CanWriteVolumeAt(20, null, knownVolume, [0, 15], [100.0, 70.0], null),
+    "A manual edit to an earlier Volume value must stop a later insertion");
+Check(!DuckingVoiceGuard.CanWriteVolumeAt(20, null, knownVolume, [0], [100.0], null),
+    "A removed Volume key must stop a later insertion");
+Check(!DuckingVoiceGuard.CanWriteVolumeAt(20, null, knownVolume, [0, 15, 25], [100.0, 100.0, 70.0], null),
+    "A newly inserted key at another frame must stop a later insertion");
+string occupiedVolume = DuckingVoiceGuard.VolumeRevision([0, 15, 20], [100.0, 100.0, 70.0], null);
+Check(!DuckingVoiceGuard.CanWriteVolumeAt(20, null, occupiedVolume, [0, 15, 20], [100.0, 100.0, 70.0], null),
     "A manual Volume key at the next ducking point must not be overwritten");
-Check(!DuckingVoiceGuard.CanWriteVolumeAt(0, null, [15], [100.0, 100.0], null),
-    "An implicit frame-zero baseline must not be overwritten after ducking starts");
+Check(!DuckingVoiceGuard.CanWriteVolumeAt(0, null, knownVolume, [0, 15], [100.0, 100.0], null),
+    "Frame zero cannot be overwritten after ducking starts");
+Check(!DuckingVoiceGuard.CanWriteVolumeAt(20, null, null, [0, 15], [100.0, 100.0], null),
+    "A later insertion must provide the verified prior Volume revision");
 var implicitVolume = new { Frames = Array.Empty<int>(), DefaultValue = 100.0 };
 Check(DuckingVoiceGuard.MatchesBaseVolume(100,
         KeyframeMutationVerification.ReadFrames(implicitVolume),

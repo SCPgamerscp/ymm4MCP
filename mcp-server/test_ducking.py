@@ -19,7 +19,8 @@ def mutation_receipts():
     planned = ducking.plan(ITEMS["items"][0], ITEMS["items"][1:], 100)
     keys = [{"at": 0, "value": 100.0}, *planned]
     keys = [{**key, "absolute_frame": key["at"]} for key in keys]
-    return [{"success": True, "revision": f"r{i + 2}", "keyframes": keys[:i + 2],
+    return [{"success": True, "revision": f"r{i + 2}", "volume_revision": str(i + 1) * 64,
+             "keyframes": keys[:i + 2],
              "item_id": "bgm:1", "prop": "Volume", "action": "set", "at": point["at"]}
             for i, point in enumerate(planned)]
 
@@ -277,8 +278,24 @@ class DuckingDispatchTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(result["verified"])
         self.assertEqual([call.args[1]["expected_revision"] for call in post.await_args_list[1:]],
                          ["r1", "r2", "r3", "r4"])
+        self.assertEqual([call.args[1].get("expected_volume_revision")
+                          for call in post.await_args_list[1:]],
+                         [None, *(receipt["volume_revision"] for receipt in receipts[:-1])])
         for mutation in post.await_args_list[1:]:
             self.assertEqual(mutation.args[1]["expected_timeline_id"], LIVE_TIMELINE_ID)
+
+    async def test_missing_volume_revision_stops_before_the_next_write(self):
+        backup = {"success": True, "backup_path": "C:/backup/cp.ymmp",
+                  "project_path": "C:/Projects/episode.ymmp"}
+        project = {"success": True, "isSaved": True, "projectPath": "C:/Projects/episode.ymmp"}
+        first = mutation_receipts()[0]
+        first.pop("volume_revision", None)
+        with patch.object(server, "ymm4_get", AsyncMock(side_effect=[ITEMS, KEYS, project, ITEMS, KEYS])), \
+             patch.object(server, "ymm4_post", AsyncMock(side_effect=[backup, first])) as post:
+            result = await server.dispatch({"action": "duck_bgm", "bgm_item_id": "bgm:1", "dry_run": False})
+        self.assertEqual(result["error_code"], "BGM_DUCKING_OUTCOME_UNKNOWN")
+        self.assertTrue(result["outcome_unknown"])
+        self.assertEqual(post.await_count, 2)
 
     async def test_partial_failure_exposes_backup_and_applied_points(self):
         with patch.object(server, "ymm4_get", AsyncMock(side_effect=[
@@ -315,7 +332,7 @@ class DuckingDispatchTests(unittest.IsolatedAsyncioTestCase):
                 mutations = [c.args[1] for c in post.await_args_list[1:]]
                 self.assertEqual(len(mutations), completed + 1)
                 for i, payload in enumerate(mutations):
-                    self.assertEqual(payload["action"], "set_ducking")
+                    self.assertEqual(payload["action"], "set_ducking_checked")
                     self.assertEqual(payload["expected_ducking_voices"], expected)
                     self.assertEqual(payload["expected_project_path"], "C:/Projects/episode.ymmp")
                     self.assertEqual(payload.get("expected_base_volume"), 100.0 if i == 0 else None)

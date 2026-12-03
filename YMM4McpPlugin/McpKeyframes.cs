@@ -131,15 +131,16 @@ namespace YMM4McpPlugin
             DuckingVoiceGuard? voiceGuard = null;
             string? expectedDuckingProject = null;
             double? expectedBaseVolume = null;
-            if (action == "set_ducking")
+            string? expectedVolumeRevision = null;
+            if (action == "set_ducking_checked")
             {
                 if (prop != "Volume" || itemId.Length == 0 || string.IsNullOrWhiteSpace(expectedRevision) ||
-                    !body.TryGetValue("expected_ducking_voices", out var voices))
-                    throw new ArgumentException("set_ducking requires Volume, item_id, expected_revision and expected_ducking_voices");
+                    expectedTimelineId == null || !body.TryGetValue("expected_ducking_voices", out var voices))
+                    throw new ArgumentException("set_ducking_checked requires Volume, item_id, revisions, timeline and voice timing");
                 expectedDuckingProject = GetStr(body, "expected_project_path", "");
                 if (expectedDuckingProject.Length > 4096 ||
                     !System.IO.Path.IsPathFullyQualified(expectedDuckingProject))
-                    throw new ArgumentException("set_ducking requires an absolute expected_project_path");
+                    throw new ArgumentException("set_ducking_checked requires an absolute expected_project_path");
                 voiceGuard = DuckingVoiceGuard.Parse(voices);
                 if (body.TryGetValue("expected_base_volume", out var baseline))
                 {
@@ -148,6 +149,15 @@ namespace YMM4McpPlugin
                         throw new ArgumentException("expected_base_volume must be a positive finite number");
                     expectedBaseVolume = volume;
                 }
+                if (body.ContainsKey("expected_volume_revision"))
+                {
+                    expectedVolumeRevision = GetStr(body, "expected_volume_revision", "");
+                    if (expectedVolumeRevision.Length != 64 ||
+                        !expectedVolumeRevision.All(c => c is >= '0' and <= '9' or >= 'a' and <= 'f'))
+                        throw new ArgumentException("expected_volume_revision must be a lowercase SHA-256 hex digest");
+                }
+                if (expectedBaseVolume.HasValue == (expectedVolumeRevision != null))
+                    throw new ArgumentException("set_ducking_checked requires exactly one of expected_base_volume or expected_volume_revision");
                 action = "set";
             }
             if (action is not ("set" or "remove" or "clear"))
@@ -232,7 +242,7 @@ namespace YMM4McpPlugin
                         if (!voiceGuard.Matches(ReadDuckingVoiceTiming(voiceGuard)))
                             return Failure("BGM_DUCKING_VOICE_CONFLICT", "発話の位置、長さ、または対象が変更されています");
                         if (!DuckingVoiceGuard.CanWriteVolumeAt(relativeFrame, expectedBaseVolume,
-                                framesBefore, valuesBefore, expectedBaseVolume.HasValue && valuesBefore.Count == 0
+                                expectedVolumeRevision, framesBefore, valuesBefore, valuesBefore.Count == 0
                                     ? KeyframeMutationVerification.ReadDefaultValue(anim) : null))
                             return Failure("BGM_DUCKING_VOLUME_CONFLICT", "基準音量またはVolumeキーフレームが変更されています");
                     }
@@ -330,7 +340,9 @@ namespace YMM4McpPlugin
                     prop,
                     action,
                     at = relativeFrame,
-                    keyframes = resultKeyframes
+                    keyframes = resultKeyframes,
+                    volume_revision = voiceGuard == null ? null :
+                        DuckingVoiceGuard.VolumeRevision(framesAfter, valuesAfter, defaultAfter)
                 };
             });
         }

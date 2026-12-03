@@ -866,15 +866,18 @@ async def run_bgm_ducking(args: dict) -> dict:
         voice_timing["overlap_range"] = {"start_frame": bgm_start, "end_frame": bgm_end}
     applied = []
     seen_revisions = {revision}
+    volume_revision = None
     for point in points:
         # Old hosts reject this action instead of silently ignoring the guard.
         payload = {"item_id": item_id, "expected_revision": revision,
                    "expected_timeline_id": timeline_id,
-                   "prop": "Volume", "action": "set_ducking",
+                   "prop": "Volume", "action": "set_ducking_checked",
                    "expected_project_path": active_path,
                    "expected_ducking_voices": voice_timing, **point}
-        if not applied:
+        if volume_revision is None:
             payload["expected_base_volume"] = baseline
+        else:
+            payload["expected_volume_revision"] = volume_revision
         try:
             changed = await ymm4_post("/items/keyframe", payload)
         except Exception as exc:
@@ -914,13 +917,18 @@ async def run_bgm_ducking(args: dict) -> dict:
             return {"success": False, "error_code": "BGM_DUCKING_OUTCOME_UNKNOWN",
                     "applied": applied, "details": changed, "backup_path": backup,
                     "outcome_unknown": True}
-        if changed["revision"] in seen_revisions:
+        next_volume_revision = changed.get("volume_revision")
+        if (changed["revision"] in seen_revisions or
+                not isinstance(next_volume_revision, str) or
+                re.fullmatch(r"[0-9a-f]{64}", next_volume_revision) is None or
+                next_volume_revision == volume_revision):
             return {"success": False, "error_code": "BGM_DUCKING_OUTCOME_UNKNOWN",
                     "applied": applied, "details": changed, "backup_path": backup,
                     "outcome_unknown": True}
         seen_revisions.add(changed["revision"])
         applied.append(point)
         revision = changed["revision"]
+        volume_revision = next_volume_revision
     try:
         checked = await ymm4_get(key_path)
     except Exception as exc:

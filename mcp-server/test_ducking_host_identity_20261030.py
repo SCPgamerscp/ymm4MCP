@@ -27,7 +27,8 @@ def readback(item_id="bgm:1"):
 
 def mutation_receipts():
     keys = readback()["animations"][0]["keyframes"]
-    return [{"success": True, "revision": f"r{i + 2}", "item_id": "bgm:1",
+    return [{"success": True, "revision": f"r{i + 2}", "volume_revision": str(i + 1) * 64,
+             "item_id": "bgm:1",
              "prop": "Volume", "action": "set", "at": key["at"],
              "keyframes": keys[:i + 2]}
             for i, key in enumerate(keys[1:])]

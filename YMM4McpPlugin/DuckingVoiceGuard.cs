@@ -1,6 +1,8 @@
 using System;
 using System.Collections.Generic;
+using System.IO;
 using System.Linq;
+using System.Security.Cryptography;
 using System.Text.Json;
 
 namespace YMM4McpPlugin
@@ -93,15 +95,33 @@ namespace YMM4McpPlugin
                 frames.Count == 1 && frames[0] == 0 && values.Count == 1) &&
                 (values.Count == 0 ? defaultValue : values[0]) == expected;
 
+        // Hash the full observed layout, including the default only when
+        // the host has no stored values. The client echoes this opaque token.
+        internal static string VolumeRevision(IReadOnlyList<int> frames,
+            IReadOnlyList<double> values, double? defaultValue)
+        {
+            using var buffer = new MemoryStream();
+            using var writer = new BinaryWriter(buffer);
+            writer.Write(frames.Count);
+            foreach (int frame in frames) writer.Write(frame);
+            writer.Write(values.Count);
+            foreach (double value in values) writer.Write(value);
+            if (values.Count == 0 && defaultValue is double baseline)
+                writer.Write(baseline);
+            return Convert.ToHexString(SHA256.HashData(buffer.ToArray())).ToLowerInvariant();
+        }
+
         internal static bool CanWriteVolumeAt(int frame, double? expectedBaseVolume,
-            IReadOnlyList<int> frames, IReadOnlyList<double> values, double? defaultValue)
+            string? expectedVolumeRevision, IReadOnlyList<int> frames,
+            IReadOnlyList<double> values, double? defaultValue)
         {
             if (expectedBaseVolume is double baseline)
                 return MatchesBaseVolume(baseline, frames, values, defaultValue);
 
-            // Once ducking starts, each remaining point must be a fresh
-            // key. A UI edit can add a key without changing the item revision.
-            return frame > 0 && !frames.Contains(frame);
+            // An edit to any Volume key can leave the item revision unchanged,
+            // even when the scheduled frame itself is still unoccupied.
+            return frame > 0 && !frames.Contains(frame) && expectedVolumeRevision != null &&
+                expectedVolumeRevision == VolumeRevision(frames, values, defaultValue);
         }
     }
 }
