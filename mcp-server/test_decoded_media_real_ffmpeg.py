@@ -74,6 +74,47 @@ class RealFfmpegExportQaTests(unittest.TestCase):
                       {issue["code"] for issue in report["issues"]})
         self.assertTrue(self.inspect(sample_seconds=1, max_silence_seconds=3)["passed"])
 
+    def test_sampled_black_limit_counts_short_fragments_across_windows(self):
+        video = Path(self.directory.name) / "black-across-windows.mp4"
+        subprocess.run([
+            "ffmpeg", "-hide_banner", "-loglevel", "error", "-nostdin", "-y",
+            "-f", "lavfi", "-i", "color=c=white:s=64x64:r=20:d=2",
+            "-vf", "drawbox=c=black:t=fill:enable='gte(t,0.85)*lt(t,1.95)'",
+            "-c:v", "mpeg4", "-q:v", "5", str(video),
+        ], check=True, capture_output=True, timeout=30)
+        options = dict(require_audio=False, sample_seconds=1)
+        report = qa.inspect(str(video), max_black_seconds=1, **options)
+
+        self.assertFalse(report["passed"], report)
+        self.assertEqual(report["signal_scope"], "sampled_only")
+        self.assertEqual([(event["video_start_seconds"], event["video_end_seconds"])
+                          for event in report["black_frames"]], [(0.85, 1.95)])
+        self.assertIn("EXPORT_BLACK_DURATION_EXCEEDED",
+                      {issue["code"] for issue in report["issues"]})
+        self.assertTrue(qa.inspect(str(video), max_black_seconds=1.1, **options)["passed"])
+
+    def test_sampled_silence_limit_counts_short_fragments_across_windows(self):
+        video = Path(self.directory.name) / "silence-across-windows.mov"
+        subprocess.run([
+            "ffmpeg", "-hide_banner", "-loglevel", "error", "-nostdin", "-y",
+            "-f", "lavfi", "-i", "color=c=white:s=64x64:r=20:d=2",
+            "-f", "lavfi", "-i",
+            "aevalsrc='if(gte(t,0.85)*lt(t,1.95),0,0.1*sin(2*PI*440*t))':s=48000:d=2",
+            "-c:v", "mpeg4", "-q:v", "5", "-c:a", "pcm_s16le", str(video),
+        ], check=True, capture_output=True, timeout=30)
+        report = qa.inspect(str(video), sample_seconds=1, max_silence_seconds=1)
+
+        self.assertFalse(report["passed"], report)
+        self.assertEqual(report["signal_scope"], "sampled_only")
+        self.assertEqual(len(report["long_silences"]), 1, report)
+        interval = report["long_silences"][0]
+        self.assertAlmostEqual(interval["video_start_seconds"], 0.85, places=3)
+        self.assertAlmostEqual(interval["video_end_seconds"], 1.95, places=3)
+        self.assertIn("EXPORT_SILENCE_DURATION_EXCEEDED",
+                      {issue["code"] for issue in report["issues"]})
+        self.assertTrue(qa.inspect(str(video), sample_seconds=1,
+                                   max_silence_seconds=1.12)["passed"])
+
     def test_real_media_expected_format_mismatch_blocks_acceptance(self):
         report = self.inspect(expected_width=128)
         self.assertFalse(report["passed"], report)

@@ -885,16 +885,15 @@ def inspect(path, *, require_audio=True, sample_seconds=8, full_decode=False,
     freeze_detect_seconds = (2.0 if max_freeze_seconds is None else
                              min(2.0, max(0.001, max_freeze_seconds)))
     black_tail_minimum = black_detect_seconds if max_black_seconds is not None else None
-    black_filter = f"blackdetect=d={black_detect_seconds:.6f}:pix_th=0.10:pic_th=0.98"
     black_metadata = "," + _BLACK_METADATA_FILTERS if black_tail_minimum is not None else ""
 
-    def video_filters(freeze_seconds):
-        return f"{black_filter},freezedetect=n=-60dB:d={freeze_seconds:.6f}{black_metadata}"
+    def video_filters(black_seconds, freeze_seconds):
+        return (f"blackdetect=d={black_seconds:.6f}:pix_th=0.10:pic_th=0.98,"
+                f"freezedetect=n=-60dB:d={freeze_seconds:.6f}{black_metadata}")
 
     check_sample_continuity = max_freeze_seconds is not None and not full_signal_scan
     sample_freeze_seconds = (min(freeze_detect_seconds, sample_seconds / 2)
                              if check_sample_continuity else freeze_detect_seconds)
-    sample_video_filters = video_filters(sample_freeze_seconds)
     target = Path(path)
     try:
         exists = target.is_file()
@@ -1405,6 +1404,17 @@ def inspect(path, *, require_audio=True, sample_seconds=8, full_decode=False,
         starts.append(window)
     # Identical targeted windows must not consume duplicate FFmpeg work.
     starts = sorted(set(starts))
+    # When neighbouring windows meet, neither fragment needs to exceed
+    # the limit on its own. Keep short fragments and apply the threshold
+    # once to the merged interval. Disjoint windows still cannot prove
+    # continuity across unsampled time.
+    adjacent_samples = (not full_signal_scan
+                        and any(right - left <= sample_seconds + 0.000001
+                                for left, right in zip(starts, starts[1:])))
+    sample_black_seconds = (0.001 if adjacent_samples and max_black_seconds is not None
+                            else black_detect_seconds)
+    sample_black_tail_minimum = sample_black_seconds if black_tail_minimum is not None else None
+    sample_video_filters = video_filters(sample_black_seconds, sample_freeze_seconds)
     samples = []
     black_frames = []
     frozen_frames = []
@@ -1508,11 +1518,9 @@ def inspect(path, *, require_audio=True, sample_seconds=8, full_decode=False,
                                    if track_start is not None else 0.0)
             sample_silence_seconds = silence_detect_seconds
             if kind == "audio" and max_silence_seconds is not None and not full_signal_scan:
-                # A continuous silence can exceed the limit across adjacent
-                # samples even when each individual window is too short to
-                # trigger the full detector threshold.
                 active_length = signal_window_length - signal_active_start
-                sample_silence_seconds = min(silence_detect_seconds, max(0.001, active_length / 2))
+                sample_silence_seconds = (0.001 if adjacent_samples else
+                                          min(silence_detect_seconds, max(0.001, active_length / 2)))
             # Keep the decode check and add non-blocking signal hints. The
             # filters emit bounded info logs for the sampled windows only.
             signal_filter = (
@@ -1750,7 +1758,7 @@ def inspect(path, *, require_audio=True, sample_seconds=8, full_decode=False,
             for signal_start, signal_end in _signal_ranges(
                     decoded.stderr or "", start_name, end_name, signal_window_length,
                     black_tail_start=getattr(decoded, "black_tail_start", None),
-                    black_tail_minimum=black_tail_minimum):
+                    black_tail_minimum=sample_black_tail_minimum):
                 signal_start = max(signal_start, signal_active_start)
                 if signal_start >= signal_end:
                     continue
@@ -1919,7 +1927,7 @@ def inspect(path, *, require_audio=True, sample_seconds=8, full_decode=False,
                 # The original track start is restored in public video-time
                 # coordinates below (late-starting audio is not at t=0).
                 filters = (
-                    f"setpts=PTS-STARTPTS,{video_filters(freeze_detect_seconds)}"
+                    f"setpts=PTS-STARTPTS,{video_filters(black_detect_seconds, freeze_detect_seconds)}"
                     if kind == "video" else
                     "asetpts=PTS-STARTPTS,"
                     f"silencedetect=noise=-50dB:d={silence_detect_seconds:.6f}")
