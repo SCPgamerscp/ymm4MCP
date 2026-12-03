@@ -660,6 +660,52 @@ def _bgm_volume_baseline(state: dict, bgm: dict, timeline_id: str | None) -> tup
     return baseline, None
 
 
+def _ducking_final_inventory_issue(snapshot, bgm, revision, timeline_id, voice_timing):
+    """Check that the verified curve still corresponds to the planned voices."""
+    if (quality_guard.timeline_inventory_error(snapshot) is not None or
+            snapshot.get("outcome_unknown", False) is not False or
+            len(snapshot["items"]) > 10000 or
+            any(not isinstance(item, dict) for item in snapshot["items"])):
+        return "BGM_DUCKING_VERIFY_UNKNOWN", "timeline"
+    if snapshot.get("timeline_id") != timeline_id:
+        return "BGM_DUCKING_VERIFY_FAILED", "timeline"
+    matches = [item for item in snapshot["items"] if item.get("item_id") == bgm["item_id"]]
+    if (len(matches) != 1 or matches[0].get("revision") != revision or
+            not scene_media.is_known_item_type(matches[0].get("type"), ("audioitem",)) or
+            any(type(matches[0].get(field)) is not int or matches[0][field] != bgm[field]
+                for field in ("frame", "length"))):
+        return "BGM_DUCKING_VERIFY_FAILED", "bgm"
+
+    expected = {voice["item_id"]: (voice["frame"], voice["length"])
+                for voice in voice_timing["items"]}
+    overlap = voice_timing.get("overlap_range")
+    observed = {}
+    for item in snapshot["items"]:
+        item_id = item.get("item_id")
+        planned = isinstance(item_id, str) and item_id in expected
+        is_voice = scene_media.is_known_item_type(item.get("type"), ("voiceitem",))
+        if planned and not is_voice:
+            return "BGM_DUCKING_VERIFY_FAILED", "voice_timing"
+        if not is_voice or (not planned and overlap is None):
+            continue
+        try:
+            start = integer(item.get("frame"), "voice.frame")
+            length = integer(item.get("length"), "voice.length", 1)
+            end = integer(start + length, "voice.end")
+        except ValueError:
+            return "BGM_DUCKING_VERIFY_FAILED", "voice_timing"
+        if overlap is not None and (start >= overlap["end_frame"] or end <= overlap["start_frame"]):
+            if planned:
+                return "BGM_DUCKING_VERIFY_FAILED", "voice_timing"
+            continue
+        if not ducking.valid_identifier(item_id) or item_id in observed:
+            return "BGM_DUCKING_VERIFY_FAILED", "voice_timing"
+        observed[item_id] = (start, length)
+    if observed != expected:
+        return "BGM_DUCKING_VERIFY_FAILED", "voice_timing"
+    return None
+
+
 async def run_bgm_ducking(args: dict) -> dict:
     item_id = args.get("bgm_item_id")
     if not ducking.valid_identifier(item_id):
@@ -941,6 +987,16 @@ async def run_bgm_ducking(args: dict) -> dict:
                                     expected_timeline_id=timeline_id):
         return {"success": False, "error_code": "BGM_DUCKING_VERIFY_FAILED",
                 "applied": applied, "backup_path": backup, "details": checked, "outcome_unknown": True}
+    try:
+        final_inventory = await ymm4_get("/items")
+    except (httpx.HTTPError, ValueError) as exc:
+        return {"success": False, "error_code": "BGM_DUCKING_VERIFY_UNKNOWN", "check": "timeline",
+                "error": str(exc), "applied": applied, "backup_path": backup, "outcome_unknown": True}
+    inventory_issue = _ducking_final_inventory_issue(final_inventory, bgm, revision, timeline_id, voice_timing)
+    if inventory_issue is not None:
+        code, check = inventory_issue
+        return {"success": False, "error_code": code, "check": check, "applied": applied,
+                "backup_path": backup, "outcome_unknown": True}
     return {**result, "dry_run": False, "applied": applied, "backup_path": backup, "verified": True}
 
 

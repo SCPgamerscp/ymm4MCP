@@ -267,7 +267,9 @@ class DuckingDispatchTests(unittest.IsolatedAsyncioTestCase):
         verified = {"success": True, "item_id": "bgm:1", "revision": "r5",
                     "timeline_id": LIVE_TIMELINE_ID,
                     "animations": [{"prop": "Volume", "keyframes": receipts[-1]["keyframes"]}]}
-        gets = [ITEMS, KEYS, {"success": True, "isSaved": True, "projectPath": "C:/Projects/episode.ymmp"}, ITEMS, KEYS, verified]
+        final_items = {**ITEMS, "items": [{**ITEMS["items"][0], "revision": "r5"}, ITEMS["items"][1]]}
+        gets = [ITEMS, KEYS, {"success": True, "isSaved": True, "projectPath": "C:/Projects/episode.ymmp"},
+                ITEMS, KEYS, verified, final_items]
         posts = [{"success": True, "backup_path": "C:/backup/cp.ymmp", "project_path": "C:/Projects/episode.ymmp"},
                  *receipts]
         with patch.object(server, "ymm4_get", AsyncMock(side_effect=gets)), \
