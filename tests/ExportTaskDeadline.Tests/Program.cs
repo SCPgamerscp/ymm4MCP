@@ -37,6 +37,37 @@ try
 catch (InvalidOperationException) { failed = true; }
 Check(failed, "Native exporter failures must be propagated");
 
+var inspectionTime = new DateTime(2026, 11, 1, 0, 0, 0, DateTimeKind.Utc);
+var inspectionDeadline = inspectionTime.AddSeconds(1);
+var lateInspection = ExportTaskDeadline.TryInspectOutput(() =>
+{
+    inspectionTime = inspectionDeadline;
+    return "valid output";
+}, inspectionDeadline, CancellationToken.None, out var lateResult, () => inspectionTime);
+Check(!lateInspection && lateResult == null,
+    "A valid file inspected at or after the deadline must not be published");
+
+Check(!ExportTaskDeadline.TryInspectOutput<string>(
+    () => throw new Exception("An expired job must not read its output"),
+    inspectionDeadline, CancellationToken.None, out _, () => inspectionTime),
+    "Verification must not start after its deadline");
+inspectionTime = inspectionDeadline.AddMilliseconds(-1);
+Check(ExportTaskDeadline.TryInspectOutput(() => "valid output", inspectionDeadline,
+    CancellationToken.None, out var onTimeResult, () => inspectionTime) && onTimeResult == "valid output",
+    "An on-time inspection must publish its result");
+
+using var cancelledInspection = new CancellationTokenSource();
+try
+{
+    ExportTaskDeadline.TryInspectOutput(() =>
+    {
+        cancelledInspection.Cancel();
+        return "valid output";
+    }, inspectionDeadline, cancelledInspection.Token, out _, () => inspectionTime);
+    throw new Exception("A cancellation during inspection must prevent publication");
+}
+catch (OperationCanceledException) { }
+
 using var cancellation = new CancellationTokenSource();
 cancellation.CancelAfter(20);
 bool cancelled = false;

@@ -168,6 +168,11 @@ namespace YMM4McpPlugin
                     startErrorCode = "FILE_EXISTS";
                     return null;
                 }
+                if (DateTime.UtcNow >= deadline)
+                {
+                    startErrorCode = "EXPORT_TIMEOUT";
+                    return null;
+                }
                 var invocation = NativeExports.TryStart(() =>
                     StartNativeExport(discovery, outputPath, format, token, out completionUnavailable),
                     finished, token);
@@ -183,9 +188,11 @@ namespace YMM4McpPlugin
                     "EXPORT_PROJECT_CHANGED" => "書き出し元のプロジェクトを確認できないため開始しませんでした",
                     "EXPORT_NATIVE_BUSY" => "前回のYMM4書き出しまたは出力検証が進行中です。完了後に再開してください",
                     "EXPORT_COMPLETION_UNAVAILABLE" => "前回のYMM4書き出しの終了を確認できません",
+                    "EXPORT_TIMEOUT" => "制限時間内に書き出しを開始できませんでした",
                     _ => "出力先が既に存在するため書き出しを開始しませんでした"
                 };
-                UpdateJob(job, "failed", phase: "failed", progress: 0, message: message, error: message,
+                UpdateJob(job, "failed", phase: startErrorCode == "EXPORT_TIMEOUT" ? "timeout" : "failed",
+                    progress: 0, message: message, error: message,
                     errorCode: startErrorCode, result: new { output_path = outputPath, format });
                 return;
             }
@@ -255,9 +262,13 @@ namespace YMM4McpPlugin
                         checkpoint: new { output_path = outputPath, bytes = size });
                     if (stable)
                     {
-                        var verify = VerifyMediaFile(outputPath, format);
                         // Discard verification if the file changed while it was inspected.
-                        var afterVerification = ExportInvocationPolicy.ReadOutputSnapshot(outputPath);
+                        if (!ExportTaskDeadline.TryInspectOutput(
+                                () => (VerifyMediaFile(outputPath, format),
+                                    ExportInvocationPolicy.ReadOutputSnapshot(outputPath)),
+                                deadline, token, out var inspection))
+                            break;
+                        var (verify, afterVerification) = inspection;
                         if (afterVerification != candidate)
                         {
                             if (afterVerification == null) outputWasRemoved = true;
@@ -277,7 +288,9 @@ namespace YMM4McpPlugin
                         }
                     }
                 }
-                await Task.Delay(1000, token);
+                var remaining = deadline - DateTime.UtcNow;
+                if (remaining <= TimeSpan.Zero) break;
+                await Task.Delay(remaining < TimeSpan.FromSeconds(1) ? remaining : TimeSpan.FromSeconds(1), token);
             }
             UpdateJob(job, "failed", phase: "timeout",
                 message: "書き出しが制限時間内に完了しませんでした",

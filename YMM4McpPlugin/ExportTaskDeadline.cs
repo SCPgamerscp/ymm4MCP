@@ -14,6 +14,23 @@ namespace YMM4McpPlugin
 
     internal static class ExportTaskDeadline
     {
+        // Output inspection can block in a file read. Check the deadline
+        // again before accepting its result, even if the read succeeded.
+        internal static bool TryInspectOutput<T>(Func<T> inspect, DateTime deadlineUtc,
+            CancellationToken cancellationToken, out T result, Func<DateTime>? utcNow = null)
+        {
+            utcNow ??= static () => DateTime.UtcNow;
+            result = default!;
+            cancellationToken.ThrowIfCancellationRequested();
+            if (utcNow() >= deadlineUtc) return false;
+
+            var observed = inspect();
+            cancellationToken.ThrowIfCancellationRequested();
+            if (utcNow() >= deadlineUtc) return false;
+            result = observed;
+            return true;
+        }
+
         // The native export Task may never complete. Cancellation and timeout
         // must both interrupt the MCP job's wait without blocking the edit lock.
         internal static async Task<ExportTaskOutcome> WaitForCompletion(
