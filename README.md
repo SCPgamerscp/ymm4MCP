@@ -254,7 +254,7 @@ action="control", sub_action="save_as", path="C:/proj/b.ymmp", overwrite=True
 
 テンプレートを開いた直後にパスと保存状態を確認できなければ、別名保存は実行せず `TEMPLATE_OPEN_NOT_VERIFIED` を返します。
 
-テンプレートから取得できた解像度とFPSは、別名保存したプロジェクトの設定と照合します。成功応答の `verified_video_settings` には実際に照合できた項目が入ります。報告されていた設定の欠落や変化を検出した場合は `TEMPLATE_VERIFY_FAILED` を返します。
+テンプレートから取得できた解像度とFPSは、YMM4が別名保存を開始する直前と、保存後のプロジェクトで照合します。保存直前の変更や欠落は `TEMPLATE_SOURCE_SETTINGS_CHANGED` で停止します。取得済みの設定を保存直前に照合できない旧プラグインでは `TEMPLATE_SOURCE_SETTINGS_GUARD_UNAVAILABLE` を返します。保存後に違いが見つかった場合は `TEMPLATE_VERIFY_FAILED` を返します。成功応答の `verified_video_settings` には実際に照合できた項目が入ります。
 
 #### 宣言的EditPlan（dry-run / 差分適用 / シーン単位transaction）
 

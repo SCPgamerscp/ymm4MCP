@@ -8,7 +8,10 @@ import server
 
 ARGS = {"action": "create_from_template", "template_path": "C:/projects/template.ymmp",
         "path": "C:/projects/new.ymmp"}
-CAPABILITIES = {"success": True, "features": {"guarded_template_open": True, "guarded_template_save": True}}
+CAPABILITIES = {"success": True, "features": {
+    "guarded_template_open": True, "guarded_template_save": True,
+    "guarded_template_video_settings": True,
+}}
 SAVED_PROJECT = {"success": True, "isSaved": True, "projectPath": "C:/projects/old.ymmp"}
 
 
@@ -55,6 +58,44 @@ class TemplateProjectTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result["error_code"], "TEMPLATE_SOURCE_SETTINGS_UNVERIFIED")
         self.assertEqual(result["field"], "fps")
         self.assertEqual(post.await_count, 1)
+
+    async def test_changed_video_settings_stop_the_native_save_at_the_same_path(self):
+        source = {**SAVED_PROJECT, "projectPath": ARGS["template_path"], **VIDEO_SETTINGS}
+        changed = {**VIDEO_SETTINGS, "fps": 30}
+        destination = {**SAVED_PROJECT, "projectPath": ARGS["path"], **changed}
+        writes = []
+
+        async def post(path, body):
+            if path == "/project/open-template":
+                return OPENED
+            expected = body.get("expected_template_video_settings")
+            if expected is not None and expected != changed:
+                return {"success": False, "error_code": "TEMPLATE_SOURCE_SETTINGS_CHANGED"}
+            writes.append(body["path"])
+            return SAVED
+
+        with (patch.object(server, "ymm4_get", AsyncMock(side_effect=[
+                  TEMPLATE_FOUND, DESTINATION_AVAILABLE, SAVED_PROJECT, CAPABILITIES,
+                  source, destination])),
+              patch.object(server, "ymm4_post", AsyncMock(side_effect=post)) as sender):
+            result = await server.dispatch(ARGS)
+        self.assertEqual(writes, [])
+        self.assertEqual(result["error_code"], "TEMPLATE_SOURCE_SETTINGS_CHANGED")
+        self.assertEqual(sender.await_args.args, ("/project/save-template-as", {
+            "path": ARGS["path"], "expected_template_path": ARGS["template_path"],
+            "expected_template_video_settings": VIDEO_SETTINGS,
+        }))
+
+    async def test_older_plugin_cannot_save_a_template_with_verified_settings(self):
+        source = {**SAVED_PROJECT, "projectPath": ARGS["template_path"], **VIDEO_SETTINGS}
+        capabilities = {"success": True, "features": {
+            "guarded_template_open": True, "guarded_template_save": True}}
+        with (patch.object(server, "ymm4_get", AsyncMock(side_effect=[
+                  TEMPLATE_FOUND, DESTINATION_AVAILABLE, SAVED_PROJECT, capabilities, source])),
+              patch.object(server, "ymm4_post", AsyncMock(side_effect=[OPENED, SAVED])) as post):
+            result = await server.dispatch(ARGS)
+        self.assertEqual(post.await_count, 1)
+        self.assertEqual(result["error_code"], "TEMPLATE_SOURCE_SETTINGS_GUARD_UNAVAILABLE")
 
     async def test_dry_run_only_reads_host_state(self):
         with patch.object(server, "ymm4_get", AsyncMock(side_effect=[

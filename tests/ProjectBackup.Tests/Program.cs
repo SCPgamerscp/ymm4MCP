@@ -1,8 +1,32 @@
+using System.Text.Json;
 using YMM4McpPlugin;
 
 static void Check(bool condition, string message)
 {
     if (!condition) throw new Exception(message);
+}
+
+using (var json = JsonDocument.Parse("""{"fps":60,"width":1920,"height":1080}"""))
+{
+    var settings = TemplateVideoSettings.Parse(json.RootElement);
+    Check(settings.Matches((60, 1920, 1080)), "a matching source template must be accepted");
+    Check(!settings.Matches((30, 1920, 1080)), "a changed source FPS must block the save");
+    Check(!settings.Matches((60, 1280, 1080)), "a changed source width must block the save");
+    Check(!settings.Matches((60, 1920, null)), "an unknown source height must block the save");
+}
+using (var json = JsonDocument.Parse("""{"fps":60}"""))
+{
+    Check(TemplateVideoSettings.Parse(json.RootElement).Matches((60, null, null)),
+        "only reviewed video settings are required");
+}
+foreach (var invalid in new[] { "[]", "{}", """{"fps":true}""", """{"fps":241}""",
+             """{"width":1920,"width":1280}""", """{"height":0}""", """{"rate":60}""" })
+{
+    using var json = JsonDocument.Parse(invalid);
+    bool rejected = false;
+    try { _ = TemplateVideoSettings.Parse(json.RootElement); }
+    catch (ArgumentException) { rejected = true; }
+    Check(rejected, "invalid template video settings must be rejected: " + invalid);
 }
 
 string root = Path.Combine(Path.GetTempPath(), "ymm4-backup-" + Guid.NewGuid().ToString("N"));

@@ -682,9 +682,14 @@ async def create_from_template(args: dict) -> dict:
             return {"success": False, "error_code": "TEMPLATE_SOURCE_SETTINGS_UNVERIFIED",
                     "field": field, "details": opened_state, "opened_template_path": template}
         video_settings[field] = value
+    save_request = {"path": destination, "expected_template_path": template}
+    if video_settings:
+        if features.get("guarded_template_video_settings") is not True:
+            return {"success": False, "error_code": "TEMPLATE_SOURCE_SETTINGS_GUARD_UNAVAILABLE",
+                    "opened_template_path": template}
+        save_request["expected_template_video_settings"] = video_settings
     try:
-        saved = await ymm4_post("/project/save-template-as", {
-            "path": destination, "expected_template_path": template})
+        saved = await ymm4_post("/project/save-template-as", save_request)
     except Exception as exc:
         return {"success": False, "error_code": "TEMPLATE_SAVE_OUTCOME_UNKNOWN",
                 "outcome_unknown": True, "error": str(exc), "opened_template_path": template}
@@ -693,8 +698,8 @@ async def create_from_template(args: dict) -> dict:
         return {"success": False, "error_code": "TEMPLATE_SAVE_OUTCOME_UNKNOWN",
                 "outcome_unknown": True, "details": saved, "opened_template_path": template}
     if save_outcome is False:
-        if saved.get("error_code") == "TEMPLATE_SOURCE_CHANGED":
-            return {"success": False, "error_code": "TEMPLATE_SOURCE_CHANGED", "details": saved,
+        if saved.get("error_code") in ("TEMPLATE_SOURCE_CHANGED", "TEMPLATE_SOURCE_SETTINGS_CHANGED"):
+            return {"success": False, "error_code": saved["error_code"], "details": saved,
                     "template_path": template, "destination_path": destination}
         return {"success": False, "error_code": "TEMPLATE_SAVE_FAILED", "details": saved,
                 "opened_template_path": template}

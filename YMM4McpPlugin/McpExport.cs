@@ -216,6 +216,9 @@ namespace YMM4McpPlugin
                 throw new ArgumentException("project path must end with .ymmp");
             bool overwrite = GetBool(body, "overwrite", false);
             string? expectedTemplate = templateCopy ? RequireAbsolutePath(body, "expected_template_path") : null;
+            TemplateVideoSettings? expectedVideo = templateCopy &&
+                body.TryGetValue("expected_template_video_settings", out var settings)
+                ? TemplateVideoSettings.Parse(settings) : null;
             if (expectedTemplate != null && (overwrite ||
                     !expectedTemplate.EndsWith(".ymmp", StringComparison.OrdinalIgnoreCase) ||
                     EditCheckpointSafety.SameProject(expectedTemplate, path)))
@@ -236,6 +239,13 @@ namespace YMM4McpPlugin
                     !EditCheckpointSafety.IsStableSavedProject(expectedTemplate, CurrentProjectPath(),
                         CurrentProjectSaveState()))
                     return Failure("TEMPLATE_SOURCE_CHANGED", "テンプレートが切り替わったか、未保存の変更があります");
+                if (expectedVideo is TemplateVideoSettings expected)
+                {
+                    var vm = GetMainViewModel();
+                    if (vm == null || !expected.Matches(ReadProjectVideoInfo(vm)))
+                        return Failure("TEMPLATE_SOURCE_SETTINGS_CHANGED",
+                            "保存直前にテンプレートのFPSまたは解像度が変わったか、確認できません");
+                }
                 // The destination may have been created while the UI was busy.
                 if (!ProjectBackup.CanUseSaveDestination(path, overwrite))
                     return Failure("FILE_EXISTS", "保存先に既存のファイルまたはフォルダがあります");
