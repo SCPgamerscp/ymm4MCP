@@ -479,11 +479,16 @@ def require_edit_target(args: dict, *, item_id_allowed: bool = True, partial: bo
         raise ValueError("frame and layer are required when item_id is not specified")
 
 
-async def _seek_visual_qa_frame(frame: int) -> dict | None:
+async def _seek_visual_qa_frame(frame: int, timeline_id: str | None) -> dict | None:
+    payload = {"frame": frame, "verify_frame": True}
+    if timeline_id is not None:
+        payload["expected_preview_timeline_id"] = timeline_id
     try:
-        capture = await ymm4_post("/preview/seek", {"frame": frame, "verify_frame": True},
-                                  timeout=PREVIEW_OVERHEAD_SECONDS)
+        capture = await ymm4_post("/preview/seek", payload, timeout=PREVIEW_OVERHEAD_SECONDS)
         if not editing.qa_result_confirmed(capture):
+            return None
+        if timeline_id is not None and (capture.get("preview_timeline_id") != timeline_id
+                                        or "currentFrame" not in capture):
             return None
         position = capture
         if "currentFrame" not in capture:
@@ -534,6 +539,10 @@ async def run_visual_qa(args: dict) -> dict:
         return {"success": False, "passed": False, "error": "プレビュー位置を取得できません", "details": position}
     original = position.get("currentFrame")
     total = position.get("totalFrames")
+    timeline_id = position.get("preview_timeline_id")
+    if ("preview_timeline_id" in position and
+            (not isinstance(timeline_id, str) or re.fullmatch(r"[0-9a-f]{32}", timeline_id) is None)):
+        return {"success": False, "passed": False, "error": "プレビューのタイムラインを確認できません"}
     if not isinstance(original, int) or isinstance(original, bool) or original < 0:
         return {"success": False, "passed": False, "error": "元のプレビュー位置が不明です"}
     if isinstance(total, int) and not isinstance(total, bool) and total > 0 and end >= total:
@@ -543,7 +552,7 @@ async def run_visual_qa(args: dict) -> dict:
     restoration = None
     try:
         for frame in frames:
-            data = await _seek_visual_qa_frame(frame)
+            data = await _seek_visual_qa_frame(frame, timeline_id)
             if data is None:
                 failure = f"frame {frame}: 指定位置のプレビューを確認できません"
                 break
@@ -554,7 +563,7 @@ async def run_visual_qa(args: dict) -> dict:
                 break
     finally:
         try:
-            restoration = await _seek_visual_qa_frame(original) is not None
+            restoration = await _seek_visual_qa_frame(original, timeline_id) is not None
         except Exception:
             restoration = False
     if failure or not restoration:

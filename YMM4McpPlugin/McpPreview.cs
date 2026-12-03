@@ -7,6 +7,7 @@ using System.IO;
 using System.Linq;
 using System.Net;
 using System.Reflection;
+using System.Runtime.CompilerServices;
 using System.Security.Cryptography;
 using System.Runtime.InteropServices;
 using System.Text;
@@ -25,9 +26,19 @@ namespace YMM4McpPlugin
         // ■ プレビューキャプチャ
         // ================================================================
 
+        private static readonly ConditionalWeakTable<object, string> PreviewTimelineIds = new();
+
+        private static string? GetPreviewTimelineId()
+        {
+            var vm = GetMainViewModel();
+            var timelineViewModel = vm == null ? null : GetPropObj(vm, "ActiveTimelineViewModel");
+            var timeline = timelineViewModel == null ? null : GetPropObj(timelineViewModel, "timeline");
+            return timeline == null ? null : PreviewTimelineIds.GetValue(timeline, static _ => Guid.NewGuid().ToString("N"));
+        }
+
         /// <summary>現在のプレビュー画面をPNG(base64)で返す（GDI PrintWindow方式でDirectX対応）</summary>
         private static object CapturePreview(HttpListenerRequest req, object? expectedPreview = null,
-            int? expectedFrame = null)
+            int? expectedFrame = null, string? expectedTimelineId = null)
         {
             try
             {
@@ -39,6 +50,11 @@ namespace YMM4McpPlugin
                 {
                     try
                     {
+                        if (expectedTimelineId != null && GetPreviewTimelineId() != expectedTimelineId)
+                        {
+                            err = "撮影前にプレビューのタイムラインが切り替わりました";
+                            return;
+                        }
                         if (expectedFrame is int requested)
                         {
                             var activePreview = GetPreviewViewModel();
@@ -110,6 +126,11 @@ namespace YMM4McpPlugin
 
                         using var ms = new MemoryStream();
                         cropped.Save(ms, ImageFormat.Png);
+                        if (expectedTimelineId != null && GetPreviewTimelineId() != expectedTimelineId)
+                        {
+                            err = "撮影中にプレビューのタイムラインが切り替わりました";
+                            return;
+                        }
                         b64 = Convert.ToBase64String(ms.ToArray());
                         captureW = cropW; captureH = cropH;
                     }
@@ -119,7 +140,8 @@ namespace YMM4McpPlugin
                 if (err != null) return new { success = false, error = err };
                 if (expectedFrame is int verifiedFrame)
                     return new { success = true, format = "png", width = captureW, height = captureH,
-                        element = "PreviewView(GDI)", image = b64, currentFrame = verifiedFrame };
+                        element = "PreviewView(GDI)", image = b64, currentFrame = verifiedFrame,
+                        preview_timeline_id = expectedTimelineId };
                 return (object)new { success = true, format = "png", width = captureW, height = captureH, element = "PreviewView(GDI)", image = b64 };
             }
             catch (Exception ex) { return new { success = false, error = ex.Message }; }
@@ -133,22 +155,30 @@ namespace YMM4McpPlugin
                 var body = await ReadBody(req);
                 int frame = GetInt(body, "frame", 0);
                 bool verifyFrame = GetBool(body, "verify_frame", false);
+                string? expectedTimelineId = body.ContainsKey("expected_preview_timeline_id")
+                    ? GetStr(body, "expected_preview_timeline_id", "") : null;
+                if (expectedTimelineId != null && !Guid.TryParseExact(expectedTimelineId, "N", out _))
+                    throw new ArgumentException("expected_preview_timeline_id must be a preview timeline identifier");
 
-                // PreviewViewModel.SeekAsync(Int32) を呼ぶ
-                var preview = Application.Current.Dispatcher.Invoke(() => GetPreviewViewModel());
-                if (preview == null) return new { success = false, error = "PreviewViewModel not found" };
-
-                try
+                return await RunOnUi<object>(async () =>
                 {
-                    await InvokeAsyncMethod(preview, "SeekAsync", frame);
-                }
-                catch (Exception ex)
-                {
-                    return (object)new { success = false, error = $"SeekAsync failed: {ex.Message}" };
-                }
-
-                await Task.Delay(300);
-                return CapturePreview(req, preview, verifyFrame ? frame : null);
+                    var preview = GetPreviewViewModel();
+                    if (preview == null) return new { success = false, error = "PreviewViewModel not found" };
+                    if (expectedTimelineId != null && GetPreviewTimelineId() != expectedTimelineId)
+                        return Failure("PREVIEW_TIMELINE_CHANGED", "シーク前にプレビューのタイムラインが切り替わりました");
+                    try
+                    {
+                        // Validate and start seeking in the same dispatcher callback.
+                        await InvokeAsyncMethod(preview, "SeekAsync", frame);
+                    }
+                    catch (Exception ex)
+                    {
+                        return new { success = false, error = $"SeekAsync failed: {ex.Message}" };
+                    }
+                    await Task.Delay(300);
+                    return CapturePreview(req, preview, verifyFrame || expectedTimelineId != null ? frame : null,
+                        expectedTimelineId);
+                });
             }
             catch (Exception ex) { if (ex is ArgumentException or JsonException) throw; return (object)new { success = false, error = ex.Message }; }
         }
@@ -173,7 +203,8 @@ namespace YMM4McpPlugin
                     object? totalFrames = GetPropValue(preview, "TotalFrames")
                                       ?? GetPropValue(preview, "Duration");
 
-                    return (object)new { success = true, currentFrame = frame, totalFrames };
+                    return (object)new { success = true, currentFrame = frame, totalFrames,
+                        preview_timeline_id = GetPreviewTimelineId() };
                 });
             }
             catch (Exception ex) { return new { success = false, error = ex.Message }; }

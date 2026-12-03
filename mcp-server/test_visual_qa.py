@@ -90,6 +90,57 @@ class VisualQaTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(result["restored_position"])
         self.assertEqual(result["sample_count"], 1)
 
+    async def test_timeline_switch_never_seeks_or_restores_the_other_timeline(self):
+        original = "a" * 32
+        active = original
+        positions = {original: 8, "b" * 32: 90}
+
+        async def seek(_path, body, **_kwargs):
+            nonlocal active
+            expected = body.get("expected_preview_timeline_id")
+            if expected is not None and expected != active:
+                return {"success": False, "error_code": "PREVIEW_TIMELINE_CHANGED"}
+            positions[active] = body["frame"]
+            response = {"success": True, "currentFrame": body["frame"],
+                        "preview_timeline_id": active, "image": png("white")}
+            active = "b" * 32
+            return response
+
+        with patch.object(server, "ymm4_get", AsyncMock(return_value={
+                "success": True, "currentFrame": 8, "preview_timeline_id": original})), \
+             patch.object(server, "ymm4_post", AsyncMock(side_effect=seek)) as post:
+            result = await server.dispatch({"action": "visual_qa", "end_frame": 30})
+        self.assertFalse(result["success"])
+        self.assertFalse(result["restored_position"])
+        self.assertEqual(result["sample_count"], 1)
+        self.assertEqual(positions["b" * 32], 90)
+        self.assertEqual([call.args[1]["expected_preview_timeline_id"] for call in post.await_args_list],
+                         [original, original, original])
+
+    async def test_guarded_capture_must_confirm_the_requested_timeline(self):
+        original = "a" * 32
+        for identity in ({}, {"preview_timeline_id": "b" * 32}):
+            with self.subTest(identity=identity), patch.object(
+                    server, "ymm4_get", AsyncMock(return_value={
+                        "success": True, "currentFrame": 8, "preview_timeline_id": original})), \
+                 patch.object(server, "ymm4_post", AsyncMock(side_effect=[
+                     {"success": True, "currentFrame": 0, "image": png("white"), **identity},
+                     {"success": True, "currentFrame": 8, "preview_timeline_id": original},
+                 ])):
+                result = await server.dispatch({"action": "visual_qa", "end_frame": 0})
+            self.assertFalse(result["success"])
+            self.assertEqual(result["sample_count"], 0)
+            self.assertTrue(result["restored_position"])
+
+    async def test_unavailable_preview_timeline_blocks_seeking(self):
+        for identity in (None, "", "invalid"):
+            with self.subTest(identity=identity), patch.object(server, "ymm4_get", AsyncMock(
+                    return_value={"success": True, "currentFrame": 8, "preview_timeline_id": identity})), \
+                 patch.object(server, "ymm4_post", new_callable=AsyncMock) as post:
+                result = await server.dispatch({"action": "visual_qa", "end_frame": 0})
+            self.assertFalse(result["success"])
+            post.assert_not_awaited()
+
     async def test_legacy_receipts_are_checked_by_reading_the_playhead(self):
         for sampled in (0, 1):
             with self.subTest(sampled=sampled), patch.object(server, "ymm4_get", AsyncMock(
