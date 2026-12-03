@@ -1565,9 +1565,17 @@ async def dispatch(args: dict) -> Any:
             if snapshot.get("outcome_unknown", False) is not False:
                 return {"success": False, "passed": False,
                         "error_code": "ITEMS_UNAVAILABLE", "details": snapshot}
+            timeline_id = snapshot.get("timeline_id")
+            if "timeline_id" in snapshot and not editing.valid_live_timeline_id(timeline_id):
+                return {"success": False, "passed": False,
+                        "error_code": "QA_TIMELINE_ID_UNAVAILABLE" if action == "qa_gate"
+                                      else "TIMELINE_ID_UNAVAILABLE",
+                        "error": "検査対象のタイムラインを確認できません"}
             qa = validate_timeline(snapshot.get("items"), args.get("expected"), args.get("duration"),
                                    args.get("include_gaps", True), args.get("subtitle_layers"),
                                    args.get("subtitle_timing_tolerance_frames", 0))
+            if timeline_id is not None:
+                qa["timeline_id"] = timeline_id
             if action == "validate":
                 return qa
             checks, criteria = {}, {}

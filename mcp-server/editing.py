@@ -2,10 +2,16 @@
 import hashlib
 import json
 import math
+import re
 from collections import Counter
 
 MAX_FRAME = 2_147_483_647
 MAX_QA_ISSUES = 1000
+_LIVE_TIMELINE_ID = re.compile(r"timeline:[0-9a-f]{32}")
+
+
+def valid_live_timeline_id(value):
+    return isinstance(value, str) and _LIVE_TIMELINE_ID.fullmatch(value) is not None
 
 
 def _bounded_qa_issues(issues):
@@ -401,7 +407,8 @@ def evaluate_qa_gate(current, history=None, *, max_repairs=3, repeat_limit=2,
     """Decide whether to accept, repair, or stop after a read-only timeline QA run.
 
     History contains prior validate results in chronological order. Each result must
-    have been produced with the same validation options as the current result.
+    have been produced with the same validation options and live timeline as
+    the current result, if the host provides a timeline identifier.
     Counters are supplied by the caller; this function never edits or rolls back.
     """
     if history is None:
@@ -424,6 +431,8 @@ def evaluate_qa_gate(current, history=None, *, max_repairs=3, repeat_limit=2,
     def check_report(report):
         if not qa_result_confirmed(report) or not isinstance(report.get("passed"), bool):
             raise ValueError("qa_history and current must contain successful validate reports")
+        if "timeline_id" in report and not valid_live_timeline_id(report["timeline_id"]):
+            raise ValueError("validate reports require a valid live timeline identifier when supplied")
         score = finite_number(report.get("score"), "score")
         if not 0 <= score <= 100 or not isinstance(report.get("issues"), list) or len(report["issues"]) > 1000:
             raise ValueError("validate reports require a 0..100 score and at most 1000 issues")
@@ -480,6 +489,8 @@ def evaluate_qa_gate(current, history=None, *, max_repairs=3, repeat_limit=2,
     if not isinstance(current.get("criteria_hash"), str) or not current["criteria_hash"].strip() or any(
             report.get("criteria_hash") != current["criteria_hash"] for report in history):
         raise ValueError("qa_history must use the same validation criteria as current QA")
+    if any(report.get("timeline_id") != current.get("timeline_id") for report in history):
+        raise ValueError("qa_history must come from the same live timeline as current QA")
 
     def signature(report):
         # Compare complete issue evidence, not a hand-picked list of fields.

@@ -446,6 +446,8 @@ expected=[
 
 各 `validate` 結果の `criteria_hash` は期待アイテム・尺・空白・字幕レイヤー・字幕タイミング許容値の検査条件を表します。`qa_gate` は現在と履歴の条件が異なる場合、品質の変化を誤判定しないよう入力エラーを返します。同じ問題に含まれるアイテムIDの並び順だけが変わっても、停止判定では同一の問題として扱います。
 
+YMM4がタイムラインIDを返す場合、`validate` の結果と `qa_gate` の `qa` に `timeline_id` が含まれます。`qa_history` には同じタイムラインの結果だけを渡してください。プロジェクトの再読み込みなどでIDが変わった場合は、履歴を空にして新しい検査を開始してください。
+
 `qa_gate` に `visual_check={"end_frame":90,"step_frames":30,"black_as_error":true}`、`audio_check={"path":"C:/audio.wav"}`、`export_check={"path":"C:/done.mp4","require_audio":true}` を渡すと、現在の構造検査に映像・音声・完成MP4の検査を加えて合否と修正停止条件を判定します。複数指定もできます。各結果は `qa.checks` に含まれ、`qa.issues` には検査元 `source` が付きます。取得失敗時は `QA_CHECK_FAILED` となり、合格扱いにしません。履歴の `criteria_hash` には検査設定も含まれるため、同じ設定の `qa` を次の `qa_history` に渡してください。映像は指定したサンプル位置、音声は指定した WAV ファイルに限る検査です。
 
 `qa_gate` に `scene_check={"scene_ranges":[{"id":"intro","start_frame":0,"end_frame":300}],"require_visual":true,"require_audio":true,"max_visual_gap_frames":0,"max_audio_gap_frames":30}` を渡すと、指定シーン内の映像・音声素材の配置を別々に検査します。先頭・末尾・内部の空白のうち許容値を超える区間を `SCENE_VISUAL_GAP` / `SCENE_AUDIO_GAP` として報告します。音声の存在で映像不足を隠しません。意図した無音シーンでは `require_audio=false` を指定します。これは素材の区間だけの検査で、不透明度・音量・実際の映像/音声・VideoItem内の音声は判定しません。既定は両方必須・空白許容0です。

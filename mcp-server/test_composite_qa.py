@@ -95,6 +95,48 @@ class CompositeQaTests(unittest.IsolatedAsyncioTestCase):
             else:
                 self.assertEqual(result["decision"], "pass")
 
+    async def test_qa_history_does_not_follow_a_different_timeline_with_identical_items(self):
+        items = [{"item_id": "same-item", "frame": 0, "layer": 0, "length": 10}]
+        original = {"items": items, "count": 1, "timeline_id": "timeline:" + "a" * 32}
+        switched = {**original, "timeline_id": "timeline:" + "b" * 32}
+        args = {"action": "qa_gate", "duration": 5}
+        with patch.object(server, "ymm4_get", AsyncMock(side_effect=[original, switched])):
+            first = await server.dispatch(args)
+            self.assertEqual(first["decision"], "repair")
+            with self.assertRaisesRegex(ValueError, "same live timeline"):
+                await server.dispatch({**args, "qa_history": [first["qa"]]})
+
+    async def test_validation_and_gate_keep_history_on_the_same_live_timeline(self):
+        current = {"items": [], "count": 0, "timeline_id": "timeline:" + "a" * 32}
+        with patch.object(server, "ymm4_get", AsyncMock(return_value=current)):
+            report = await server.dispatch({"action": "validate"})
+            self.assertEqual(report["timeline_id"], current["timeline_id"])
+            result = await server.dispatch({"action": "qa_gate", "qa_history": [report]})
+        self.assertEqual(result["decision"], "pass")
+        self.assertEqual(result["qa"]["timeline_id"], current["timeline_id"])
+        self.assertEqual(result["score_delta"], 0)
+
+    async def test_qa_history_cannot_mix_identified_and_legacy_inventory(self):
+        legacy = {"items": [], "count": 0}
+        identified = {**legacy, "timeline_id": "timeline:" + "a" * 32}
+        for previous, current in ((legacy, identified), (identified, legacy)):
+            with self.subTest(previous=previous, current=current), patch.object(
+                    server, "ymm4_get", AsyncMock(side_effect=[previous, current])):
+                report = await server.dispatch({"action": "validate"})
+                with self.assertRaisesRegex(ValueError, "same live timeline"):
+                    await server.dispatch({"action": "qa_gate", "qa_history": [report]})
+
+    async def test_unavailable_timeline_identity_does_not_produce_a_qa_report(self):
+        for action in ("validate", "qa_gate"):
+            for identity in (None, "", True, "timeline:short"):
+                with self.subTest(action=action, identity=identity), patch.object(
+                        server, "ymm4_get", AsyncMock(return_value={
+                            "items": [], "count": 0, "timeline_id": identity})):
+                    result = await server.dispatch({"action": action})
+                self.assertFalse(result["passed"])
+                self.assertIn("TIMELINE_ID_UNAVAILABLE", result["error_code"])
+                self.assertNotIn("decision", result)
+
     async def test_export_qa_failure_blocks_final_gate(self):
         async def get(path):
             if path == "/items":
