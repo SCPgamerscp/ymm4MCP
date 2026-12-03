@@ -558,7 +558,12 @@ def diff_plan(plan, current_items=None, bindings=None, character_names=None):
                     and current["item_id"] not in reserved]
     by_frame = {}
     by_length = {}
+    unidentified_media = {}
     for current, fingerprint in fingerprints:
+        kind, layer = fingerprint[:2]
+        if (kind in {"video", "audio", "image"} and type(layer) is int
+                and not is_absolute_media_path(fingerprint[2])):
+            unidentified_media.setdefault((kind, layer), []).append(current)
         frame = current.get("frame")
         if type(frame) is int:
             by_frame.setdefault(frame, []).append((current, fingerprint))
@@ -663,6 +668,22 @@ def diff_plan(plan, current_items=None, bindings=None, character_names=None):
                                  "message": "同じ内容の既存アイテムの配置が計画と異なります"})
             ops.append({**item, "op": "keep", "item_id": match["item_id"],
                         "revision": match.get("revision"), "reason": "content"})
+            continue
+        # An item at a compatible placement may already be the requested
+        # clip when the host reports only a label or omits the source path.
+        uncertain = [
+            current["item_id"]
+            for current in unidentified_media.get((item["kind"], item["layer"]), ())
+            if not any(type(current.get(field)) is int
+                       and current[field] >= (1 if field == "length" else 0)
+                       for field in _placement_mismatches(item, current))
+        ]
+        if uncertain:
+            warnings.append({"code": "CONTENT_STATE_CONFLICT", "severity": "error",
+                             "reason": "MEDIA_SOURCE_UNAVAILABLE", "id": item["id"],
+                             "candidate_count": len(uncertain),
+                             "candidate_item_ids": uncertain[:20],
+                             "message": "配置が一致する既存アイテムの素材パスを確認できません"})
             continue
         ops.append({**item, "op": "add", "payload": add_payload(item), "reason": "missing"})
 

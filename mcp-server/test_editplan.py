@@ -322,6 +322,25 @@ class DiffAndReplayTests(unittest.TestCase):
         self.assertNotEqual(editplan.current_fingerprint(item),
                             editplan.current_fingerprint({**item, "source_path": "/tmp/media/clip.mp4"}))
 
+    def test_unidentified_media_does_not_block_distinct_placement_or_source(self):
+        parsed = editplan.parse_plan(one_video_plan())
+        for host in (video_item(source_path=None, layer=2),
+                     video_item(source_path=None, frame=20),
+                     video_item(source_path=None, length=20),
+                     video_item(source_path="C:/Other/play.mp4")):
+            with self.subTest(host=host):
+                preview = editplan.diff_plan(parsed, [host])
+                self.assertTrue(preview["passed"], preview)
+                self.assertEqual(preview["added"], 1)
+
+    def test_verified_media_is_reused_when_another_source_is_unavailable(self):
+        parsed = editplan.parse_plan(one_video_plan())
+        current = [video_item("native:unknown", source_path=None), video_item()]
+        preview = editplan.diff_plan(parsed, current)
+        self.assertTrue(preview["passed"], preview)
+        self.assertEqual(preview["added"], 0)
+        self.assertEqual(preview["ops"][0]["item_id"], "native:clip")
+
     def test_repeated_media_is_reused_only_if_explicit_location_selects_one_item(self):
         parsed = editplan.parse_plan(one_video_plan())
         existing = video_item()
@@ -614,6 +633,25 @@ class EditPlanDispatchTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(result["error_code"], "EDIT_STATE_CONFLICT")
             self.assertEqual(result["conflicts"][0]["candidate_item_ids"],
                              ["native:clip", "native:duplicate"])
+
+    async def test_missing_media_source_prevents_duplicate_writes(self):
+        current = [video_item(source_path=None, text="PLAY.MP4")]
+        get, post = self._patches(current, [], {"success": True})
+        with get, post as posted:
+            for action in ("plan_edit", "apply_edit", "reconcile_edit"):
+                with self.subTest(action=action):
+                    result = await server.dispatch({"action": action, **one_video_plan()})
+                    if action == "plan_edit":
+                        self.assertFalse(result["passed"], result)
+                        self.assertEqual(result["added"], 0)
+                        conflicts = [warning for warning in result["warnings"]
+                                     if warning["code"] == "CONTENT_STATE_CONFLICT"]
+                    else:
+                        self.assertEqual(result["error_code"], "EDIT_STATE_CONFLICT", result)
+                        conflicts = result["conflicts"]
+                    self.assertEqual(conflicts[0]["reason"], "MEDIA_SOURCE_UNAVAILABLE")
+                    self.assertEqual(conflicts[0]["candidate_item_ids"], ["native:clip"])
+            posted.assert_not_awaited()
 
     async def test_apply_and_reconcile_preserve_a_later_items_saved_binding(self):
         request = one_text_plan()
