@@ -16,9 +16,46 @@ TEMPLATE_FOUND = {"success": True, "exists": True, "path": ARGS["template_path"]
 DESTINATION_AVAILABLE = {"success": True, "exists": False, "path": ARGS["path"]}
 OPENED = {"success": True, "action": "open", "path": r"c:\PROJECTS\template.ymmp"}
 SAVED = {"success": True, "action": "save-as", "path": r"c:\PROJECTS\new.ymmp"}
+VIDEO_SETTINGS = {"fps": 60, "width": 1920, "height": 1080}
 
 
 class TemplateProjectTests(unittest.IsolatedAsyncioTestCase):
+    async def test_saved_video_settings_match_the_opened_template(self):
+        source = {"success": True, "isSaved": True, "projectPath": ARGS["template_path"],
+                  **VIDEO_SETTINGS}
+        saved = {"success": True, "isSaved": True, "projectPath": ARGS["path"], **VIDEO_SETTINGS}
+        written = {"success": True, "exists": True, "bytes": 123, "path": ARGS["path"]}
+        for final, mismatches in (
+                (saved, []),
+                ({**saved, "fps": 30}, ["fps"]),
+                ({**saved, "width": 1280, "height": 720}, ["width", "height"]),
+                ({**saved, "fps": 60.0}, ["fps"]),
+                ({**saved, "height": None}, ["height"])):
+            with (self.subTest(final=final),
+                  patch.object(server, "ymm4_get", AsyncMock(side_effect=[
+                      TEMPLATE_FOUND, DESTINATION_AVAILABLE, SAVED_PROJECT, CAPABILITIES,
+                      source, saved, written, saved, written, final])),
+                  patch.object(server, "ymm4_post", AsyncMock(side_effect=[OPENED, SAVED])) as post):
+                result = await server.dispatch(ARGS)
+                self.assertEqual(post.await_count, 2)
+                if mismatches:
+                    self.assertEqual(result["error_code"], "TEMPLATE_VERIFY_FAILED")
+                    self.assertEqual(result["mismatched_fields"], mismatches)
+                    self.assertTrue(result["outcome_unknown"])
+                else:
+                    self.assertEqual(result["verified_video_settings"], VIDEO_SETTINGS)
+                    self.assertTrue(result["verified"])
+
+    async def test_invalid_video_settings_stop_before_saving_the_template(self):
+        source = {"success": True, "isSaved": True, "projectPath": ARGS["template_path"], "fps": True}
+        with (patch.object(server, "ymm4_get", AsyncMock(side_effect=[
+                  TEMPLATE_FOUND, DESTINATION_AVAILABLE, SAVED_PROJECT, CAPABILITIES, source])),
+              patch.object(server, "ymm4_post", AsyncMock(side_effect=[OPENED, SAVED])) as post):
+            result = await server.dispatch(ARGS)
+        self.assertEqual(result["error_code"], "TEMPLATE_SOURCE_SETTINGS_UNVERIFIED")
+        self.assertEqual(result["field"], "fps")
+        self.assertEqual(post.await_count, 1)
+
     async def test_dry_run_only_reads_host_state(self):
         with patch.object(server, "ymm4_get", AsyncMock(side_effect=[
                 TEMPLATE_FOUND, DESTINATION_AVAILABLE,

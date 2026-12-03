@@ -584,7 +584,7 @@ def _template_project_is_saved(state: object, path: str | None = None) -> bool:
              _same_project_path(path, state["projectPath"])))
 
 
-async def _verify_template_destination_project(destination: str) -> dict | None:
+async def _verify_template_destination_project(destination: str, video_settings: dict) -> dict | None:
     try:
         verified = await ymm4_get("/project")
     except Exception as exc:
@@ -593,6 +593,13 @@ async def _verify_template_destination_project(destination: str) -> dict | None:
     if not _template_project_is_saved(verified, destination):
         return {"success": False, "error_code": "TEMPLATE_VERIFY_FAILED", "outcome_unknown": True,
                 "details": verified, "destination_path": destination}
+    mismatches = [field for field, expected in video_settings.items()
+                  if type(verified.get(field)) is not int or verified[field] != expected]
+    if mismatches:
+        return {"success": False, "error_code": "TEMPLATE_VERIFY_FAILED", "outcome_unknown": True,
+                "check": "video_settings", "mismatched_fields": mismatches,
+                "expected_video_settings": video_settings, "details": verified,
+                "destination_path": destination}
     return None
 
 
@@ -666,6 +673,15 @@ async def create_from_template(args: dict) -> dict:
     else:
         return {"success": False, "error_code": "TEMPLATE_OPEN_NOT_VERIFIED",
                 "outcome_unknown": True, "details": opened_state, "opened_template_path": template}
+    video_settings = {}
+    for field, maximum in (("fps", 240), ("width", 16384), ("height", 16384)):
+        value = opened_state.get(field)
+        if value is None:
+            continue
+        if type(value) is not int or not 1 <= value <= maximum:
+            return {"success": False, "error_code": "TEMPLATE_SOURCE_SETTINGS_UNVERIFIED",
+                    "field": field, "details": opened_state, "opened_template_path": template}
+        video_settings[field] = value
     try:
         saved = await ymm4_post("/project/save-template-as", {
             "path": destination, "expected_template_path": template})
@@ -686,7 +702,7 @@ async def create_from_template(args: dict) -> dict:
     # and the file can disappear or change during the project query.
     prior_file_state = None
     for _ in range(2):
-        failed = await _verify_template_destination_project(destination)
+        failed = await _verify_template_destination_project(destination, video_settings)
         if failed is not None:
             return failed
         try:
@@ -706,11 +722,12 @@ async def create_from_template(args: dict) -> dict:
             return {"success": False, "error_code": "TEMPLATE_VERIFY_FAILED", "outcome_unknown": True,
                     "check": "destination_file", "details": written, "destination_path": destination}
         prior_file_state = file_state
-    failed = await _verify_template_destination_project(destination)
+    failed = await _verify_template_destination_project(destination, video_settings)
     if failed is not None:
         return failed
     return {"success": True, "dry_run": False, "template_path": template,
-            "destination_path": destination, "verified": True}
+            "destination_path": destination, "verified": True,
+            "verified_video_settings": video_settings}
 
 
 async def run_bgm_ducking(args: dict) -> dict:

@@ -254,6 +254,8 @@ action="control", sub_action="save_as", path="C:/proj/b.ymmp", overwrite=True
 
 テンプレートを開いた直後にパスと保存状態を確認できなければ、別名保存は実行せず `TEMPLATE_OPEN_NOT_VERIFIED` を返します。
 
+テンプレートから取得できた解像度とFPSは、別名保存したプロジェクトの設定と照合します。成功応答の `verified_video_settings` には実際に照合できた項目が入ります。報告されていた設定の欠落や変化を検出した場合は `TEMPLATE_VERIFY_FAILED` を返します。
+
 #### 宣言的EditPlan（dry-run / 差分適用 / シーン単位transaction）
 
 `check_project_settings=true` を指定すると、計画の FPS（および指定した幅・高さ）を現在開いている YMM4 プロジェクトと照合します。`plan_edit` は差異を `PROJECT_SETTINGS_MISMATCH` として表示し、`apply_edit` はアイテム追加前に停止します。設定を取得できない場合も停止します。
