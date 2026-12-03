@@ -151,6 +151,14 @@ When either surrounding `/api/project` response supplies `timeline_id`,
 both project responses and the inventory must identify the same active
 timeline. This detects timeline switches within a single saved project.
 
+The surrounding project reads must also agree on the reported `fps`, `width`,
+and `height`. Capture records available values in
+`project_video_settings_captured`. Verification compares those values again
+and reports the checked fields in `project_video_settings_checked`. Settings
+that change or disappear fail with `RIPPLE_PROJECT_SETTINGS_CHANGED` even if
+all item positions match. Invalid values fail with
+`RIPPLE_PROJECT_SETTINGS_UNAVAILABLE`.
+
 This is **not** a project-instance lock. Reopening the same path, switching
 away and back between individual reads, or changing the underlying file
 without changing its path cannot be ruled out by these HTTP calls. Host-side

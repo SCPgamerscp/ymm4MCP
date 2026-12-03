@@ -54,6 +54,53 @@ class RippleEvidenceDispatchTests(unittest.IsolatedAsyncioTestCase):
                                        "before_snapshot": AFTER})
             get.assert_not_awaited()
 
+    async def test_capture_rejects_inconsistent_project_video_settings(self):
+        project = {**PROJECT, "fps": 60, "width": 1920, "height": 1080}
+        for other, code in (({**project, "fps": 30}, "RIPPLE_PROJECT_SETTINGS_CHANGED"),
+                            ({**project, "fps": 60.0}, "RIPPLE_PROJECT_SETTINGS_UNAVAILABLE"),
+                            ({**project, "width": None}, "RIPPLE_PROJECT_SETTINGS_CHANGED")):
+            with (self.subTest(other=other),
+                  patch.object(server, "ymm4_get", AsyncMock(side_effect=[project, BEFORE, other])),
+                  patch.object(server, "ymm4_post", new_callable=AsyncMock) as post):
+                result = await server.dispatch(self.plan_args())
+                self.assertFalse(result["success"])
+                self.assertEqual(result["error_code"], code)
+                self.assertNotIn("plan_id", result)
+                post.assert_not_awaited()
+
+    async def test_captured_plan_checks_settings_even_when_item_geometry_matches(self):
+        settings = {"fps": 60, "width": 1920, "height": 1080}
+        project = {**PROJECT, **settings}
+        for other, mismatches in ((project, []),
+                                  ({**project, "fps": 30}, ["fps"]),
+                                  ({**project, "width": None, "height": 720}, ["width", "height"])):
+            with (self.subTest(other=other),
+                  patch.object(server, "ymm4_get", AsyncMock(side_effect=[
+                      project, BEFORE, project, other, AFTER, other])),
+                  patch.object(server, "ymm4_post", new_callable=AsyncMock) as post):
+                plan = await server.dispatch(self.plan_args())
+                self.assertTrue(plan["success"])
+                result = await server.dispatch({"action": "verify_ripple_delete", "plan_id": plan["plan_id"]})
+                if mismatches:
+                    self.assertFalse(result["passed"])
+                    self.assertEqual(result["error_code"], "RIPPLE_PROJECT_SETTINGS_CHANGED")
+                    self.assertEqual(result["mismatched_fields"], mismatches)
+                else:
+                    self.assertTrue(result["passed"])
+                    self.assertEqual(result["project_video_settings_checked"], settings)
+                post.assert_not_awaited()
+
+    async def test_settings_change_during_readback_cannot_certify_the_plan(self):
+        project = {**PROJECT, "fps": 60}
+        with (patch.object(server, "ymm4_get", AsyncMock(side_effect=[
+                  project, BEFORE, project, {**project, "fps": 30}, AFTER, project])),
+              patch.object(server, "ymm4_post", new_callable=AsyncMock) as post):
+            plan = await server.dispatch(self.plan_args())
+            result = await server.dispatch({"action": "verify_ripple_delete", "plan_id": plan["plan_id"]})
+        self.assertFalse(result["passed"])
+        self.assertEqual(result["error_code"], "RIPPLE_PROJECT_SETTINGS_CHANGED")
+        post.assert_not_awaited()
+
     async def test_unknown_plan_id_does_not_read_host(self):
         with patch.object(server, "ymm4_get", new_callable=AsyncMock) as get:
             result = await server.dispatch(

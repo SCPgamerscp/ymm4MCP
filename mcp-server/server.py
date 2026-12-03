@@ -35,7 +35,7 @@ from editing import MAX_FRAME, integer, plan_script, validate_timeline, evaluate
 from item_verification import validate_expected_items, verify_items
 from ripple_planning import plan_ripple_delete
 from ripple_verification import verify_ripple_result
-from ripple_evidence import RippleEvidenceStore, project_identity, snapshot_timeline_error
+from ripple_evidence import RippleEvidenceStore, project_identity, snapshot_project_error
 from jobs import job_id_ok, is_absolute_media_path, validate_export_request, validate_project_path
 import editplan
 import ducking
@@ -1068,10 +1068,10 @@ async def dispatch(args: dict) -> Any:
             if before_identity != after_identity:
                 return {**plan, "success": False, "executable": False,
                         "error_code": "RIPPLE_PROJECT_CHANGED"}
-            timeline_error = snapshot_timeline_error(project_before, snapshot, project_after)
-            if timeline_error is not None:
+            project_error = snapshot_project_error(project_before, snapshot, project_after)
+            if project_error is not None:
                 return {**plan, "success": False, "executable": False,
-                        "error_code": timeline_error}
+                        "error_code": project_error}
             try:
                 evidence = _ripple_evidence.capture(
                     snapshot, project_info=project_after, start_frame=start,
@@ -1115,10 +1115,10 @@ async def dispatch(args: dict) -> Any:
                 if before_identity != after_identity:
                     return {"success": False, "passed": False,
                             "error_code": "RIPPLE_PROJECT_CHANGED"}
-                timeline_error = snapshot_timeline_error(project_before, after, project_after)
-                if timeline_error is not None:
+                project_error = snapshot_project_error(project_before, after, project_after)
+                if project_error is not None:
                     return {"success": False, "passed": False,
-                            "error_code": timeline_error}
+                            "error_code": project_error}
                 return _ripple_evidence.verify(record, after, project_info=project_after)
             # Legacy caller-provided inventory remains available but cannot
             # establish the provenance of the before state.

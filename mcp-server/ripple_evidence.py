@@ -22,6 +22,7 @@ class RippleEvidence:
     parameters_json: bytes
     sha256: str
     project_path: str
+    video_settings: tuple[tuple[str, int], ...]
 
 
 def project_identity(project):
@@ -67,8 +68,27 @@ def project_identity(project):
     raise ValueError("An absolute saved project path is required")
 
 
-def snapshot_timeline_error(project_before, snapshot, project_after):
-    """Compare the inventory with both project observations when supported."""
+def _project_video_settings(project):
+    settings = {}
+    for field, maximum in (("fps", 240), ("width", 16384), ("height", 16384)):
+        value = project.get(field)
+        if value is None:
+            continue
+        if type(value) is not int or not 1 <= value <= maximum:
+            raise ValueError(f"Invalid project {field}")
+        settings[field] = value
+    return settings
+
+
+def snapshot_project_error(project_before, snapshot, project_after):
+    """Compare the project observations surrounding the inventory read."""
+    try:
+        before_settings = _project_video_settings(project_before)
+        after_settings = _project_video_settings(project_after)
+    except ValueError:
+        return "RIPPLE_PROJECT_SETTINGS_UNAVAILABLE"
+    if before_settings != after_settings:
+        return "RIPPLE_PROJECT_SETTINGS_CHANGED"
     if "timeline_id" not in project_before and "timeline_id" not in project_after:
         return None
     if not isinstance(snapshot, dict):
@@ -109,6 +129,7 @@ class RippleEvidenceStore:
         immutable JSON bytes, never a reference to a mutable caller dictionary.
         """
         identity = project_identity(project_info)
+        video_settings = tuple(_project_video_settings(project_info).items())
         if _inventory(before) is None:
             raise ValueError("complete host inventory with count/items is required")
         timeline_id = snapshot_timeline_id(before)
@@ -129,10 +150,11 @@ class RippleEvidenceStore:
         token = secrets.token_urlsafe(24)
         digest = hashlib.sha256(before_json).hexdigest()
         self._records[token] = RippleEvidence(self._clock(), before_json,
-                                               parameters_json, digest, identity)
+                                               parameters_json, digest, identity, video_settings)
         return {"plan_id": token, "before_sha256": digest,
                 "project_identity_checked": True,
                 "timeline_identity_captured": timeline_id is not None,
+                "project_video_settings_captured": dict(video_settings),
                 "evidence_source": "server_captured_host_inventory",
                 "evidence_expires_in_seconds": self.TTL_SECONDS}
 
@@ -154,11 +176,23 @@ class RippleEvidenceStore:
         if identity != record.project_path:
             return {"success": False, "passed": False,
                     "error_code": "RIPPLE_PROJECT_CHANGED"}
+        try:
+            observed_settings = _project_video_settings(project_info)
+        except ValueError:
+            return {"success": False, "passed": False,
+                    "error_code": "RIPPLE_PROJECT_SETTINGS_UNAVAILABLE"}
+        changed_settings = [field for field, expected in record.video_settings
+                            if observed_settings.get(field) != expected]
+        if changed_settings:
+            return {"success": False, "passed": False,
+                    "error_code": "RIPPLE_PROJECT_SETTINGS_CHANGED",
+                    "mismatched_fields": changed_settings}
         before = json.loads(record.before_json)
         params = json.loads(record.parameters_json)
         result = verify_ripple_result(before, after, **params)
         result["evidence_source"] = "server_captured_host_inventory"
         result["project_identity_checked"] = True
+        result["project_video_settings_checked"] = dict(record.video_settings)
         result["before_sha256"] = record.sha256
         result["atomicity_verified"] = False
         return result
