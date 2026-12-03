@@ -404,7 +404,7 @@ YMM4内部の Animation API をリフレクションで叩くため、対象バ�
 
 `action="set_expression"` は `item_id`、`expression`（例: `angry`）、`expression_map={"angry":"C:/faces/angry.png"}` を受け取ります。現在の FaceItem と revision を確認し、表情名を明示した `FacePath` に変換します。既定の `dry_run=true` では編集しません。`dry_run=false` と `expected_revision` を指定すると、競合を検出して一つの顔アイテムを変更します。適用には `FacePath` の読戻しに対応したプラグインが必要です。適用後の項目・revision・表情パスを確認できた場合に `verified: true` を返します。書き込み後に読戻しを確認できない場合は `EXPRESSION_OUTCOME_UNKNOWN` を返します。表情素材の対応表はプロジェクトごとに指定してください。
 
-表情プレビューに `timeline_id` があれば、適用時に `expected_timeline_id` として渡せます。タイムラインが切り替わっていたり、現在のタイムラインを特定できなかったりする場合は、アイテムのIDとrevisionが同じでも表情の更新を停止します。
+表情の適用には編集中のタイムラインの `timeline_id` が必要です。プレビューで返ったIDを適用時に `expected_timeline_id` として渡すと、タイムラインが切り替わっていた場合に更新を停止します。IDを返さない旧プラグインでもプレビューは可能です。
 
 `edit_item/property` は設定後に同じプロパティを読み直し、要求値と一致したときだけ `verified: true` を返します。YMM4側で値が丸められた、または拒否された場合は `PROPERTY_VERIFY_FAILED` と実際の値を返します。setterの例外や読み取り失敗は `outcome_unknown: true` です。失敗後は再送前に `items` で現在状態を確認してください。
 

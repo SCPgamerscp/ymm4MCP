@@ -9,11 +9,13 @@ import server
 
 ARGS = {"action": "set_expression", "item_id": "native:face", "expression": "angry",
         "expression_map": {"angry": "C:/faces/angry.png"}}
-ITEMS = {"success": True, "items": [{"item_id": "native:face", "type": "FaceItem",
+TIMELINE = "timeline:" + "a" * 32
+ITEMS = {"success": True, "timeline_id": TIMELINE, "items": [{"item_id": "native:face", "type": "FaceItem",
                                      "revision": "r1"}]}
+LEGACY_ITEMS = {key: value for key, value in ITEMS.items() if key != "timeline_id"}
 VERIFIED = {"success": True, "item_id": "native:face", "changed": True, "revision": "r2",
             "face_path": "C:/faces/angry.png", "results": ["FacePath=OK"],
-            "error_code": None, "outcome_unknown": False}
+            "error_code": None, "outcome_unknown": False, "timeline_id": TIMELINE}
 
 
 class ExpressionTests(unittest.IsolatedAsyncioTestCase):
@@ -26,6 +28,18 @@ class ExpressionTests(unittest.IsolatedAsyncioTestCase):
         get.assert_awaited_once_with("/items")
         post.assert_not_awaited()
 
+    async def test_legacy_inventory_can_preview_but_cannot_write(self):
+        with patch.object(server, "ymm4_get", AsyncMock(return_value=LEGACY_ITEMS)), \
+             patch.object(server, "ymm4_post", AsyncMock(return_value=VERIFIED)) as post:
+            preview = await server.dispatch(ARGS)
+            self.assertTrue(preview["dry_run"])
+            self.assertNotIn("timeline_id", preview)
+            result = await server.dispatch({**ARGS, "dry_run": False,
+                                            "expected_revision": preview["revision"]})
+        self.assertFalse(result["success"], result)
+        self.assertEqual(result["error_code"], "FACE_TIMELINE_UNAVAILABLE")
+        post.assert_not_awaited()
+
     async def test_apply_uses_current_revision(self):
         with patch.object(server, "ymm4_get", AsyncMock(return_value=ITEMS)), \
              patch.object(server, "ymm4_post", AsyncMock(return_value=VERIFIED)) as post:
@@ -35,7 +49,7 @@ class ExpressionTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result["revision"], "r2")
         post.assert_awaited_once_with("/items/face/param", {
             "item_id": "native:face", "expected_revision": "r1", "FacePath": "C:/faces/angry.png",
-            "require_face_path_readback": True})
+            "require_face_path_readback": True, "expected_timeline_id": TIMELINE})
 
     async def test_expression_write_is_bound_to_the_timeline_from_inventory(self):
         timeline_id = "timeline:" + "a" * 32
@@ -69,7 +83,7 @@ class ExpressionTests(unittest.IsolatedAsyncioTestCase):
                    "expected_timeline_id": reviewed}
         for snapshot, code in (
             ({**ITEMS, "timeline_id": "timeline:" + "b" * 32}, "FACE_TIMELINE_CHANGED"),
-            (ITEMS, "FACE_TIMELINE_UNAVAILABLE"),
+            (LEGACY_ITEMS, "FACE_TIMELINE_UNAVAILABLE"),
         ):
             with self.subTest(code=code), \
                  patch.object(server, "ymm4_get", AsyncMock(return_value=snapshot)), \
@@ -87,7 +101,8 @@ class ExpressionTests(unittest.IsolatedAsyncioTestCase):
     async def test_apply_requires_the_same_timeline_in_the_mutation_readback(self):
         timeline_id = "timeline:" + "a" * 32
         items = {**ITEMS, "timeline_id": timeline_id}
-        for receipt in (VERIFIED, {**VERIFIED, "timeline_id": "timeline:" + "b" * 32},
+        missing_timeline = {key: value for key, value in VERIFIED.items() if key != "timeline_id"}
+        for receipt in (missing_timeline, {**VERIFIED, "timeline_id": "timeline:" + "b" * 32},
                         {"success": False, "error_code": "FACE_TIMELINE_CHANGED",
                          "changed": True, "outcome_unknown": True}):
             with self.subTest(receipt=receipt), \
@@ -163,7 +178,7 @@ class ExpressionTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_native_tachie_face_can_preview_and_apply_an_expression(self):
         for native_type in ("TachieFaceItem", "YukkuriMovieMaker.Project.Items.TachieFaceItem"):
-            items = {"items": [{**ITEMS["items"][0], "type": native_type}]}
+            items = {**ITEMS, "items": [{**ITEMS["items"][0], "type": native_type}]}
             with self.subTest(native_type=native_type), \
                  patch.object(server, "ymm4_get", AsyncMock(return_value=items)), \
                  patch.object(server, "ymm4_post", AsyncMock(return_value=VERIFIED)) as post:

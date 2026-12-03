@@ -879,13 +879,11 @@ async def set_expression(args: dict) -> dict:
             matches[0].get("type"), ("faceitem", "tachiefaceitem")):
         return {"success": False, "error_code": "FACE_ITEM_NOT_FOUND", "item_id": item_id}
     timeline_id = snapshot.get("timeline_id")
-    if "timeline_id" in snapshot and (not isinstance(timeline_id, str)
-                                       or re.fullmatch(timeline_pattern, timeline_id) is None):
+    if (("timeline_id" in snapshot or not dry_run or expected_timeline is not None) and
+            (not isinstance(timeline_id, str) or re.fullmatch(timeline_pattern, timeline_id) is None)):
         return {"success": False, "error_code": "FACE_TIMELINE_UNAVAILABLE", "item_id": item_id}
     if expected_timeline is not None and expected_timeline != timeline_id:
-        return {"success": False,
-                "error_code": "FACE_TIMELINE_UNAVAILABLE" if timeline_id is None else "FACE_TIMELINE_CHANGED",
-                "item_id": item_id}
+        return {"success": False, "error_code": "FACE_TIMELINE_CHANGED", "item_id": item_id}
     revision = matches[0].get("revision")
     if not ducking.valid_identifier(revision, max_length=256):
         return {"success": False, "error_code": "FACE_REVISION_UNAVAILABLE", "item_id": item_id}
@@ -900,9 +898,7 @@ async def set_expression(args: dict) -> dict:
     unknown = {"success": False, "error_code": "EXPRESSION_OUTCOME_UNKNOWN",
                "item_id": item_id, "outcome_unknown": True}
     payload = {"item_id": item_id, "expected_revision": revision, "FacePath": mapping[expression],
-               "require_face_path_readback": True}
-    if timeline_id is not None:
-        payload["expected_timeline_id"] = timeline_id
+               "require_face_path_readback": True, "expected_timeline_id": timeline_id}
     try:
         changed = await ymm4_post("/items/face/param", payload)
     except (httpx.HTTPError, ValueError) as exc:
@@ -917,7 +913,7 @@ async def set_expression(args: dict) -> dict:
             "error" in changed or changed.get("error_code") is not None or
             changed.get("item_id") != item_id or changed.get("changed") is not True or
             changed.get("outcome_unknown") is not False or
-            (timeline_id is not None and changed.get("timeline_id") != timeline_id) or
+            changed.get("timeline_id") != timeline_id or
             changed.get("face_path") != mapping[expression] or
             changed.get("results") != ["FacePath=OK"] or
             not ducking.valid_identifier(changed.get("revision"), max_length=256) or

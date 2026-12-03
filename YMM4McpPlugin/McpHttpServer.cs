@@ -1165,11 +1165,11 @@ namespace YMM4McpPlugin
             if (expectedTimelineId != null && itemId.Length == 0)
                 return Failure("TIMELINE_REQUIRES_ITEM_ID", "expected_timeline_id を使う場合は item_id も指定してください");
             bool verifyFacePath = b.TryGetValue("require_face_path_readback", out var verify);
-            if (verifyFacePath && (verify.ValueKind != JsonValueKind.True ||
+            if (verifyFacePath && (verify.ValueKind != JsonValueKind.True || expectedTimelineId == null ||
                     string.IsNullOrWhiteSpace(itemId) || string.IsNullOrWhiteSpace(expectedRevision) ||
                     !b.ContainsKey("FacePath") || b.Keys.Any(k => k is not
                         ("item_id" or "expected_revision" or "expected_timeline_id" or "FacePath" or "require_face_path_readback"))))
-                throw new ArgumentException("require_face_path_readback requires one FacePath and a versioned item_id");
+                throw new ArgumentException("require_face_path_readback requires one FacePath, a versioned item_id and expected_timeline_id");
             if (!b.Keys.Any(k => k is not
                     ("frame" or "layer" or "item_id" or "expected_revision" or "expected_timeline_id" or "require_face_path_readback")))
                 throw new ArgumentException("at least one face parameter is required");
