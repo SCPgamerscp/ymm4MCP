@@ -996,7 +996,8 @@ namespace YMM4McpPlugin
         }
 
         private (bool ok, object payload) TryRemoveTimelineItems(object tvm, List<object> toRemove,
-            IReadOnlyList<string>? missing = null, object? expectedTimeline = null)
+            IReadOnlyList<string>? missing = null, object? expectedTimeline = null,
+            Func<bool>? verifyRemoval = null)
         {
             var timelineObj = GetTimelineModel(tvm);
             if (expectedTimeline != null && !ReferenceEquals(timelineObj, expectedTimeline))
@@ -1020,6 +1021,9 @@ namespace YMM4McpPlugin
                 var removedIds = toRemove.Select(item => GetItemIdentity(item).id).ToArray();
                 writeAttempted = true;
                 deleteMethod.Invoke(timelineObj, new object[] { arr });
+                if (verifyRemoval?.Invoke() == false)
+                    return (false, Failure("CHECKPOINT_ROLLBACK_UNVERIFIED",
+                        "ロールバック後のタイムラインが期待した状態と一致しません。再試行前にアイテムを確認してください", true));
                 ForgetEditBindings(removedIds);
                 return (true, (object)new { success = true, removed = toRemove.Count, item_ids = removedIds,
                     missing = missing?.ToArray() ?? Array.Empty<string>() });

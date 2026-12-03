@@ -147,6 +147,20 @@ Check(EditCheckpointSafety.ItemRollbackTimelineError(null, checkpointTimeline) =
       EditCheckpointSafety.ItemRollbackTimelineError(checkpointTimeline, null) == "CHECKPOINT_TIMELINE_UNAVAILABLE",
     "legacy checkpoints or unavailable live timelines must not authorize item deletion");
 
+var rollbackSurvivors = new HashSet<string>(StringComparer.Ordinal) { "kept-a", "kept-b" };
+Check(EditCheckpointSafety.MatchesRollbackInventory(rollbackSurvivors, ["kept-b", "kept-a"]),
+    "A complete rollback readback can return the retained items in a different order");
+Check(!EditCheckpointSafety.MatchesRollbackInventory(rollbackSurvivors, ["kept-a", "kept-b", "added"]),
+    "A no-op or partial deletion must not report a complete rollback");
+Check(!EditCheckpointSafety.MatchesRollbackInventory(rollbackSurvivors, ["kept-a", "added"]),
+    "A matching count must not conceal collateral deletion and a remaining target");
+Check(!EditCheckpointSafety.MatchesRollbackInventory(rollbackSurvivors, ["kept-a", "kept-a"]),
+    "A duplicate live ID must not replace a retained item");
+Check(!EditCheckpointSafety.MatchesRollbackInventory(rollbackSurvivors, null),
+    "An unreadable inventory cannot confirm a rollback");
+Check(EditCheckpointSafety.MatchesRollbackInventory(new HashSet<string>(), []),
+    "An observed empty timeline can confirm deletion of every item added to an empty checkpoint");
+
 // A checkpoint backup is only valid while the same project remains saved.
 // A project switch or an edit during the copy must invalidate the backup.
 Check(EditCheckpointSafety.IsStableSavedProject("C:\\video\\one.ymmp",

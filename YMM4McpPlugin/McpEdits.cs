@@ -560,7 +560,19 @@ namespace YMM4McpPlugin
                 }
                 if (!IsCurrentTimeline(vm, tvm, record.TimelineId!))
                     return Failure("CHECKPOINT_TIMELINE_MISMATCH", "チェックポイント作成時と現在のタイムラインが異なります");
-                var deleted = TryRemoveTimelineItems(tvm, toRemove, expectedTimeline: timeline);
+                currentSet.IntersectWith(kept);
+                bool VerifyRemoval()
+                {
+                    if (!IsCurrentTimeline(vm, tvm, record.TimelineId!))
+                        return false;
+                    var observed = GetPropEnum(tvm, "Items")?.Cast<object>()
+                        .Select(iv => GetItemIdentity(ReadItemInfo(iv).item).id).ToArray();
+                    return EditCheckpointSafety.MatchesRollbackInventory(currentSet, observed) &&
+                        EditCheckpointSafety.SameProject(record.ProjectPath, CurrentProjectPath()) &&
+                        IsCurrentTimeline(vm, tvm, record.TimelineId!);
+                }
+                var deleted = TryRemoveTimelineItems(tvm, toRemove, expectedTimeline: timeline,
+                    verifyRemoval: VerifyRemoval);
                 if (!deleted.ok) return deleted.payload;
                 return new
                 {

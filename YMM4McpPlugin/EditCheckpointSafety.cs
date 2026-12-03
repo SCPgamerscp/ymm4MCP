@@ -122,6 +122,15 @@ namespace YMM4McpPlugin
             return string.Equals(expected, current, StringComparison.Ordinal) ? null : "CHECKPOINT_TIMELINE_MISMATCH";
         }
 
+        internal static bool MatchesRollbackInventory(IReadOnlySet<string> expected, string[]? observed)
+        {
+            if (observed == null || observed.Length != expected.Count)
+                return false;
+            try { ValidateSnapshotItemIds(observed); }
+            catch (ArgumentException) { return false; }
+            return expected.SetEquals(observed);
+        }
+
         // Checkpoint backups must belong to the same still-saved project at
         // both capture and publication time. A project switch or unsaved edit
         // during an asynchronous copy must invalidate the backup.
