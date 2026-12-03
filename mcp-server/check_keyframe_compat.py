@@ -7,6 +7,7 @@ It deliberately refuses to overwrite existing keyframes at the test frame.
 from __future__ import annotations
 
 import argparse
+from functools import partial
 from dataclasses import dataclass
 import math
 import ntpath
@@ -73,11 +74,14 @@ def api(client: httpx.Client, base: str, headers: dict[str, str],
 
 
 def _read_item_keyframes(client: httpx.Client, base: str, headers: dict[str, str],
-                         item_id: str, query: str) -> dict:
+                         item_id: str, query: str, expected_timeline_id: str | None) -> dict:
     path = f"/items/keyframes?item_id={quote(item_id, safe='')}&{query}"
     result = api(client, base, headers, "GET", path)
     if result.get("item_id") != item_id:
         raise ProbeError("Keyframe readback did not identify the requested item")
+    if (result.get("timeline_id") != expected_timeline_id
+            or ("timeline_id" in result and not valid_timeline_id(result["timeline_id"]))):
+        raise ProbeError("Keyframe readback timeline did not match the item inventory")
     return result
 
 
@@ -108,8 +112,10 @@ def valid_keyframe_rows(frames: object, *, item_start_frame: int | None = None) 
 
 
 def keyframes(client: httpx.Client, base: str, headers: dict[str, str],
-              item_id: str, prop: str, *, item_start_frame: int) -> tuple[list[dict], str]:
-    result = _read_item_keyframes(client, base, headers, item_id, f"prop={quote(prop, safe='')}")
+              item_id: str, prop: str, *, item_start_frame: int,
+              expected_timeline_id: str | None) -> tuple[list[dict], str]:
+    result = _read_item_keyframes(client, base, headers, item_id, f"prop={quote(prop, safe='')}",
+                                  expected_timeline_id)
     animations = result.get("animations")
     if not isinstance(animations, list):
         raise ProbeError(f"{prop}: malformed animation response")
@@ -133,6 +139,7 @@ def has_frame(frames: list[dict], at: int) -> bool:
 def snapshot_all_animations(client: httpx.Client, base: str,
                             headers: dict[str, str], item_id: str, *,
                             item_start_frame: int,
+                            expected_timeline_id: str | None,
                             require_timeline_guard: bool = False) -> tuple[dict[str, list[dict]], str]:
     """Snapshot every animation, not only Zoom/X, before any write.
 
@@ -140,7 +147,7 @@ def snapshot_all_animations(client: httpx.Client, base: str,
     Removing a test key can alter unrelated animations; a successful cleanup
     must restore the complete observable item state.
     """
-    result = _read_item_keyframes(client, base, headers, item_id, "strict_inventory=1")
+    result = _read_item_keyframes(client, base, headers, item_id, "strict_inventory=1", expected_timeline_id)
     if require_timeline_guard and result.get("supports_expected_timeline_id") is not True:
         raise ProbeError("Probe requires host support for timeline-bound keyframe writes")
     if result.get("inventory_complete") is not True:
@@ -252,6 +259,10 @@ def run_probe(client: httpx.Client, base: str, headers: dict[str, str],
     at, item_revision, timeline_id, item_start = initial.at, initial.revision, initial.timeline_id, initial.start
     if timeline_id is None:
         raise ProbeError("Probe requires a live timeline identity; refusing edit")
+    read_frames = partial(keyframes, client, base, headers, item_id,
+                          item_start_frame=item_start, expected_timeline_id=timeline_id)
+    read_inventory = partial(snapshot_all_animations, client, base, headers, item_id,
+                             item_start_frame=item_start, expected_timeline_id=timeline_id)
 
     def verify_active_item(prop: str, expected_revision: str) -> None:
         current = validate_test_item(
@@ -273,8 +284,7 @@ def run_probe(client: httpx.Client, base: str, headers: dict[str, str],
 
     # Capture every property before writing: YMM4 may share one KeyFrames
     # collection among Zoom, X and other animation properties.
-    baseline, baseline_revision = snapshot_all_animations(
-        client, base, headers, item_id, item_start_frame=item_start, require_timeline_guard=True)
+    baseline, baseline_revision = read_inventory(require_timeline_guard=True)
     if item_revision != baseline_revision:
         raise ProbeError("Item length could not be verified against the animation revision; refusing edit")
     for prop, frames in baseline.items():
@@ -283,7 +293,7 @@ def run_probe(client: httpx.Client, base: str, headers: dict[str, str],
     for prop in values:
         if prop not in baseline:
             raise ProbeError(f"{prop}: Animation or keyframes unavailable")
-        frames, revision = keyframes(client, base, headers, item_id, prop, item_start_frame=item_start)
+        frames, revision = read_frames(prop)
         if revision != baseline_revision:
             raise ProbeError(f"{prop}: item changed during preflight; refusing edit")
         if frames != baseline[prop]:
@@ -302,11 +312,10 @@ def run_probe(client: httpx.Client, base: str, headers: dict[str, str],
             # probe/cleanup or another editor may have changed an unrelated
             # animation since the initial preflight. A matching Zoom/X list
             # alone is not sufficient evidence that the item is unchanged.
-            current, current_revision = snapshot_all_animations(
-                client, base, headers, item_id, item_start_frame=item_start)
+            current, current_revision = read_inventory()
             if current != baseline:
                 raise ProbeError(f"{prop}: animation inventory changed; refusing edit")
-            _, revision = keyframes(client, base, headers, item_id, prop, item_start_frame=item_start)
+            _, revision = read_frames(prop)
             if revision != current_revision:
                 raise ProbeError(f"{prop}: item changed before write; refusing edit")
             verify_active_item(prop, revision)
@@ -326,7 +335,7 @@ def run_probe(client: httpx.Client, base: str, headers: dict[str, str],
                     f"{prop}: mutation succeeded without revision; "
                     "refusing unverified success")
             cleanup_revision = returned_revision
-            frames, readback_revision = keyframes(client, base, headers, item_id, prop, item_start_frame=item_start)
+            frames, readback_revision = read_frames(prop)
             if cleanup_revision is not None and readback_revision != cleanup_revision:
                 raise ProbeError(f"{prop}: item changed after write; refusing cleanup")
             cleanup_revision = readback_revision
@@ -351,7 +360,7 @@ def run_probe(client: httpx.Client, base: str, headers: dict[str, str],
                 # mutated, the cleanup guard below will refuse a stale write.
                 raise ProbeError(f"{prop}: re-edit succeeded without revision")
             cleanup_revision = new_revision
-            frames, readback_revision = keyframes(client, base, headers, item_id, prop, item_start_frame=item_start)
+            frames, readback_revision = read_frames(prop)
             if readback_revision != cleanup_revision:
                 raise ProbeError(f"{prop}: item changed after re-edit; refusing cleanup")
             matches = [f for f in frames if f["at"] == at]
@@ -376,13 +385,12 @@ def run_probe(client: httpx.Client, base: str, headers: dict[str, str],
         finally:
             if touched and cleanup_error is None:
                 try:
-                    frames, revision = keyframes(client, base, headers, item_id, prop, item_start_frame=item_start)
+                    frames, revision = read_frames(prop)
                     if has_frame(frames, at):
                         if cleanup_revision is None:
                             # The POST failed or its response was lost. A new
                             # frame might belong to another editor, not us.
-                            current, inventory_revision = snapshot_all_animations(
-                                client, base, headers, item_id, item_start_frame=item_start)
+                            current, inventory_revision = read_inventory()
                             if (inventory_revision != revision
                                     or not _unacknowledged_insert_is_isolated(
                                         current, baseline, prop, at, value)):
@@ -400,8 +408,7 @@ def run_probe(client: httpx.Client, base: str, headers: dict[str, str],
                     # Removing a shared frame may silently alter unrelated
                     # Animation values or pre-existing frames. Verify the
                     # entire inventory, including added/removed properties.
-                    restored, restored_revision = snapshot_all_animations(
-                        client, base, headers, item_id, item_start_frame=item_start)
+                    restored, restored_revision = read_inventory()
                     if restored_revision != revision:
                         raise ProbeError(f"{prop}: revision changed before cleanup readback")
                     verify_active_item(prop, restored_revision)

@@ -30,6 +30,7 @@ class FakeYmm4:
         self.item_revision = "r1"
         self.animation_item_id = self.item_id
         self.timeline_metadata = {}
+        self.animation_timeline_metadata = None
         self.frames = {"Zoom": [{"at": 0, "value": 1.0}, {"at": 24, "value": 1.25}],
                        "X": [{"at": 0, "value": 0.0}, {"at": 24, "value": 80.0}],
                        "Opacity": [{"at": 0, "value": 100.0}]}
@@ -52,7 +53,10 @@ class FakeYmm4:
             prop = request.url.params.get("prop")
             props = [prop] if prop else list(self.frames)
             identity = {} if self.animation_item_id is None else {"item_id": self.animation_item_id}
+            timeline = (self.timeline_metadata if self.animation_timeline_metadata is None
+                        else self.animation_timeline_metadata)
             return httpx.Response(200, json={"success": True, **identity,
+                **timeline,
                 "inventory_complete": prop is None,
                 "revision": "r1", "animations": [{"prop": p,
                     "keyframes": self.frames[p]} for p in props]})
@@ -99,6 +103,15 @@ class KeyframePersistenceTests(unittest.TestCase):
         self.capture()
         self.save()
         with self.assertRaisesRegex(ProbeError, "original live timeline is still active"):
+            verify(self.client, BASE, HEADERS, self.snapshot)
+
+    def test_verify_rejects_keyframes_from_the_previous_timeline(self):
+        self.fake.timeline_metadata = {"timeline_id": BEFORE_TIMELINE}
+        self.capture()
+        self.save()
+        self.fake.timeline_metadata["timeline_id"] = REOPENED_TIMELINE
+        self.fake.animation_timeline_metadata = {"timeline_id": BEFORE_TIMELINE}
+        with self.assertRaisesRegex(ProbeError, "Keyframe readback timeline"):
             verify(self.client, BASE, HEADERS, self.snapshot)
 
     def test_save_and_reopen_requires_the_same_image_asset_and_layer_when_reported(self):

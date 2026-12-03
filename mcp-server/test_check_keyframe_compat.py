@@ -63,6 +63,7 @@ class FakeYmm4:
                 assert request.url.params.get("strict_inventory") == "1"
                 return httpx.Response(200, json={"success": True,
                                                  "item_id": ITEM_ID,
+                                                 "timeline_id": self.timeline_id,
                                                  "inventory_complete": self.inventory_complete,
                                                  "supports_expected_timeline_id": True,
                                                  "animations": [
@@ -88,8 +89,10 @@ class FakeYmm4:
                 self.revision += 1
             if prop not in self.frames:
                 return httpx.Response(200, json={"success": True, "item_id": ITEM_ID, "animations": [],
+                                                  "timeline_id": self.timeline_id,
                                                   "revision": f"r{self.revision}"})
-            return httpx.Response(200, json={"success": True, "item_id": ITEM_ID, "animations": [
+            return httpx.Response(200, json={"success": True, "item_id": ITEM_ID,
+                "timeline_id": self.timeline_id, "animations": [
                 {"prop": prop, "keyframes": [dict(f) for f in self.frames[prop]]}],
                 "revision": f"r{self.revision}"})
         body = json.loads(request.content)
@@ -211,6 +214,41 @@ class LiveProbeProtocolTests(unittest.TestCase):
         with self.assertRaisesRegex(ProbeError, "requires host support for timeline-bound keyframe writes"):
             probe(host_without_write_guard)
         self.assertEqual(fake.posts, [])
+
+    def test_unverified_animation_timeline_prevents_writes(self):
+        for prop in (None, "Zoom"):
+            for timeline in (None, "timeline:" + "b" * 32):
+                with self.subTest(property=prop, timeline=timeline):
+                    fake = FakeYmm4()
+
+                    def inconsistent_keyframes(request):
+                        response = fake(request)
+                        if (request.url.path == "/api/items/keyframes"
+                                and request.url.params.get("prop") == prop):
+                            payload = response.json()
+                            if timeline is None:
+                                payload.pop("timeline_id")
+                            else:
+                                payload["timeline_id"] = timeline
+                            return httpx.Response(200, json=payload)
+                        return response
+
+                    with self.assertRaisesRegex(ProbeError, "Keyframe readback timeline"):
+                        probe(inconsistent_keyframes)
+                    self.assertEqual(fake.posts, [])
+
+    def test_cleanup_inventory_cannot_confirm_a_different_timeline(self):
+        fake = FakeYmm4()
+
+        def switched_during_cleanup_readback(request):
+            response = fake(request)
+            if request.url.params.get("strict_inventory") == "1" and len(fake.posts) == 3:
+                return httpx.Response(200, json={**response.json(), "timeline_id": "timeline:" + "b" * 32})
+            return response
+
+        with self.assertRaisesRegex(ProbeError, "CLEANUP FAILED.*Keyframe readback timeline"):
+            probe(switched_during_cleanup_readback)
+        self.assertEqual([post["action"] for post in fake.posts], ["set", "set", "remove"])
 
     def test_timeline_switch_at_insert_reedit_or_cleanup_is_rejected_by_host(self):
         for switch_at in (0, 1, 2):

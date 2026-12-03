@@ -74,11 +74,12 @@ def _state(client: httpx.Client, base: str, headers: dict,
     initial = validate_test_item(client, base, headers, item_id, at, require_persistent=True)
     resolved_at, item_revision, item_start = initial.at, initial.revision, initial.start
     animations, revision = snapshot_all_animations(
-        client, base, headers, item_id, item_start_frame=item_start)
+        client, base, headers, item_id, item_start_frame=item_start, expected_timeline_id=initial.timeline_id)
     if item_revision != revision:
         raise ProbeError("Image revision changed or was unavailable during snapshot")
     for prop, expected in values.items():
-        frames, prop_revision = keyframes(client, base, headers, item_id, prop, item_start_frame=item_start)
+        frames, prop_revision = keyframes(client, base, headers, item_id, prop,
+                                          item_start_frame=item_start, expected_timeline_id=initial.timeline_id)
         if prop_revision != revision or frames != animations.get(prop):
             raise ProbeError(f"{prop}: timeline changed during snapshot")
         matches = [f for f in frames if f["at"] == resolved_at]
