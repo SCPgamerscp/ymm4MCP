@@ -122,6 +122,31 @@ class RealFfmpegExportQaTests(unittest.TestCase):
                       {issue["code"] for issue in report["issues"]})
         self.assertFalse(report["fully_decoded"])
 
+    def test_explicit_silence_gate_detects_submillisecond_pcm_dropout(self):
+        video = Path(self.directory.name) / "short-pcm-dropout.mov"
+        subprocess.run([
+            "ffmpeg", "-hide_banner", "-loglevel", "error", "-nostdin", "-y",
+            "-f", "lavfi", "-i", "color=c=white:s=64x64:r=10:d=2",
+            "-f", "lavfi", "-i",
+            "aevalsrc='if(between(n,47988,48011)+between(n,60000,60023),0,0.25)':s=48000:d=2",
+            "-c:v", "mpeg4", "-q:v", "5", "-c:a", "pcm_s16le", str(video),
+        ], check=True, capture_output=True, timeout=30)
+
+        for full_signal_scan in (False, True):
+            with self.subTest(full_signal_scan=full_signal_scan):
+                options = dict(sample_seconds=1, full_decode=full_signal_scan,
+                               full_signal_scan=full_signal_scan)
+                report = qa.inspect(str(video), max_silence_seconds=0.0004, **options)
+                self.assertFalse(report["passed"], report)
+                dropouts = [issue for issue in report["issues"]
+                            if issue["code"] == "EXPORT_SILENCE_DURATION_EXCEEDED"]
+                self.assertEqual(sorted(
+                    (issue["video_start_seconds"], issue["video_end_seconds"],
+                     issue["duration_seconds"]) for issue in dropouts
+                ), [(0.99975, 1.00025, 0.0005), (1.25, 1.2505, 0.0005)], report)
+                self.assertTrue(qa.inspect(str(video), max_silence_seconds=0.0005,
+                                           **options)["passed"])
+
 
     def test_full_signal_scan_detects_blackout_between_sample_windows(self):
         # With 2s samples at 0, 7 and 14, a black segment at 4-6s

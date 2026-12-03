@@ -877,11 +877,12 @@ def inspect(path, *, require_audio=True, sample_seconds=8, full_decode=False,
     # Detection filters must observe events shorter than the caller's
     # requested maximum. Fixed 1s/2s filter minima silently ignored
     # sub-threshold defects even when the quality gate was stricter.
-    # A 1ms floor bounds diagnostic volume for a zero-second tolerance.
+    # Video detection retains its 1ms floor. Audio can have valid shorter
+    # intervals and needs a floor based on the decoded stream's sample rate.
     black_detect_seconds = (1.0 if max_black_seconds is None else
                             min(1.0, max(0.001, max_black_seconds)))
     silence_detect_seconds = (2.0 if max_silence_seconds is None else
-                              min(2.0, max(0.001, max_silence_seconds)))
+                              min(2.0, max_silence_seconds))
     freeze_detect_seconds = (2.0 if max_freeze_seconds is None else
                              min(2.0, max(0.001, max_freeze_seconds)))
     black_tail_minimum = black_detect_seconds if max_black_seconds is not None else None
@@ -1143,6 +1144,15 @@ def inspect(path, *, require_audio=True, sample_seconds=8, full_decode=False,
          "sample_rate": int(stream["sample_rate"]) if "sample_rate" in stream else None,
          "channels": stream.get("channels")}
         for i, stream in enumerate(audios)]
+    # FFmpeg expresses the filter duration in microseconds and converts it
+    # to samples. A zero-sample minimum can shift the reported start by one
+    # sample. Use one sample for submillisecond gates, retaining the existing
+    # 1ms floor for longer limits and the diagnostic output/event caps.
+    short_silence_gate = max_silence_seconds is not None and max_silence_seconds < 0.001
+    silence_floors = []
+    for details in audio_details:
+        sample_rate = details["sample_rate"]
+        silence_floors.append(1 / sample_rate if short_silence_gate and sample_rate else 0.001)
     issues = []
     if expected_video_streams is not None and len(videos) != expected_video_streams:
         issues.append({"code": "EXPORT_VIDEO_STREAM_COUNT_MISMATCH",
@@ -1484,7 +1494,7 @@ def inspect(path, *, require_audio=True, sample_seconds=8, full_decode=False,
         for target in (anchor_event, anchor_issue):
             target["video_start_seconds"] = round(start, 6)
             target["video_end_seconds"] = round(end, 6)
-            target["duration_seconds"] = round(end - start, 3)
+            target["duration_seconds"] = round(end - start, 6)
         return True
     # Per-command timeouts alone allow up to 32 slow subprocesses. Bound
     # the complete synchronous sampling pass to two minutes.
@@ -1523,10 +1533,14 @@ def inspect(path, *, require_audio=True, sample_seconds=8, full_decode=False,
             signal_active_start = (max(0.0, relative_start - start)
                                    if track_start is not None else 0.0)
             sample_silence_seconds = silence_detect_seconds
-            if kind == "audio" and max_silence_seconds is not None and not full_signal_scan:
-                active_length = signal_window_length - signal_active_start
-                sample_silence_seconds = (0.001 if adjacent_samples else
-                                          min(silence_detect_seconds, max(0.001, active_length / 2)))
+            if kind == "audio":
+                silence_floor = silence_floors[ordinal]
+                sample_silence_seconds = max(silence_floor, silence_detect_seconds)
+                if max_silence_seconds is not None and not full_signal_scan:
+                    active_length = signal_window_length - signal_active_start
+                    window_minimum = 0 if adjacent_samples else active_length / 2
+                    sample_silence_seconds = max(silence_floor,
+                                                 min(silence_detect_seconds, window_minimum))
             # Keep the decode check and add non-blocking signal hints. The
             # filters emit bounded info logs for the sampled windows only.
             signal_filter = (
@@ -1775,7 +1789,7 @@ def inspect(path, *, require_audio=True, sample_seconds=8, full_decode=False,
                          "filter_end_seconds": round(signal_end, 3),
                           "video_start_seconds": round(start + signal_start, 6),
                           "video_end_seconds": round(start + signal_end, 6),
-                         "duration_seconds": round(signal_end - signal_start, 3)}
+                         "duration_seconds": round(signal_end - signal_start, 6)}
                 if kind == "video":
                     if not record_signal("video", event, "EXPORT_SAMPLE_BLACK_FRAMES",
                                          black_frames):
@@ -1839,7 +1853,7 @@ def inspect(path, *, require_audio=True, sample_seconds=8, full_decode=False,
                              "filter_end_seconds": round(freeze_end, 3),
                              "video_start_seconds": round(freeze_offset + freeze_start, 6),
                              "video_end_seconds": round(freeze_offset + freeze_end, 6),
-                             "duration_seconds": round(freeze_end - freeze_start, 3)}
+                             "duration_seconds": round(freeze_end - freeze_start, 6)}
                     if not record_signal("freeze", event, "EXPORT_SAMPLE_FROZEN_FRAMES",
                                          frozen_frames):
                         return failure("EXPORT_SIGNAL_LIMIT",
@@ -1937,7 +1951,7 @@ def inspect(path, *, require_audio=True, sample_seconds=8, full_decode=False,
                     "setpts=PTS-STARTPTS," + video_filters(black_detect_seconds, video_details[ordinal]["fps"])
                     if kind == "video" else
                     "asetpts=PTS-STARTPTS,"
-                    f"silencedetect=noise=-50dB:d={silence_detect_seconds:.6f}")
+                    f"silencedetect=noise=-50dB:d={max(silence_floors[ordinal], silence_detect_seconds):.6f}")
                 measure_peaks = kind == "audio" and (
                     max_audio_peak_dbfs is not None or max_stereo_imbalance_db is not None)
                 if measure_peaks:
@@ -2087,7 +2101,7 @@ def inspect(path, *, require_audio=True, sample_seconds=8, full_decode=False,
                                  "filter_end_seconds": round(signal_end, 3),
                                  "video_start_seconds": round(absolute_start, 6),
                                  "video_end_seconds": round(absolute_end, 6),
-                                 "duration_seconds": round(absolute_end - absolute_start, 3)}
+                                 "duration_seconds": round(absolute_end - absolute_start, 6)}
                         if not record_signal(signal_kind, event, issue_code, destination):
                             return failure("EXPORT_SIGNAL_LIMIT",
                                            "全尺信号検出イベント数が上限を超えました")
