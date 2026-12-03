@@ -360,6 +360,24 @@ class LiveProbeProtocolTests(unittest.TestCase):
             probe(resized, at=None)
         self.assertEqual(fake.posts, [])
 
+    def test_probe_checks_image_source_before_the_first_write(self):
+        fake = FakeYmm4()
+        reads = 0
+
+        def changed_source(request):
+            nonlocal reads
+            response = fake(request)
+            if request.url.path == "/api/items":
+                reads += 1
+                payload = response.json()
+                payload["items"][0]["source_path"] = f"C:/Media/image-{reads}.png"
+                return httpx.Response(200, json=payload)
+            return response
+
+        with self.assertRaisesRegex(ProbeError, "image layer or source changed"):
+            probe(changed_source)
+        self.assertEqual(fake.posts, [])
+
     def test_success_sets_reads_and_removes_both_properties(self):
         fake = FakeYmm4()
         probe(fake)

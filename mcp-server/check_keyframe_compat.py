@@ -7,18 +7,43 @@ It deliberately refuses to overwrite existing keyframes at the test frame.
 from __future__ import annotations
 
 import argparse
+from dataclasses import dataclass
 import math
+import ntpath
+import posixpath
 import re
 import sys
 from urllib.parse import quote
 
 import httpx
 
+from jobs import is_absolute_media_path
 from scene_media import is_known_item_type
 from ymm4_connection import connection_settings
 
 
 MAX_FRAME = 2_147_483_647
+
+
+@dataclass(frozen=True)
+class ImageProbeState:
+    at: int
+    revision: str | None
+    timeline_id: str | None
+    start: int
+    length: int
+    layer: int | None
+    source_path: str | None
+
+
+def image_source_identity(path: object) -> str | None:
+    if (not isinstance(path, str) or path != path.strip() or len(path) > 32767 or
+            any(0xD800 <= ord(char) <= 0xDFFF for char in path) or
+            not is_absolute_media_path(path)):
+        return None
+    if ntpath.splitdrive(path)[0]:
+        return ntpath.normcase(ntpath.normpath(path))
+    return posixpath.normpath(path)
 
 
 class ProbeError(RuntimeError):
@@ -144,8 +169,8 @@ def valid_timeline_id(value: object) -> bool:
 
 def validate_test_item(client: httpx.Client, base: str,
                        headers: dict[str, str], item_id: str, at: int | None,
-                       *, require_persistent: bool = False) -> tuple[int, str | None, str | None, int, int]:
-    """Resolve the test frame, revision, timeline, start and length from one inventory."""
+                       *, require_persistent: bool = False) -> ImageProbeState:
+    """Resolve the test frame and image identity from one inventory."""
     try:
         response = client.get(base + "/items", headers=headers)
         response.raise_for_status()
@@ -184,7 +209,15 @@ def validate_test_item(client: httpx.Client, base: str,
     timeline_id = payload.get("timeline_id")
     if "timeline_id" in payload and not valid_timeline_id(timeline_id):
         raise ProbeError("Live timeline identity is unavailable")
-    return frame, revision if isinstance(revision, str) else None, timeline_id, start, length
+    layer = item.get("layer")
+    if layer is not None and (type(layer) is not int or not 0 <= layer <= MAX_FRAME):
+        raise ProbeError("Target image layer is invalid")
+    source = item.get("source_path")
+    source_path = image_source_identity(source)
+    if source is not None and source_path is None:
+        raise ProbeError("Target image source path is invalid")
+    return ImageProbeState(frame, revision if isinstance(revision, str) else None,
+                           timeline_id, start, length, layer, source_path)
 
 
 
@@ -215,20 +248,22 @@ def _unacknowledged_insert_is_isolated(current: dict[str, list[dict]],
 def run_probe(client: httpx.Client, base: str, headers: dict[str, str],
               item_id: str, at: int | None, values: dict[str, float]) -> None:
     last_frame = at is None
-    at, item_revision, timeline_id, item_start, item_length = validate_test_item(
-        client, base, headers, item_id, at)
+    initial = validate_test_item(client, base, headers, item_id, at)
+    at, item_revision, timeline_id, item_start = initial.at, initial.revision, initial.timeline_id, initial.start
     if timeline_id is None:
         raise ProbeError("Probe requires a live timeline identity; refusing edit")
 
     def verify_active_item(prop: str, expected_revision: str) -> None:
-        current_at, revision, current_timeline_id, current_start, current_length = validate_test_item(
+        current = validate_test_item(
             client, base, headers, item_id, None if last_frame else at)
-        if current_timeline_id != timeline_id:
+        if current.timeline_id != timeline_id:
             raise ProbeError(f"{prop}: live timeline changed or became unavailable")
-        if current_start != item_start:
+        if current.start != item_start:
             raise ProbeError(f"{prop}: item start frame changed; refusing edit")
-        if current_length != item_length or current_at != at or revision != expected_revision:
+        if current.length != initial.length or current.at != at or current.revision != expected_revision:
             raise ProbeError(f"{prop}: item length or revision changed; refusing edit")
+        if current.layer != initial.layer or current.source_path != initial.source_path:
+            raise ProbeError(f"{prop}: image layer or source changed; refusing edit")
 
     def mutate(prop: str, revision: str, action: str, **parameters: float) -> dict:
         return api(client, base, headers, "POST", "/items/keyframe",

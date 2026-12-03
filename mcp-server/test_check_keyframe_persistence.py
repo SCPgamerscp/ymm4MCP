@@ -26,6 +26,7 @@ class FakeYmm4:
         self.item_id = "native:test"
         self.length = 100
         self.item_start = 80
+        self.item_metadata = {}
         self.item_revision = "r1"
         self.animation_item_id = self.item_id
         self.timeline_metadata = {}
@@ -45,7 +46,7 @@ class FakeYmm4:
             return httpx.Response(200, json={"items": [{"item_id": self.item_id,
                 "identity_persistent": self.persistent,
                 "frame": self.item_start, "length": self.length,
-                "revision": self.item_revision, "type": "ImageItem"}],
+                "revision": self.item_revision, "type": "ImageItem", **self.item_metadata}],
                 **self.timeline_metadata})
         if request.url.path == "/api/items/keyframes":
             prop = request.url.params.get("prop")
@@ -99,6 +100,22 @@ class KeyframePersistenceTests(unittest.TestCase):
         self.save()
         with self.assertRaisesRegex(ProbeError, "original live timeline is still active"):
             verify(self.client, BASE, HEADERS, self.snapshot)
+
+    def test_save_and_reopen_requires_the_same_image_asset_and_layer_when_reported(self):
+        self.fake.item_metadata = {"layer": 7, "source_path": "C:/Video/Stills/Image.png"}
+        self.capture()
+        self.save()
+        self.fake.item_metadata["source_path"] = r"c:\video\stills\IMAGE.png"
+        verify(self.client, BASE, HEADERS, self.snapshot)
+        for observed, expected in (
+                ({"layer": 8, "source_path": "C:/Video/Stills/Image.png"}, "layer differs"),
+                ({"layer": 7, "source_path": "C:/Video/Stills/Other.png"}, "source path differs"),
+                ({"layer": 7}, "source path differs"),
+                ({"source_path": "C:/Video/Stills/Image.png"}, "layer differs")):
+            with self.subTest(observed=observed):
+                self.fake.item_metadata = observed
+                with self.assertRaisesRegex(ProbeError, expected):
+                    verify(self.client, BASE, HEADERS, self.snapshot)
 
     def test_verify_rejects_touch_without_a_saved_file_change(self):
         self.fake.timeline_metadata = {"timeline_id": BEFORE_TIMELINE}
