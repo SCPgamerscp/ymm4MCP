@@ -4,6 +4,12 @@ import ntpath
 import posixpath
 import re
 import unicodedata
+from urllib.parse import quote
+
+import httpx
+
+import scene_media
+from jobs import is_absolute_media_path
 
 MAX_ITEM_ID_LENGTH = 256
 MAX_POSIX_PATH_LENGTH = 4096
@@ -49,9 +55,6 @@ def _invalid_windows_component(part: str) -> bool:
             or _INVALID_WINDOWS_CHARS.search(part) is not None
             or _RESERVED_WINDOWS_NAME.fullmatch(part) is not None
             or _unsafe_controls(part) or ":" in part)
-
-
-from jobs import is_absolute_media_path
 
 
 def _valid_item_id(value: object) -> bool:
@@ -127,6 +130,46 @@ def inventory_error(snapshot: object, *, require_receipt: bool = False) -> dict 
                 return {"success": False, "error_code": "ITEM_ID_AMBIGUOUS", "item_id": item_id}
             seen_ids.add(item_id)
     return None
+
+
+async def inspect_timeline_assets(snapshot: object, get) -> dict:
+    problem = inventory_error(snapshot, require_receipt=True)
+    if problem is not None:
+        return problem
+    sources = {}
+    unknown = []
+    for item in snapshot["items"]:
+        if not scene_media.is_known_item_type(item.get("type"), ("videoitem", "audioitem", "imageitem")):
+            continue
+        path = item.get("source_path")
+        if not is_absolute_media_path(path):
+            unknown.append(item.get("item_id"))
+            continue
+        sources.setdefault(source_path_key(path),
+                           {"path": path, "item_ids": []})["item_ids"].append(item.get("item_id"))
+    if len(sources) > 100:
+        return {"success": False, "error_code": "ASSET_CHECK_LIMIT_EXCEEDED", "count": len(sources)}
+    missing = []
+    unchecked = []
+    for source_key, source in sources.items():
+        path = source["path"]
+        try:
+            info = await get(f"/media/info?path={quote(path, safe='')}")
+        except (httpx.HTTPError, ValueError):
+            info = None
+        reported_path = info.get("path") if isinstance(info, dict) else None
+        if (not isinstance(info, dict) or info.get("success") is not True or
+                "error" in info or "error_code" in info or
+                info.get("outcome_unknown", False) is not False or
+                type(info.get("exists")) is not bool or
+                not is_absolute_media_path(reported_path) or
+                source_path_key(reported_path) != source_key):
+            unchecked.append(source)
+        elif not info["exists"]:
+            missing.append(source)
+    return {"success": True, "complete": not unknown and not unchecked,
+            "checked_count": len(sources) - len(unchecked), "missing": missing,
+            "unknown_source_item_ids": unknown, "unchecked": unchecked}
 
 
 def report(availability: dict) -> dict:
