@@ -710,6 +710,14 @@ namespace YMM4McpPlugin
             var info = new FileInfo(path);
             if (info.Length < 32)
                 return (false, "EXPORT_FILE_EMPTY", "出力ファイルが小さすぎます", new { output_path = path, bytes = info.Length, format });
+            if (format.Equals("wav", StringComparison.OrdinalIgnoreCase))
+            {
+                var inspected = WavAudioInspector.InspectContainer(path);
+                if (!inspected.Success)
+                    return (false, "EXPORT_VERIFY_FAILED", inspected.Error ?? "WAV の構造を確認できません",
+                        new { output_path = path, bytes = info.Length, format });
+                return (true, "", "", new { output_path = path, bytes = info.Length, format = "wav", has_audio = true, verified = true });
+            }
             Span<byte> header = stackalloc byte[12];
             using (var fs = File.OpenRead(path))
             {
@@ -729,15 +737,6 @@ namespace YMM4McpPlugin
                     average_fps = inspected.AverageFps, audio_sample_rate = inspected.AudioSampleRate,
                     audio_channels = inspected.AudioChannels,
                     verified = true });
-            }
-            if (format.Equals("wav", StringComparison.OrdinalIgnoreCase))
-            {
-                bool riff = header[0] == (byte)'R' && header[1] == (byte)'I' && header[2] == (byte)'F' && header[3] == (byte)'F';
-                bool wave = header[8] == (byte)'W' && header[9] == (byte)'A' && header[10] == (byte)'V' && header[11] == (byte)'E';
-                if (!riff || !wave)
-                    return (false, "EXPORT_VERIFY_FAILED", "WAVヘッダが不正です",
-                        new { output_path = path, bytes = info.Length, format });
-                return (true, "", "", new { output_path = path, bytes = info.Length, format = "wav", has_audio = true, verified = true });
             }
             return (true, "", "", new { output_path = path, bytes = info.Length, format, verified = true });
         }

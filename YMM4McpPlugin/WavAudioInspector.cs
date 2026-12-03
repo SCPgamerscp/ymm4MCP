@@ -16,6 +16,12 @@ namespace YMM4McpPlugin
     internal static class WavAudioInspector
     {
         public static AudioQaReport Inspect(string path, double minSilenceSeconds = 2)
+            => Inspect(path, minSilenceSeconds, scanSamples: true);
+
+        internal static AudioQaReport InspectContainer(string path)
+            => Inspect(path, minSilenceSeconds: 2, scanSamples: false);
+
+        private static AudioQaReport Inspect(string path, double minSilenceSeconds, bool scanSamples)
         {
             if (!double.IsFinite(minSilenceSeconds) || minSilenceSeconds is < 0.1 or > 60)
                 throw new ArgumentException("min_silence_seconds must be in 0.1..60");
@@ -80,6 +86,23 @@ namespace YMM4McpPlugin
                         dataSize = size;
                     }
                     file.Position = next + (size & 1);
+                }
+                if (!scanSamples)
+                {
+                    if (file.Position != end || !fmtSeen || channels <= 0 || rate <= 0 ||
+                        align <= 0 || byteRate == 0 || dataStart < 0 || dataSize == 0)
+                        return Fail("AUDIO_FILE_INVALID", "WAV の書式または音声データが不完全です");
+
+                    // Check PCM and float frame boundaries without limiting WAV
+                    // export acceptance to the formats we can analyse sample by sample.
+                    bool uncompressed = format is 1 or 3;
+                    if (uncompressed && (bits <= 0 || align != channels * ((bits + 7) / 8) ||
+                        byteRate != (long)rate * align || dataSize % align != 0))
+                        return Fail("AUDIO_FILE_INVALID", "WAV の音声フレームサイズが不正です");
+
+                    return new(true, true, null, null, rate, channels,
+                        uncompressed ? (double)dataSize / byteRate : null, null, null,
+                        Array.Empty<AudioQaIssue>(), Array.Empty<AudioQaChannelLevel>());
                 }
                 // A partial chunk header at the end of the RIFF payload is corruption,
                 // not a valid end-of-chunks marker.
