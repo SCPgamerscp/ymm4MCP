@@ -84,9 +84,9 @@ namespace YMM4McpPlugin
                 ItemSnapshotFormatting.Format(RuntimeItemRevisions.GetValue(item, _ => new RuntimeItemRevision()).Generation)
             });
             // UI edits can change the expression without going through MarkItemChanged.
-            if (FacePathMutation.ReadCurrentPath(item) is string facePath)
-                state += "\u001f" + facePath;
-            return Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(state))).ToLowerInvariant();
+            var observedState = FacePathMutation.AddToRevisionState(item, state);
+            return observedState == null ? "" :
+                Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(observedState))).ToLowerInvariant();
         }
 
         private static void MarkItemChanged(object item)
@@ -107,6 +107,8 @@ namespace YMM4McpPlugin
         {
             if (string.IsNullOrWhiteSpace(expectedRevision)) return null;
             string actual = GetItemRevision(item);
+            if (actual.Length == 0)
+                return Failure("FACE_REVISION_UNAVAILABLE", "FacePath を読み取れないため、アイテムのリビジョンを確認できません");
             return string.Equals(actual, expectedRevision, StringComparison.Ordinal)
                 ? null
                 : Failure("REVISION_CONFLICT", "アイテムは取得後に変更されています。最新状態を取得してから再実行してください");

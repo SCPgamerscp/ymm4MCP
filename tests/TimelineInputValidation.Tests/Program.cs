@@ -64,21 +64,28 @@ Equal(true, setterFailed);
 Equal(requestedFacePath, activeFacePath);
 Equal(0, readsAfterFailedSet);
 
+const string itemState = "face fields";
 var nestedFace = new NestedRevisionFaceItem();
-Equal<string?>(null, FacePathMutation.ReadCurrentPath(nestedFace));
+Equal(itemState, FacePathMutation.AddToRevisionState(nestedFace, itemState));
 nestedFace.FaceParameter.FacePath = "C:/faces/happy.png";
-Equal("C:/faces/happy.png", FacePathMutation.ReadCurrentPath(nestedFace));
+Equal(itemState + "\u001fC:/faces/happy.png", FacePathMutation.AddToRevisionState(nestedFace, itemState));
 nestedFace.FaceParameter.FacePath = requestedFacePath;
-Equal(requestedFacePath, FacePathMutation.ReadCurrentPath(nestedFace));
+Equal(itemState + "\u001f" + requestedFacePath, FacePathMutation.AddToRevisionState(nestedFace, itemState));
 
 var directFace = new DirectRevisionFaceItem();
 directFace.FaceParameter.FacePath = "C:/faces/ignored.png";
 directFace.FacePath = "C:/faces/happy.png";
-Equal("C:/faces/happy.png", FacePathMutation.ReadCurrentPath(directFace));
+Equal(itemState + "\u001fC:/faces/happy.png", FacePathMutation.AddToRevisionState(directFace, itemState));
 directFace.FacePath = requestedFacePath;
-Equal(requestedFacePath, FacePathMutation.ReadCurrentPath(directFace));
-Equal<string?>(null, FacePathMutation.ReadCurrentPath(new UnreadableRevisionFaceItem()));
-Equal<string?>(null, FacePathMutation.ReadCurrentPath(new Item(10)));
+Equal(itemState + "\u001f" + requestedFacePath, FacePathMutation.AddToRevisionState(directFace, itemState));
+var intermittentFace = new UnreadableRevisionFaceItem();
+Equal<string?>(null, FacePathMutation.AddToRevisionState(intermittentFace, itemState));
+intermittentFace.StoredPath = requestedFacePath;
+Equal<string?>(null, FacePathMutation.AddToRevisionState(intermittentFace, itemState));
+intermittentFace.Readable = true;
+Equal(itemState + "\u001f" + requestedFacePath, FacePathMutation.AddToRevisionState(intermittentFace, itemState));
+Equal<string?>(null, FacePathMutation.AddToRevisionState(new MissingRevisionFaceItem(), itemState));
+Equal(itemState, FacePathMutation.AddToRevisionState(new Item(10), itemState));
 
 Equal(7, TimelineInputValidation.GetInt(Body("{}"), "frame", 7));
 Equal(-1, TimelineInputValidation.GetInt(Body("{\"frame\":-1}"), "frame", 7));
@@ -331,5 +338,10 @@ sealed class DirectRevisionFaceItem
 
 sealed class UnreadableRevisionFaceItem
 {
-    public string FacePath => throw new InvalidOperationException("Injected FacePath getter failure");
+    public string StoredPath { get; set; } = "C:/faces/happy.png";
+    public bool Readable { get; set; }
+    public string FacePath => Readable ? StoredPath :
+        throw new InvalidOperationException("Injected FacePath getter failure");
 }
+
+sealed class MissingRevisionFaceItem { }

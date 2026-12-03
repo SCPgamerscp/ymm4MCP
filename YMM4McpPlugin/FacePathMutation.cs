@@ -12,22 +12,31 @@ namespace YMM4McpPlugin
             item.GetType().GetProperties(ItemProperties)
                 .FirstOrDefault(p => p.Name.Contains("FaceParameter") || p.Name.Contains("FaceParam"));
 
-        internal static string? ReadCurrentPath(object item)
+        internal static string? AddToRevisionState(object item, string state)
         {
             if (!item.GetType().Name.Contains("Face", StringComparison.OrdinalIgnoreCase))
-                return null;
+                return state;
             try
             {
-                var direct = item.GetType().GetProperty("FacePath", ItemProperties);
-                if (direct != null)
-                    return direct.GetValue(item) as string;
-                var parameters = FindFaceParameter(item)?.GetValue(item);
-                return parameters?.GetType().GetProperty("FacePath", ItemProperties)
-                    ?.GetValue(parameters) as string;
+                var property = item.GetType().GetProperty("FacePath", ItemProperties);
+                object? owner = item;
+                if (property == null)
+                {
+                    owner = FindFaceParameter(item)?.GetValue(item);
+                    property = owner?.GetType().GetProperty("FacePath", ItemProperties);
+                }
+                if (property == null || owner == null)
+                    return null;
+                return property.GetValue(owner) switch
+                {
+                    string path => state + "\u001f" + path,
+                    null => state, // A readable property may have no expression selected.
+                    _ => null
+                };
             }
             catch (Exception)
             {
-                // A transient host getter failure must not break timeline listing.
+                // The item can still be listed, but its revision is unavailable.
                 return null;
             }
         }

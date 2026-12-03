@@ -40,6 +40,15 @@ class ExpressionTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result["error_code"], "FACE_TIMELINE_UNAVAILABLE")
         post.assert_not_awaited()
 
+    async def test_unavailable_face_revision_never_authorizes_an_expression(self):
+        items = {**ITEMS, "items": [{**ITEMS["items"][0], "revision": ""}]}
+        with patch.object(server, "ymm4_get", AsyncMock(return_value=items)), \
+             patch.object(server, "ymm4_post", new_callable=AsyncMock) as post:
+            for dry_run in (True, False):
+                result = await server.dispatch({**ARGS, "dry_run": dry_run})
+                self.assertEqual(result["error_code"], "FACE_REVISION_UNAVAILABLE")
+            post.assert_not_awaited()
+
     async def test_apply_uses_current_revision(self):
         with patch.object(server, "ymm4_get", AsyncMock(return_value=ITEMS)), \
              patch.object(server, "ymm4_post", AsyncMock(return_value=VERIFIED)) as post:

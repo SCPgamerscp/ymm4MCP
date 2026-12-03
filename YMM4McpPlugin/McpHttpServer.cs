@@ -1228,6 +1228,8 @@ namespace YMM4McpPlugin
                 if (results.Count > 0)
                     return (object)new { success = false, changed = false, error_code = "FACE_PARAM_INVALID", results };
                 var guardedModel = expectedTimelineId != null && activeVm != null ? GetMainModel(activeVm) : null;
+                if (verifyFacePath && RevisionConflict(targetItem, expectedRevision) is { } lateConflict)
+                    return lateConflict;
                 if (!MatchesTimeline())
                     return Failure("FACE_TIMELINE_CHANGED", "表情の変更対象のタイムラインが切り替わりました");
                 string? facePath = null;
@@ -1271,14 +1273,15 @@ namespace YMM4McpPlugin
                 var identity = GetItemIdentity(targetItem).id;
                 var revision = GetItemRevision(targetItem);
                 bool timelineChanged = !MatchesTimeline();
-                bool complete = !timelineChanged && changed && results.Count == pending.Count &&
+                bool revisionUnavailable = verifyFacePath && revision.Length == 0;
+                bool complete = !timelineChanged && !revisionUnavailable && changed && results.Count == pending.Count &&
                     results.All(result => result.EndsWith("=OK", StringComparison.Ordinal));
                 return (object)new { success = complete, changed, item_id = identity, revision, results,
                     face_path = facePath, timeline_id = timelineChanged ? null : expectedTimelineId,
                     error_code = complete ? null : timelineChanged ? "FACE_TIMELINE_CHANGED"
-                        : setterOutcomeUnknown ? "FACE_PARAM_UNVERIFIED"
+                        : setterOutcomeUnknown || revisionUnavailable ? "FACE_PARAM_UNVERIFIED"
                         : changed ? "FACE_PARAM_PARTIAL" : "FACE_PARAM_UNCHANGED",
-                    outcome_unknown = timelineChanged || setterOutcomeUnknown || (changed && !complete) };
+                    outcome_unknown = timelineChanged || setterOutcomeUnknown || revisionUnavailable || (changed && !complete) };
             });
         }
 
