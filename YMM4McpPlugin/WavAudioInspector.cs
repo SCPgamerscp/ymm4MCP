@@ -16,12 +16,12 @@ namespace YMM4McpPlugin
     internal static class WavAudioInspector
     {
         public static AudioQaReport Inspect(string path, double minSilenceSeconds = 2)
-            => Inspect(path, minSilenceSeconds, scanSamples: true);
+            => Inspect(path, minSilenceSeconds, scanSamples: true)!;
 
-        internal static AudioQaReport InspectContainer(string path)
-            => Inspect(path, minSilenceSeconds: 2, scanSamples: false);
+        internal static string? GetContainerError(string path)
+            => Inspect(path, minSilenceSeconds: 2, scanSamples: false)?.Error;
 
-        private static AudioQaReport Inspect(string path, double minSilenceSeconds, bool scanSamples)
+        private static AudioQaReport? Inspect(string path, double minSilenceSeconds, bool scanSamples)
         {
             if (!double.IsFinite(minSilenceSeconds) || minSilenceSeconds is < 0.1 or > 60)
                 throw new ArgumentException("min_silence_seconds must be in 0.1..60");
@@ -100,9 +100,7 @@ namespace YMM4McpPlugin
                         byteRate != (long)rate * align || dataSize % align != 0))
                         return Fail("AUDIO_FILE_INVALID", "WAV の音声フレームサイズが不正です");
 
-                    return new(true, true, null, null, rate, channels,
-                        uncompressed ? (double)dataSize / byteRate : null, null, null,
-                        Array.Empty<AudioQaIssue>(), Array.Empty<AudioQaChannelLevel>());
+                    return null;
                 }
                 // A partial chunk header at the end of the RIFF payload is corruption,
                 // not a valid end-of-chunks marker.

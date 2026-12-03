@@ -712,9 +712,8 @@ namespace YMM4McpPlugin
                 return (false, "EXPORT_FILE_EMPTY", "出力ファイルが小さすぎます", new { output_path = path, bytes = info.Length, format });
             if (format.Equals("wav", StringComparison.OrdinalIgnoreCase))
             {
-                var inspected = WavAudioInspector.InspectContainer(path);
-                if (!inspected.Success)
-                    return (false, "EXPORT_VERIFY_FAILED", inspected.Error ?? "WAV の構造を確認できません",
+                if (WavAudioInspector.GetContainerError(path) is string error)
+                    return (false, "EXPORT_VERIFY_FAILED", error,
                         new { output_path = path, bytes = info.Length, format });
                 return (true, "", "", new { output_path = path, bytes = info.Length, format = "wav", has_audio = true, verified = true });
             }
