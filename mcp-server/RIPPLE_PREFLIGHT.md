@@ -147,9 +147,10 @@ of a comparison with identity data returns `RIPPLE_TIMELINE_UNAVAILABLE`.
 When both snapshots omit the field, the legacy item comparison still runs
 and reports `timeline_identity_checked=false`.
 
-When either surrounding `/api/project` response supplies `timeline_id`,
-both project responses and the inventory must identify the same active
-timeline. This detects timeline switches within a single saved project.
+If any of the two surrounding `/api/project` responses or the inventory
+reports a `timeline_id` field, all three must identify the same active
+timeline. An inventory ID alone cannot associate the items with the saved
+project. Legacy hosts may omit the field from all three responses.
 
 The surrounding project reads must also agree on the reported `fps`, `width`,
 and `height`. Capture records available values in

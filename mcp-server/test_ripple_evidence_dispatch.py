@@ -150,6 +150,7 @@ class RippleEvidenceDispatchTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_captured_timeline_identity_must_match_live_readback(self):
         timeline_id = "timeline:" + "a" * 32
+        project = {**PROJECT, "timeline_id": timeline_id}
         before = {**BEFORE, "timeline_id": timeline_id}
         for after, expected_error in (
             ({**AFTER, "timeline_id": timeline_id}, None),
@@ -160,7 +161,7 @@ class RippleEvidenceDispatchTests(unittest.IsolatedAsyncioTestCase):
         ):
             with self.subTest(after=after), \
                     patch.object(server, "ymm4_get", AsyncMock(side_effect=[
-                        PROJECT, before, PROJECT, PROJECT, after, PROJECT])), \
+                        project, before, project, project, after, project])), \
                     patch.object(server, "ymm4_post", new_callable=AsyncMock) as post:
                 plan = await server.dispatch(self.plan_args())
                 self.assertTrue(plan["timeline_identity_captured"])
@@ -176,8 +177,28 @@ class RippleEvidenceDispatchTests(unittest.IsolatedAsyncioTestCase):
         with patch.object(server, "ymm4_get", AsyncMock(side_effect=[
                 PROJECT, {**BEFORE, "timeline_id": None}, PROJECT])):
             plan = await server.dispatch(self.plan_args())
-        self.assertEqual(plan["error_code"], "RIPPLE_EVIDENCE_UNAVAILABLE")
+        self.assertEqual(plan["error_code"], "RIPPLE_TIMELINE_UNAVAILABLE")
         self.assertNotIn("plan_id", plan)
+
+    async def test_inventory_identity_requires_matching_project_receipts(self):
+        timeline_id = "timeline:" + "a" * 32
+        project = {**PROJECT, "timeline_id": timeline_id}
+        before = {**BEFORE, "timeline_id": timeline_id}
+        after = {**AFTER, "timeline_id": timeline_id}
+        with patch.object(server, "ymm4_get", AsyncMock(side_effect=[PROJECT, before, PROJECT])):
+            unavailable = await server.dispatch(self.plan_args())
+        self.assertEqual(unavailable.get("error_code"), "RIPPLE_TIMELINE_UNAVAILABLE")
+        self.assertNotIn("plan_id", unavailable)
+
+        with patch.object(server, "ymm4_get", AsyncMock(side_effect=[
+                project, before, project, PROJECT, after, PROJECT])), \
+             patch.object(server, "ymm4_post", new_callable=AsyncMock) as post:
+            plan = await server.dispatch(self.plan_args())
+            verification = await server.dispatch({
+                "action": "verify_ripple_delete", "plan_id": plan["plan_id"]})
+        self.assertFalse(verification["passed"])
+        self.assertEqual(verification["error_code"], "RIPPLE_TIMELINE_UNAVAILABLE")
+        post.assert_not_awaited()
 
     async def test_project_switch_during_capture_fails_without_plan_handle(self):
         with patch.object(server, "ymm4_get", new_callable=AsyncMock,

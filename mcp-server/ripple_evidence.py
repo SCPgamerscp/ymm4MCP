@@ -89,10 +89,10 @@ def snapshot_project_error(project_before, snapshot, project_after):
         return "RIPPLE_PROJECT_SETTINGS_UNAVAILABLE"
     if before_settings != after_settings:
         return "RIPPLE_PROJECT_SETTINGS_CHANGED"
-    if "timeline_id" not in project_before and "timeline_id" not in project_after:
-        return None
     if not isinstance(snapshot, dict):
         return "RIPPLE_TIMELINE_UNAVAILABLE"
+    if all("timeline_id" not in observation for observation in (project_before, snapshot, project_after)):
+        return None
     try:
         before_id = snapshot_timeline_id(project_before)
         snapshot_id = snapshot_timeline_id(snapshot)
