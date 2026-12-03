@@ -540,6 +540,13 @@ def _placement_mismatches(item, current):
             if item[f"{field}_source"] == "explicit" and current.get(field) != item[field]]
 
 
+def observed_next_frame(item, gap):
+    """Return the placement cursor using only the host's actual item timing."""
+    frame = integer(item.get("frame"), "actual frame")
+    length = integer(item.get("length"), "actual length", 1)
+    return integer(frame + length + gap, "next frame")
+
+
 def diff_plan(plan, current_items=None, bindings=None, character_names=None):
     if current_items is None:
         current_items = []
@@ -687,21 +694,21 @@ def diff_plan(plan, current_items=None, bindings=None, character_names=None):
             continue
         ops.append({**item, "op": "add", "payload": add_payload(item), "reason": "missing"})
 
-    # Later sequential items use the actual end of a retained voice as their
-    # placement cursor. An estimate cannot substitute for unreadable timing.
+    # Later sequential items use the actual end of a retained voice or media
+    # clip whose length was deferred to the host.
     for op in ops:
-        if op["op"] != "keep" or op["kind"] != "voice":
+        if op["op"] != "keep" or (op["kind"] != "voice" and op["length_source"] != "deferred"):
             continue
         current = current_by_id[op["item_id"]]
         try:
-            frame = integer(current.get("frame"), "voice frame")
-            length = integer(current.get("length"), "voice length", 1)
-            integer(frame + length + plan["gap"], "next frame")
+            observed_next_frame(current, plan["gap"])
         except ValueError:
             warnings.append({"code": "CONTENT_STATE_CONFLICT", "severity": "error",
-                             "reason": "VOICE_TIMING_UNVERIFIED", "id": op["id"],
+                             "reason": ("VOICE_TIMING_UNVERIFIED" if op["kind"] == "voice"
+                                        else "MEDIA_TIMING_UNVERIFIED"),
+                             "id": op["id"],
                              "item_id": op["item_id"],
-                             "message": "再利用する音声の開始位置または実尺を確認できません"})
+                             "message": "再利用するアイテムの開始位置または実尺を確認できません"})
 
     for current in current_items:
         if isinstance(current, dict) and current.get("item_id") not in claimed:

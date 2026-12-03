@@ -2080,6 +2080,12 @@ async def run_edit_plan(args: dict, dry_run: bool) -> dict:
             mismatches = [field for field in ("frame", "layer", "length")
                           if field in payload and (field in res or "verified" in res) and
                           (type(res.get(field)) is not int or res[field] != payload[field])]
+            try:
+                next_frame = editplan.observed_next_frame(res, gap)
+            except ValueError:
+                next_frame = None
+                if op["length_source"] == "deferred" and not mismatches:
+                    mismatches.append("timing")
             if res.get("verified", True) is not True:
                 mismatches.append("verified")
             if mismatches:
@@ -2099,11 +2105,7 @@ async def run_edit_plan(args: dict, dry_run: bool) -> dict:
                         "observed": {field: res.get(field) for field in mismatches}},
                 }
             scene_bindings.append({"id": op["id"], "item_id": item_id, "revision": res.get("revision")})
-            try:
-                length = integer(res.get("length"), "actual length", 1)
-                actual_frame = integer(res.get("frame"), "actual frame")
-                next_frame = integer(actual_frame + length + gap, "next frame")
-            except ValueError:
+            if next_frame is None:
                 if op["kind"] == "voice":
                     return await _partial_edit_result(
                         plan, error_code="VOICE_LENGTH_UNKNOWN",

@@ -667,6 +667,54 @@ class EditPlanDispatchTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(result["conflicts"][0]["candidate_item_ids"],
                              ["native:clip", "native:duplicate"])
 
+    async def test_unconfirmed_reused_media_duration_stops_later_edits(self):
+        request = one_video_plan()
+        request["plan"]["gap"] = 1
+        planned = request["plan"]["scenes"][0]["items"]
+        del planned[0]["length"]
+        planned.append({"id": "after", "type": "text", "text": "next", "length": 10})
+        for timing in ({"length": None}, {"length": 0}, {"length": True}, {"length": 2_147_483_647}):
+            # The missing / unreadable duration is the only reason not to
+            # reuse this matching video as the anchor for the next item.
+            existing = video_item(**timing)
+            for action in ("plan_edit", "apply_edit", "reconcile_edit"):
+                with self.subTest(timing=timing, action=action):
+                    get, patch_post = self._patches([existing], [], {"success": False})
+                    with get, patch_post as post:
+                        result = await server.dispatch({"action": action, **request})
+                    post.assert_not_awaited()
+                    if action == "plan_edit":
+                        self.assertFalse(result["passed"])
+                        warnings = result["warnings"]
+                    else:
+                        self.assertEqual(result["error_code"], "EDIT_STATE_CONFLICT")
+                        warnings = result["conflicts"]
+                    self.assertIn("MEDIA_TIMING_UNVERIFIED", {row.get("reason") for row in warnings})
+
+    async def test_unconfirmed_new_media_duration_does_not_place_a_following_item(self):
+        request = one_video_plan()
+        request["plan"]["gap"] = 1
+        planned = request["plan"]["scenes"][0]["items"]
+        del planned[0]["length"]
+        planned.append({"id": "after", "type": "text", "text": "next", "length": 10})
+        for actual_length in (None, False, 0, 2_147_483_647):
+            with self.subTest(actual_length=actual_length):
+                mutations = []
+
+                async def reply(path, body, **kwargs):
+                    mutations.append(path)
+                    if path == "/items/video":
+                        return {"success": True, "item_id": "native:clip", "revision": "r1",
+                                "frame": 0, "layer": 1, "length": actual_length}
+                    return {"success": False}
+
+                get, post = self._patches([], [], reply)
+                with get, post:
+                    result = await server.dispatch({"action": "apply_edit", **request})
+                self.assertEqual(mutations, ["/items/video"])
+                self.assertEqual(result["error_code"], "EDIT_ADD_PLACEMENT_UNVERIFIED")
+                self.assertTrue(result["outcome_unknown"])
+
     async def test_missing_media_source_prevents_duplicate_writes(self):
         current = [video_item(source_path=None, text="PLAY.MP4")]
         get, post = self._patches(current, [], {"success": True})
