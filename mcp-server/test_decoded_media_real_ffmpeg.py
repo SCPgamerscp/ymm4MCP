@@ -132,13 +132,16 @@ class RealFfmpegExportQaTests(unittest.TestCase):
         self.assertTrue(self.inspect(sample_seconds=1, max_silence_seconds=3)["passed"])
 
     def test_silence_gate_detects_a_gap_between_audio_packets(self):
-        path = Path(self.directory.name) / "audio-timestamp-gap.mp4"
+        path = Path(self.directory.name) / "audio-timestamp-gap.mov"
         subprocess.run([
             "ffmpeg", "-hide_banner", "-loglevel", "error", "-nostdin", "-y",
             "-f", "lavfi", "-i", "testsrc2=s=64x64:r=10:d=8",
             "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000:d=8",
             "-af", "aselect='not(between(t,1.3,2.7))'",
-            "-c:v", "mpeg4", "-c:a", "aac", str(path),
+            # Fragment timestamps expose the gap without depending on how
+            # an AAC encoder or decoder fills irregular packet durations.
+            "-c:v", "mpeg4", "-g", "1", "-c:a", "pcm_s16le",
+            "-movflags", "+frag_keyframe+empty_moov+default_base_moof", str(path),
         ], check=True, capture_output=True, timeout=30)
 
         short_samples = qa.inspect(str(path), sample_seconds=1, max_silence_seconds=0.5)
