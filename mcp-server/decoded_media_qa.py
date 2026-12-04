@@ -1550,10 +1550,14 @@ def inspect(path, *, require_audio=True, sample_seconds=8, full_decode=False,
                 f"silencedetect=noise=-50dB:d={sample_silence_seconds:.6f},"
                 "astats=metadata=0:reset=0")
             command = ["ffmpeg", "-hide_banner", "-nostdin", "-nostats", "-v", "info", "-xerror"]
-            # Even a zero input seek may jump to the first video keyframe,
-            # skipping audio that precedes the video in the first sample.
-            audio_lead_in = start == 0 and kind == "audio" and signal_active_start < latest_video_start
-            if not audio_lead_in:
+            # Input seeks before a video track starts can jump to its first
+            # keyframe and skip the earlier audio. Decode from the start for
+            # those windows and trim before measuring, retaining window-relative PTS.
+            if kind == "audio" and start + signal_active_start < latest_video_start:
+                end_seconds = format(start + length, ".6f")
+                signal_filter = (f"atrim=start={seek_seconds}:end={end_seconds},"
+                                 f"asetpts=PTS-{seek_seconds}/TB,{signal_filter}")
+            else:
                 command.extend(("-ss", seek_seconds))
             command.extend([
                 "-i", str(target), "-t", format(length, ".6f"),

@@ -77,6 +77,31 @@ class RealFfmpegExportQaTests(unittest.TestCase):
         self.assertTrue(any(peak["sample_start_seconds"] == 0
                             for peak in report["audio_peaks"]), report)
 
+    def test_middle_audio_sample_before_video_reports_silence_at_export_time(self):
+        path = Path(self.directory.name) / "audio-lead-in-with-middle-silence.mp4"
+        subprocess.run([
+            "ffmpeg", "-hide_banner", "-loglevel", "error", "-nostdin", "-y",
+            "-itsoffset", "4.5", "-f", "lavfi", "-i", "color=c=blue:s=64x64:r=10:d=1.5",
+            "-f", "lavfi", "-i",
+            "aevalsrc='if(between(t,2.65,3.35),0,0.1*sin(2*PI*440*t))':s=48000:d=6",
+            "-c:v", "mpeg4", "-c:a", "aac", str(path),
+        ], check=True, capture_output=True, timeout=30)
+
+        report = qa.inspect(str(path), sample_seconds=1, max_silence_seconds=0.5)
+
+        self.assertTrue(report["success"], report)
+        codes = {issue["code"] for issue in report["issues"]}
+        self.assertNotIn("EXPORT_DECODE_FAILED", codes, report)
+        self.assertIn("EXPORT_SILENCE_DURATION_EXCEEDED", codes, report)
+        self.assertFalse(report["passed"], report)
+        self.assertEqual(len(report["long_silences"]), 1, report)
+        silence = report["long_silences"][0]
+        self.assertEqual(silence["sample_start_seconds"], 2.5)
+        self.assertAlmostEqual(silence["video_start_seconds"], 2.65, delta=0.02)
+        self.assertAlmostEqual(silence["video_end_seconds"], 3.35, delta=0.02)
+        relaxed = qa.inspect(str(path), sample_seconds=1, max_silence_seconds=0.8)
+        self.assertTrue(relaxed["passed"], relaxed)
+
     def test_sampled_silence_limit_counts_contiguous_one_second_windows(self):
         report = self.inspect(sample_seconds=1, max_silence_seconds=2)
 
