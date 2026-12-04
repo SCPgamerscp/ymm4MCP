@@ -27,6 +27,20 @@ Check(await ExportTaskDeadline.WaitForCompletion(
     never.Task, DateTime.UtcNow.AddMilliseconds(50), CancellationToken.None) == ExportTaskOutcome.TimedOut,
     "A hung native export must time out");
 
+var nativeDeadline = new DateTime(2026, 11, 1, 0, 0, 1, DateTimeKind.Utc);
+foreach (bool nativeResult in new[] { true, false })
+{
+    var nativeCompletion = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+    var clock = nativeDeadline.AddSeconds(-1);
+    var wait = ExportTaskDeadline.WaitForCompletion(nativeCompletion.Task, nativeDeadline,
+        CancellationToken.None, () => clock);
+    // Advance the job's clock without waiting for the timer to be scheduled.
+    clock = nativeDeadline;
+    nativeCompletion.SetResult(nativeResult);
+    Check(await wait == ExportTaskOutcome.TimedOut,
+        "A native result first observed at the deadline must time out, regardless of its value");
+}
+
 bool failed = false;
 try
 {

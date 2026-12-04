@@ -34,11 +34,13 @@ namespace YMM4McpPlugin
         // The native export Task may never complete. Cancellation and timeout
         // must both interrupt the MCP job's wait without blocking the edit lock.
         internal static async Task<ExportTaskOutcome> WaitForCompletion(
-            Task nativeTask, DateTime deadlineUtc, CancellationToken cancellationToken)
+            Task nativeTask, DateTime deadlineUtc, CancellationToken cancellationToken,
+            Func<DateTime>? utcNow = null)
         {
             ArgumentNullException.ThrowIfNull(nativeTask);
+            utcNow ??= static () => DateTime.UtcNow;
             cancellationToken.ThrowIfCancellationRequested();
-            var remaining = deadlineUtc - DateTime.UtcNow;
+            var remaining = deadlineUtc - utcNow();
             if (remaining <= TimeSpan.Zero) return ExportTaskOutcome.TimedOut;
 
             using var timerCancellation = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
@@ -48,6 +50,9 @@ namespace YMM4McpPlugin
             if (completed != nativeTask) return ExportTaskOutcome.TimedOut;
 
             timerCancellation.Cancel();
+            // A delayed timer and a native completion can both become ready
+            // after the deadline. Winning WhenAny alone does not prove timeliness.
+            if (utcNow() >= deadlineUtc) return ExportTaskOutcome.TimedOut;
             await nativeTask; // Propagate native exporter errors to the job handler.
             if (nativeTask is Task<bool> result && !await result)
                 return ExportTaskOutcome.Failed;
