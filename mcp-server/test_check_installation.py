@@ -134,6 +134,37 @@ class InstallationAcceptanceTests(unittest.TestCase):
         with self.assertRaisesRegex(InstallationError, "Installation files changed"):
             self.inspect()
 
+    def test_imported_source_change_during_stdio_probe_invalidates_acceptance(self):
+        module = self.server / "ymm4_connection.py"
+        module.write_text("old module")
+        original = module.stat()
+
+        def probe(_python, _server, *, env, expected_port):
+            module.write_text("new module")
+            os.utime(module, ns=(original.st_atime_ns, original.st_mtime_ns))
+            return {"tool_count": 4, "status_port": expected_port}
+
+        self.mcp.side_effect = probe
+        with self.assertRaisesRegex(InstallationError, "Installation files changed.*ymm4_connection.py"):
+            self.inspect()
+
+    def test_python_module_added_or_removed_during_stdio_probe_invalidates_acceptance(self):
+        module = self.server / "typing.py"
+
+        def probe(_python, _server, *, env, expected_port):
+            if module.exists():
+                module.unlink()
+            else:
+                module.write_text("# newly installed module")
+            return {"tool_count": 4, "status_port": expected_port}
+
+        self.mcp.side_effect = probe
+        for started_present in (False, True):
+            with self.subTest(started_present=started_present):
+                self.assertEqual(module.exists(), started_present)
+                with self.assertRaisesRegex(InstallationError, "Installation (files|Python modules) changed"):
+                    self.inspect()
+
     def test_same_size_file_change_with_unchanged_metadata_is_detected(self):
         descriptor = self.server.parent / "connection.json"
         descriptor.write_text("test")

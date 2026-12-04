@@ -112,6 +112,15 @@ def _initialized_config_paths(local_appdata: Path, appdata: Path):
     return paths
 
 
+def _installed_python_sources(root: Path) -> set[Path]:
+    """List local Python modules loaded from the installed server directory."""
+    try:
+        return {path for path in root.iterdir() if path.suffix.lower() == ".py"
+                and not path.name.lower().startswith("test_") and not path.is_dir()}
+    except OSError as exc:
+        raise InstallationError("Cannot list persistent installation Python modules") from exc
+
+
 def _authenticated_status_for_profile(status_check, profile_env):
     """Probe using exactly this Claude profile's YMM4 connection overrides.
 
@@ -145,8 +154,10 @@ def inspect_installation(local_appdata: Path, appdata: Path, *,
     root = local_appdata / "YMM4MCP" / "mcp-server"
     python = root / ".venv" / "Scripts" / "python.exe"
     server = root / "server.py"
+    installed_sources = _installed_python_sources(root)
     installed_files = {path: _installation_file_signature(path)
-                       for path in (python, server, root / "requirements.txt")}
+                       for path in (python, server, root / "requirements.txt",
+                                    *sorted(installed_sources - {server}))}
     configs = _initialized_config_paths(local_appdata, appdata)
     if not configs:
         raise InstallationError("No initialized Claude Desktop configuration was found")
@@ -295,6 +306,8 @@ def inspect_installation(local_appdata: Path, appdata: Path, *,
             raise InstallationError("Connection descriptor changed during acceptance check (connection.json)") from None
         if current != original:
             raise InstallationError("Connection descriptor changed during acceptance check (connection.json)")
+    if _installed_python_sources(root) != installed_sources:
+        raise InstallationError("Installation Python modules changed during acceptance check")
     return {"success": True, "persistent_install": True,
             "claude_profiles_checked": len(configs),
             "authenticated_status": "running", "port": status["port"],
