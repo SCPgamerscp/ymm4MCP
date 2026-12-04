@@ -818,7 +818,8 @@ async def run_bgm_ducking(args: dict) -> dict:
                 "expected_snapshot_hash": expected_snapshot, "actual_snapshot_hash": snapshot_hash,
                 "applied": []}
     key_path = f"/items/keyframes?item_id={quote(item_id, safe='')}&prop=Volume"
-    baseline, error = _bgm_volume_baseline(await ymm4_get(key_path), bgm, timeline_id)
+    initial_volume = await ymm4_get(key_path)
+    baseline, error = _bgm_volume_baseline(initial_volume, bgm, timeline_id)
     if error is not None:
         return {"success": False, **error}
     if expected_baseline is not None and baseline != expected_baseline:
@@ -838,12 +839,19 @@ async def run_bgm_ducking(args: dict) -> dict:
     if (not isinstance(project, dict) or project.get("success") is not True or
             "error" in project or "error_code" in project or
             project.get("outcome_unknown", False) is not False or
+            project.get("hasUnsavedChanges", False) is not False or
             project.get("isSaved") is not True):
         return {"success": False, "error_code": "PROJECT_SAVE_REQUIRED", "details": project}
+    if "timeline_id" in project and project["timeline_id"] != timeline_id:
+        return {"success": False, "error_code": "BGM_DUCKING_PROJECT_CONFLICT", "applied": []}
     try:
         expected_project = project_identity(project)
+        volume_project = (project_identity({"success": True, "projectPath": initial_volume["project_path"]})
+                          if "project_path" in initial_volume else expected_project)
     except ValueError:
         return {"success": False, "error_code": "BGM_DUCKING_PROJECT_UNAVAILABLE", "applied": []}
+    if volume_project != expected_project:
+        return {"success": False, "error_code": "BGM_DUCKING_PROJECT_CONFLICT", "applied": []}
     active_path = project["projectPath"]
     try:
         checkpoint = await ymm4_post("/edits/checkpoint", {"backup": True, "reason": "Before BGM ducking"})
@@ -987,6 +995,16 @@ async def run_bgm_ducking(args: dict) -> dict:
                                     expected_timeline_id=timeline_id):
         return {"success": False, "error_code": "BGM_DUCKING_VERIFY_FAILED",
                 "applied": applied, "backup_path": backup, "details": checked, "outcome_unknown": True}
+    if "timeline_id" in project or "project_path" in checked:
+        try:
+            verified_project = project_identity(
+                {"success": True, "projectPath": checked.get("project_path")})
+        except ValueError:
+            return {"success": False, "error_code": "BGM_DUCKING_VERIFY_UNKNOWN", "check": "project",
+                    "applied": applied, "backup_path": backup, "outcome_unknown": True}
+        if verified_project != expected_project:
+            return {"success": False, "error_code": "BGM_DUCKING_VERIFY_FAILED", "check": "project",
+                    "applied": applied, "backup_path": backup, "outcome_unknown": True}
     try:
         final_inventory = await ymm4_get("/items")
     except (httpx.HTTPError, ValueError) as exc:

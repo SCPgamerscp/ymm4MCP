@@ -160,6 +160,30 @@ class DuckingHostIdentityTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(post.await_count, 1)
         guard.assert_not_awaited()
 
+    async def test_project_timeline_switch_does_not_create_a_ducking_backup(self):
+        project = {"success": True, "isSaved": True, "projectPath": BACKUP["project_path"]}
+        for observed in ("timeline:" + "b" * 32, None):
+            with (self.subTest(observed=observed),
+                  patch.object(server, "ymm4_get", AsyncMock(side_effect=[
+                      ITEMS, KEYS, {**project, "timeline_id": observed}])),
+                  patch.object(server, "ymm4_post", AsyncMock(return_value={})) as post):
+                result = await server.dispatch({
+                    "action": "duck_bgm", "bgm_item_id": "bgm:1", "dry_run": False})
+                self.assertEqual(result["error_code"], "BGM_DUCKING_PROJECT_CONFLICT")
+                self.assertEqual(result["applied"], [])
+                post.assert_not_awaited()
+
+    async def test_save_as_after_the_baseline_read_does_not_create_a_backup(self):
+        project = {"success": True, "isSaved": True, "projectPath": BACKUP["project_path"],
+                   "timeline_id": ITEMS["timeline_id"]}
+        baseline = {**KEYS, "project_path": "C:/Projects/original.ymmp"}
+        with (patch.object(server, "ymm4_get", AsyncMock(side_effect=[ITEMS, baseline, project])),
+              patch.object(server, "ymm4_post", AsyncMock(return_value={})) as post):
+            result = await server.dispatch({
+                "action": "duck_bgm", "bgm_item_id": "bgm:1", "dry_run": False})
+        self.assertEqual(result["error_code"], "BGM_DUCKING_PROJECT_CONFLICT")
+        post.assert_not_awaited()
+
     async def test_a_backup_from_another_project_cannot_authorize_ducking(self):
         project = {"success": True, "isSaved": True, "projectPath": "C:/Projects/episode.ymmp"}
         for path, code in (("C:/Projects/other.ymmp", "BGM_DUCKING_PROJECT_CONFLICT"),
@@ -203,8 +227,10 @@ class DuckingHostIdentityTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(post.await_count, 1)
 
     async def _apply(self, mutation_responses, *, final_readback=None,
-                     final_inventory=FINAL_ITEMS, selection=None):
-        gets = [ITEMS, KEYS, {"success": True, "isSaved": True, "projectPath": "C:/Projects/episode.ymmp"}, KEYS]
+                     final_inventory=FINAL_ITEMS, selection=None, project=None):
+        if project is None:
+            project = {"success": True, "isSaved": True, "projectPath": BACKUP["project_path"]}
+        gets = [ITEMS, KEYS, project, KEYS]
         if final_readback is not None:
             gets.extend([final_readback, final_inventory])
         args = {"action": "duck_bgm", "bgm_item_id": "bgm:1", "dry_run": False}
@@ -217,6 +243,28 @@ class DuckingHostIdentityTests(unittest.IsolatedAsyncioTestCase):
                            AsyncMock(return_value=None))):
             result = await server.dispatch(args)
         return result, post.await_args_list
+
+    async def test_final_volume_receipt_checks_the_original_project_path(self):
+        project = {"success": True, "isSaved": True, "projectPath": BACKUP["project_path"],
+                   "timeline_id": ITEMS["timeline_id"]}
+        for observed, expected in (
+            ("C:/PROJECTS/EPISODE.YMMP", None),
+            ("C:/Projects/renamed.ymmp", "BGM_DUCKING_VERIFY_FAILED"),
+            (None, "BGM_DUCKING_VERIFY_UNKNOWN"),
+        ):
+            with self.subTest(observed=observed):
+                report = readback()
+                if observed is not None:
+                    report["project_path"] = observed
+                result, calls = await self._apply(mutation_receipts(), final_readback=report,
+                                                  project=project)
+                self.assertEqual(result.get("error_code"), expected)
+                self.assertEqual(result.get("verified", False), expected is None)
+                self.assertEqual(len(calls), 5)
+                if expected:
+                    self.assertIs(result["outcome_unknown"], True)
+                    self.assertEqual(result["check"], "project")
+                    self.assertEqual(result["backup_path"], BACKUP["backup_path"])
 
     async def test_mutation_echo_for_other_item_stops_chain(self):
         result, calls = await self._apply([

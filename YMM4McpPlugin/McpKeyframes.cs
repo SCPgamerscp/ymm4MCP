@@ -97,6 +97,7 @@ namespace YMM4McpPlugin
                 return (object)new
                 {
                     success = true,
+                    project_path = prop == "Volume" ? CurrentProjectPath() : null,
                     item_id = identity.id,
                     revision = GetItemRevision(item),
                     identity_persistent = identity.persistent,

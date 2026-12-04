@@ -317,6 +317,8 @@ namespace YMM4McpPlugin
             {
                 var vm = GetMainViewModel();
                 if (vm == null) return (object)new { error = "MainViewModel取得失敗" };
+                var tvm = GetPropObj(vm, "ActiveTimelineViewModel");
+                var timelineId = tvm == null ? null : GetTimelineId(GetTimelineModel(tvm));
                 var model = GetMainModel(vm);
                 string? path = GetPropValue(vm, "ProjectFilePath")?.ToString() ?? (model == null ? null : GetPropObj(model, "ProjectFilePath")?.ToString());
                 object? savedValue = GetPropValue(vm, "IsSaved") ?? (model == null ? null : GetPropValue(model, "IsSaved"));
@@ -325,7 +327,9 @@ namespace YMM4McpPlugin
                 return new { success = true, vmType = vm.GetType().FullName,
                     projectName = string.IsNullOrEmpty(path) ? null : Path.GetFileNameWithoutExtension(path),
                     projectPath = path, isSaved, hasUnsavedChanges = isSaved.HasValue ? !isSaved.Value : (bool?)null,
-                    fps = video.fps, width = video.width, height = video.height };
+                    fps = video.fps, width = video.width, height = video.height,
+                    timeline_id = tvm != null && timelineId != null && IsCurrentTimeline(vm, tvm, timelineId)
+                        ? timelineId : null };
             });
         }
 
