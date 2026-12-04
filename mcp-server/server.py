@@ -1704,6 +1704,15 @@ async def add_script(args: dict, *, expected_snapshot: str | None = None,
         if type(fps) is not int or not 1 <= fps <= 240:
             return {"success": False, "error_code": "PROJECT_FPS_UNAVAILABLE",
                     "error": "プロジェクトのFPSを確認できません。編集前に設定を確認してください", "details": project}
+        if "timeline_id" in project:
+            fps_timeline_id = project["timeline_id"]
+            if not editing.valid_live_timeline_id(fps_timeline_id):
+                return {"success": False, "error_code": "TIMELINE_ID_UNAVAILABLE",
+                        "error": "FPSを取得したタイムラインを確認できません", "added": 0}
+            if expected_timeline_id is not None and fps_timeline_id != expected_timeline_id:
+                return {"success": False, "error_code": "TIMELINE_CHANGED",
+                        "error": "確認したタイムラインとFPSの取得先が一致しないため停止しました", "added": 0}
+            expected_timeline_id = fps_timeline_id
         plan = plan_script({**args, "fps": fps, "dry_run": True})
         plan["fps_used"] = fps
     else:
@@ -1734,9 +1743,18 @@ async def add_script(args: dict, *, expected_snapshot: str | None = None,
     if args.get("dry_run", False) and not check_characters:
         return plan
     characters = await ymm4_get("/characters")
-    if characters.get("success") is False or "error" in characters:
+    if isinstance(characters, dict) and characters.get("success") is False:
         return characters
-    names = [c["name"] for c in characters.get("characters", [])]
+    entries = characters.get("characters") if isinstance(characters, dict) else None
+    if (not isinstance(entries, list)
+            or ("success" in characters and characters["success"] is not True)
+            or "error" in characters or "error_code" in characters
+            or characters.get("outcome_unknown", False) is not False
+            or any(not isinstance(entry, dict) or "name" not in entry
+                   or (entry["name"] is not None and not isinstance(entry["name"], str)) for entry in entries)):
+        return {"success": False, "error_code": "CHARACTERS_UNAVAILABLE",
+                "error": "キャラ一覧を確認できません。音声追加を開始していません", "added": 0}
+    names = [entry["name"] for entry in entries]
     unknown = sorted({line["character"] for line in plan["details"] if names.count(line["character"]) != 1})
     if args.get("dry_run", False):
         return {**plan, "character_check": {"passed": not unknown, "unknown": unknown,

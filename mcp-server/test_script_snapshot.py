@@ -138,6 +138,23 @@ class ScriptSnapshotTests(unittest.IsolatedAsyncioTestCase):
             self.assertNotIn("verified", result)
             post.assert_awaited_once()
 
+    async def test_script_rejects_indeterminate_character_inventory_before_any_write(self):
+        for marker in ({"outcome_unknown": True}, {"outcome_unknown": 0},
+                       {"error_code": "CHARACTERS_UNAVAILABLE"}, {"success": 1},
+                       {"characters": None}, {"characters": [{"name": "A"}, {}]}):
+            with (self.subTest(marker=marker),
+                  patch.object(server, "ymm4_get", AsyncMock(side_effect=[
+                      {"success": True, "characters": [{"name": "A"}], **marker},
+                      {"items": [], "count": 0},
+                  ])) as get,
+                  patch.object(server, "ymm4_post", new_callable=AsyncMock) as post):
+                result = await server.dispatch({
+                    "action": "add_script", "lines": [{"text": "hello", "character": "A"}],
+                })
+                self.assertEqual(result.get("error_code"), "CHARACTERS_UNAVAILABLE", result)
+                get.assert_awaited_once_with("/characters")
+                post.assert_not_awaited()
+
     async def test_indeterminate_project_fps_cannot_authorize_script_synthesis(self):
         project = {"success": True, "fps": 30}
         for marker in ({"outcome_unknown": True}, {"outcome_unknown": 0}, {"error_code": "UNAVAILABLE"}):
@@ -153,6 +170,78 @@ class ScriptSnapshotTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(result.get("error_code"), "PROJECT_FPS_UNAVAILABLE")
             get.assert_awaited_once_with("/project")
             post.assert_not_awaited()
+
+    async def test_project_fps_and_script_inventory_must_describe_the_same_timeline(self):
+        timeline = "timeline:" + "a" * 32
+        for dry_run in (True, False):
+            for marker, error in (
+                ({"timeline_id": "timeline:" + "b" * 32}, "TIMELINE_CHANGED"),
+                ({}, "TIMELINE_ID_UNAVAILABLE"),
+            ):
+                responses = [{"success": True, "fps": 60, "timeline_id": timeline}]
+                if not dry_run:
+                    responses.append({"characters": [{"name": "A"}]})
+                responses.append({"items": [], "count": 0, **marker})
+                with (self.subTest(dry_run=dry_run, marker=marker),
+                      patch.object(server, "ymm4_get", AsyncMock(side_effect=responses)),
+                      patch.object(server, "ymm4_post", new_callable=AsyncMock) as post):
+                    result = await server.dispatch({
+                        "action": "add_script", "use_project_fps": True,
+                        "append_after_existing": dry_run, "dry_run": dry_run,
+                        "lines": [{"text": "hello", "character": "A"}],
+                    })
+                self.assertEqual(result.get("error_code"), error, result)
+                self.assertEqual(result["added"], 0)
+                self.assertNotIn("snapshot_hash", result)
+                post.assert_not_awaited()
+
+    async def test_project_fps_for_a_different_reviewed_timeline_stops_before_character_lookup(self):
+        initial = {"items": [], "count": 0, "timeline_id": "timeline:" + "a" * 32}
+        switched = {"success": True, "fps": 60, "timeline_id": "timeline:" + "b" * 32}
+        with (patch.object(server, "ymm4_get", AsyncMock(side_effect=[
+                  initial, switched, {"characters": [{"name": "A"}]}, initial,
+              ])) as get,
+              patch.object(server, "ymm4_post", new_callable=AsyncMock) as post):
+            result = await server.dispatch({
+                "action": "add_script", "use_project_fps": True,
+                "expected_snapshot_hash": editplan.snapshot_hash([]),
+                "lines": [{"text": "hello", "character": "A"}],
+            })
+        self.assertEqual(result.get("error_code"), "TIMELINE_CHANGED", result)
+        self.assertEqual(get.await_args_list, [call("/items"), call("/project")])
+        post.assert_not_awaited()
+
+    async def test_invalid_project_timeline_cannot_certify_fps(self):
+        for identity in (None, "invalid", 1):
+            with (self.subTest(identity=identity),
+                  patch.object(server, "ymm4_get", AsyncMock(return_value={
+                      "success": True, "fps": 60, "timeline_id": identity,
+                  })) as get,
+                  patch.object(server, "ymm4_post", new_callable=AsyncMock) as post):
+                result = await server.dispatch({
+                    "action": "add_script", "use_project_fps": True, "dry_run": True,
+                    "lines": [{"text": "hello", "character": "A"}],
+                })
+            self.assertEqual(result.get("error_code"), "TIMELINE_ID_UNAVAILABLE", result)
+            get.assert_awaited_once_with("/project")
+            post.assert_not_awaited()
+
+    async def test_append_preview_uses_fps_from_matching_timeline(self):
+        timeline = "timeline:" + "a" * 32
+        with (patch.object(server, "ymm4_get", AsyncMock(side_effect=[
+                  {"success": True, "fps": 60, "timeline_id": timeline},
+                  {"items": [], "count": 0, "timeline_id": timeline},
+              ])),
+              patch.object(server, "ymm4_post", new_callable=AsyncMock) as post):
+            result = await server.dispatch({
+                "action": "add_script", "use_project_fps": True,
+                "append_after_existing": True, "dry_run": True,
+                "lines": [{"text": "hello", "character": "A"}],
+            })
+        self.assertTrue(result["success"], result)
+        self.assertEqual(result["fps_used"], 60)
+        self.assertIn("snapshot_hash", result)
+        post.assert_not_awaited()
 
     async def test_append_verifies_readback_on_the_pinned_timeline(self):
         original = {"items": [], "count": 0, "timeline_id": "timeline:" + "a" * 32}
