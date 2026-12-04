@@ -136,8 +136,8 @@ class RealFfmpegExportQaTests(unittest.TestCase):
         subprocess.run([
             "ffmpeg", "-hide_banner", "-loglevel", "error", "-nostdin", "-y",
             "-f", "lavfi", "-i", "testsrc2=s=64x64:r=10:d=8",
-            "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000:d=8",
-            "-af", "aselect='not(between(t,1.3,2.7))'",
+            "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000:d=6.6",
+            "-af", "asetpts='PTS+if(gte(T,1.3),1.4/TB,0)'",
             # Fragment timestamps expose the gap without depending on how
             # an AAC encoder or decoder fills irregular packet durations.
             "-c:v", "mpeg4", "-g", "1", "-c:a", "pcm_s16le",
