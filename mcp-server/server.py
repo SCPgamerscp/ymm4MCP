@@ -1803,6 +1803,15 @@ async def _delete_item_ids(item_ids: list[str]) -> dict:
 async def _persist_edit_bindings(plan: dict, bindings: list[dict]) -> dict | None:
     if not plan.get("idempotency_key") or not bindings:
         return None
+    # Partial edits can reach this path without the final item readback.
+    # A binding with no usable revision cannot be verified on the next apply.
+    invalid_revision_ids = []
+    for binding in bindings:
+        revision = binding.get("revision")
+        if not isinstance(revision, str) or not revision.strip():
+            invalid_revision_ids.append(binding["id"])
+    if invalid_revision_ids:
+        return {"error_code": "BINDINGS_NOT_SAVED", "invalid_revision_ids": invalid_revision_ids}
     key = plan["idempotency_key"]
     plan_hash = editplan.plan_hash(plan)
     try:

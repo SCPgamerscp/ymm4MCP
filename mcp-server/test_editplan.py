@@ -844,6 +844,33 @@ class EditPlanDispatchTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(result["warning"], "BINDINGS_NOT_SAVED")
                 self.assertEqual(result["binding_error"]["error_code"], "BINDINGS_NOT_SAVED")
 
+    async def test_partial_apply_does_not_save_an_unverified_binding_revision(self):
+        for receipt_revision in ({}, {"revision": None}, {"revision": ""},
+                                 {"revision": " "}, {"revision": 1}, {"revision": "r1"}):
+            with self.subTest(receipt_revision=receipt_revision):
+                added = {"success": True, "item_id": "native:bg", "frame": 0,
+                         "layer": 0, "length": 300, **receipt_revision}
+                get, posted = self._patches([], [{"name": "ゆっくり霊夢"}], [
+                    added, {"success": False, "error": "voice generation failed"}, {"success": True},
+                ])
+                with get, posted as post:
+                    result = await server.dispatch({"action": "apply_edit", "atomic_scenes": False,
+                                                    **sample_plan()})
+
+                self.assertEqual(result["error_code"], "EDIT_PARTIAL_FAILURE")
+                self.assertEqual(result["added"], 1)
+                self.assertEqual(result["details"][0]["item_id"], "native:bg")
+                self.assertEqual(result["failure"]["error"], "voice generation failed")
+                calls = [entry.args[0] for entry in post.await_args_list]
+                if receipt_revision == {"revision": "r1"}:
+                    self.assertEqual(calls, ["/items/video", "/items/voice", "/edits/bindings"])
+                    self.assertNotIn("binding_error", result)
+                else:
+                    self.assertEqual(calls, ["/items/video", "/items/voice"])
+                    self.assertEqual(result["warning"], "BINDINGS_NOT_SAVED")
+                    self.assertEqual(result["binding_error"]["invalid_revision_ids"],
+                                     [result["details"][0]["id"]])
+
     async def test_invalid_initial_items_stop_before_post(self):
         async def get(path):
             if path == "/characters":
