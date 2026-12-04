@@ -102,6 +102,24 @@ class RealFfmpegExportQaTests(unittest.TestCase):
         relaxed = qa.inspect(str(path), sample_seconds=1, max_silence_seconds=0.8)
         self.assertTrue(relaxed["passed"], relaxed)
 
+    def test_real_probe_finds_video_dimensions_after_long_audio_lead_in(self):
+        path = Path(self.directory.name) / "late-video-dimensions.mp4"
+        subprocess.run([
+            "ffmpeg", "-hide_banner", "-loglevel", "error", "-nostdin", "-y",
+            "-itsoffset", "7", "-f", "lavfi", "-i", "color=c=blue:s=64x64:r=10:d=3",
+            "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000:d=10",
+            "-c:v", "mpeg4", "-c:a", "aac", str(path),
+        ], check=True, capture_output=True, timeout=30)
+
+        report = qa.inspect(str(path), sample_seconds=1, full_decode=True,
+                            expected_width=64, expected_height=64)
+
+        self.assertTrue(report["passed"], report)
+        self.assertTrue(report["fully_decoded"], report)
+        self.assertEqual(report["resolution"], "64x64")
+        self.assertEqual(report["video_details"][0]["start_seconds"], 7)
+        self.assertIn(4.5, [peak["sample_start_seconds"] for peak in report["audio_peaks"]])
+
     def test_sampled_silence_limit_counts_contiguous_one_second_windows(self):
         report = self.inspect(sample_seconds=1, max_silence_seconds=2)
 

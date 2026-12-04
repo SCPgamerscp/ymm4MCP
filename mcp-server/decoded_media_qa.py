@@ -917,7 +917,9 @@ def inspect(path, *, require_audio=True, sample_seconds=8, full_decode=False,
         return failure("EXPORT_VERIFY_FAILED", "動画ファイルを読み取れません")
 
     try:
-        probe = run(["ffprobe", "-v", "error", "-show_entries",
+        # A video track can start after FFprobe's default analysis window.
+        # Let it inspect up to 15 seconds of media within the existing timeout.
+        probe = run(["ffprobe", "-v", "error", "-analyzeduration", "15000000", "-show_entries",
                      "format=duration,start_time,nb_streams,size:stream=index,codec_type,codec_name,width,height,avg_frame_rate,sample_rate,channels,duration,start_time,nb_frames,time_base:stream_disposition=attached_pic",
                      "-of", "json", str(target)], 15)
     except FileNotFoundError:
