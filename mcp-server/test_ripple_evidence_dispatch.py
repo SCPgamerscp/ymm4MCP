@@ -258,6 +258,26 @@ class RippleEvidenceDispatchTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(result["passed"])
         self.assertEqual(get.await_count, 4)
 
+    async def test_changed_or_unavailable_timeline_is_detected_before_inventory(self):
+        identity = "timeline:" + "a" * 32
+        project = {**PROJECT, "timeline_id": identity}
+        before = {**BEFORE, "timeline_id": identity}
+        for observed, expected in (
+            ({**PROJECT, "timeline_id": "timeline:" + "b" * 32}, "RIPPLE_TIMELINE_CHANGED"),
+            ({**PROJECT, "timeline_id": None}, "RIPPLE_TIMELINE_UNAVAILABLE"),
+            (PROJECT, "RIPPLE_TIMELINE_UNAVAILABLE"),
+        ):
+            with self.subTest(observed=observed), patch.object(
+                    server, "ymm4_get", AsyncMock(side_effect=[
+                        project, before, project, observed,
+                        httpx.ReadTimeout("the switched inventory never responds")])) as get:
+                plan = await server.dispatch(self.plan_args())
+                result = await server.dispatch({
+                    "action": "verify_ripple_delete", "plan_id": plan["plan_id"]})
+                self.assertEqual(result["error_code"], expected)
+                self.assertFalse(result["passed"])
+                self.assertEqual(get.await_count, 4)
+
     async def test_posix_case_only_project_switch_is_detected_by_dispatch(self):
         original = {"success": True, "projectPath": "/home/editor/Movie.ymmp"}
         switched = {"success": True, "projectPath": "/home/editor/movie.ymmp"}

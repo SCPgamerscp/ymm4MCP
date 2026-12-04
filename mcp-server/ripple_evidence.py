@@ -22,6 +22,7 @@ class RippleEvidence:
     parameters_json: bytes
     sha256: str
     project_path: str
+    timeline_id: str | None
     video_settings: tuple[tuple[str, int], ...]
 
 
@@ -150,7 +151,7 @@ class RippleEvidenceStore:
         token = secrets.token_urlsafe(24)
         digest = hashlib.sha256(before_json).hexdigest()
         self._records[token] = RippleEvidence(self._clock(), before_json,
-                                               parameters_json, digest, identity, video_settings)
+                                               parameters_json, digest, identity, timeline_id, video_settings)
         return {"plan_id": token, "before_sha256": digest,
                 "project_identity_checked": True,
                 "timeline_identity_captured": timeline_id is not None,

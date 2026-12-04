@@ -150,7 +150,9 @@ and reports `timeline_identity_checked=false`.
 If any of the two surrounding `/api/project` responses or the inventory
 reports a `timeline_id` field, all three must identify the same active
 timeline. An inventory ID alone cannot associate the items with the saved
-project. Legacy hosts may omit the field from all three responses.
+project. Verification stops before requesting the inventory if its first
+project response already reports a different timeline or cannot identify the
+captured timeline. Legacy hosts may omit the field from all three responses.
 
 The surrounding project reads must also agree on the reported `fps`, `width`,
 and `height`. Capture records available values in

@@ -1,4 +1,5 @@
 """Fail-closed preflight for untrustworthy YMM4 ripple source snapshots."""
+from pathlib import Path
 import unittest
 
 from ripple_planning import plan_ripple_delete
@@ -16,6 +17,19 @@ def plan(items, **snapshot_fields):
 
 
 class RippleHostSnapshotIntegrityTests(unittest.TestCase):
+    def test_plugin_advertises_the_same_live_timeline_in_project_and_items(self):
+        path = Path(__file__).resolve().parents[1] / "YMM4McpPlugin" / "McpHttpServer.cs"
+        source = path.read_text(encoding="utf-8-sig")
+        project = source.split("private object GetProjectInfo()", 1)[1].split(
+            "private object GetTimelineItems()", 1)[0]
+        items = source.split("private object GetTimelineItems()", 1)[1].split(
+            "private async Task<object> SetTimelineDuration", 1)[0]
+        for name, endpoint in (("project", project), ("items", items)):
+            with self.subTest(endpoint=name):
+                self.assertIn("GetTimelineModel(tvm)", endpoint)
+                self.assertIn("GetTimelineId(", endpoint)
+                self.assertIn("timeline_id =", endpoint)
+
     def test_untrustworthy_host_status_cannot_authorize_plan(self):
         for status in (False, None, 0, 1, "true", "false"):
             with self.subTest(status=status):
