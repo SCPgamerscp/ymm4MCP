@@ -602,13 +602,15 @@ async def restore_checkpoint_backup(checkpoint_id: str) -> dict:
     backup = restored.get("backup_path")
     original = restored.get("original_project_path")
     digest = restored.get("backup_sha256")
+    size = restored.get("backup_bytes")
     if (restored.get("success") is not True or "error" in restored or "error_code" in restored or
             restored.get("outcome_unknown", False) is not False or
             restored.get("action") != "restore_backup" or restored.get("checkpoint_id") != checkpoint_id or
             not is_absolute_media_path(backup) or not backup.lower().endswith(".ymmp") or
             not is_absolute_media_path(original) or not original.lower().endswith(".ymmp") or
             _same_project_path(backup, original) or
-            not isinstance(digest, str) or re.fullmatch(r"[0-9a-fA-F]{64}", digest) is None):
+            not isinstance(digest, str) or re.fullmatch(r"[0-9a-fA-F]{64}", digest) is None or
+            type(size) is not int or not 0 < size < 1 << 63):
         return {**unknown, "details": restored}
     expected_filename = checkpoint_id + ".ymmp"
     if ntpath.splitdrive(backup)[0]:
@@ -619,6 +621,17 @@ async def restore_checkpoint_backup(checkpoint_id: str) -> dict:
         return {**unknown, "details": restored}
     try:
         expected_project = project_identity({"success": True, "projectPath": backup})
+        file_info = await ymm4_get(f"/media/info?path={quote(backup, safe='')}")
+        file_project = project_identity({
+            "success": True, "projectPath": file_info.get("path") if isinstance(file_info, dict) else None})
+    except (httpx.HTTPError, ValueError) as exc:
+        return {**unknown, "backup_path": backup, "check": "backup_file", "error": str(exc)}
+    if (file_project != expected_project or file_info.get("success") is not True or
+            "error" in file_info or "error_code" in file_info or
+            file_info.get("outcome_unknown", False) is not False or file_info.get("exists") is not True or
+            type(file_info.get("bytes")) is not int or file_info["bytes"] != size):
+        return {**unknown, "backup_path": backup, "check": "backup_file", "verification": file_info}
+    try:
         opened = await ymm4_get("/project")
         opened_project = project_identity(opened)
     except (httpx.HTTPError, ValueError) as exc:

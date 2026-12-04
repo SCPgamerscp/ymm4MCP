@@ -1,7 +1,8 @@
 """MCP backup restoration must never fall through to item rollback."""
 
 import unittest
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, call, patch
+from urllib.parse import quote
 
 import httpx
 
@@ -17,21 +18,24 @@ RESTORED = {
     "checkpoint_id": CHECKPOINT,
     "backup_path": "C:/checkpoints/cp_12345678.ymmp",
     "backup_sha256": "A" * 64,
+    "backup_bytes": 128,
     "original_project_path": "C:/projects/original.ymmp",
 }
 OPENED = {"success": True, "projectPath": "C:/CHECKPOINTS/cp_12345678.ymmp", "isSaved": True}
+BACKUP_FILE = {"success": True, "exists": True, "path": OPENED["projectPath"], "bytes": 128}
+BACKUP_QUERY = f"/media/info?path={quote(RESTORED['backup_path'], safe='')}"
 
 
 class CheckpointRestoreDispatchTests(unittest.IsolatedAsyncioTestCase):
     async def test_confirmed_restore_uses_only_the_restore_endpoint(self):
         with (
             patch.object(server, "ymm4_post", AsyncMock(return_value=RESTORED)) as post,
-            patch.object(server, "ymm4_get", AsyncMock(return_value=OPENED)) as get,
+            patch.object(server, "ymm4_get", AsyncMock(side_effect=[BACKUP_FILE, OPENED])) as get,
         ):
             self.assertEqual(await server.dispatch(RESTORE), RESTORED)
         post.assert_awaited_once_with("/edits/restore-backup", {
             "checkpoint_id": CHECKPOINT, "confirm_restore_backup": True})
-        get.assert_awaited_once_with("/project")
+        self.assertEqual(get.await_args_list, [call(BACKUP_QUERY), call("/project")])
 
     async def test_success_receipt_does_not_certify_a_different_or_unverified_open_project(self):
         for state in (
@@ -49,7 +53,7 @@ class CheckpointRestoreDispatchTests(unittest.IsolatedAsyncioTestCase):
             with self.subTest(state=state):
                 with (
                     patch.object(server, "ymm4_post", AsyncMock(return_value=RESTORED)) as post,
-                    patch.object(server, "ymm4_get", AsyncMock(side_effect=[state])) as get,
+                    patch.object(server, "ymm4_get", AsyncMock(side_effect=[BACKUP_FILE, state])) as get,
                 ):
                     result = await server.dispatch(RESTORE)
                 self.assertFalse(result["success"])
@@ -58,7 +62,32 @@ class CheckpointRestoreDispatchTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(result["backup_path"], RESTORED["backup_path"])
                 post.assert_awaited_once_with("/edits/restore-backup", {
                     "checkpoint_id": CHECKPOINT, "confirm_restore_backup": True})
-                get.assert_awaited_once_with("/project")
+                self.assertEqual(get.await_args_list, [call(BACKUP_QUERY), call("/project")])
+
+    async def test_saved_project_cannot_certify_a_missing_or_changed_backup_file(self):
+        for state in (
+            {**BACKUP_FILE, "exists": False}, {**BACKUP_FILE, "bytes": 0},
+            {**BACKUP_FILE, "bytes": 127}, {**BACKUP_FILE, "bytes": 128.0},
+            {**BACKUP_FILE, "path": RESTORED["original_project_path"]},
+            {**BACKUP_FILE, "outcome_unknown": True}, httpx.ReadTimeout("backup stat timed out"),
+        ):
+            async def get_reply(path):
+                if path == "/project":
+                    return OPENED
+                self.assertEqual(path, BACKUP_QUERY)
+                if isinstance(state, Exception):
+                    raise state
+                return state
+
+            with (self.subTest(state=state),
+                  patch.object(server, "ymm4_post", AsyncMock(return_value=RESTORED)) as post,
+                  patch.object(server, "ymm4_get", AsyncMock(side_effect=get_reply)) as get):
+                result = await server.dispatch(RESTORE)
+                self.assertEqual(result.get("error_code"), "RESTORE_OUTCOME_UNKNOWN")
+                self.assertTrue(result["outcome_unknown"])
+                self.assertEqual(result["backup_path"], RESTORED["backup_path"])
+                get.assert_awaited_once_with(BACKUP_QUERY)
+                post.assert_awaited_once()
 
     async def test_unconfirmed_or_invalid_restore_sends_no_edit(self):
         with patch.object(server, "ymm4_post", new_callable=AsyncMock) as post:
@@ -144,6 +173,9 @@ class CheckpointRestoreDispatchTests(unittest.IsolatedAsyncioTestCase):
         for reply in (None, {"success": True, "removed": 3},
                       {**RESTORED, "checkpoint_id": "cp_00000000"},
                       {**RESTORED, "backup_sha256": "abc"},
+                      {**RESTORED, "backup_bytes": None},
+                      {**RESTORED, "backup_bytes": True},
+                      {**RESTORED, "backup_bytes": 0},
                       {**RESTORED, "backup_path": "C:/PROJECTS/original.ymmp"},
                       {**RESTORED, "backup_path": "C:/checkpoints/cp_00000000.ymmp"},
                       {**RESTORED, "backup_path": "/checkpoints/CP_12345678.ymmp"}):
@@ -159,7 +191,7 @@ class CheckpointRestoreDispatchTests(unittest.IsolatedAsyncioTestCase):
     async def test_backup_filename_accepts_windows_case_aliases(self):
         receipt = {**RESTORED, "backup_path": "c:\\CHECKPOINTS\\CP_12345678.YMMP"}
         with (patch.object(server, "ymm4_post", AsyncMock(return_value=receipt)),
-              patch.object(server, "ymm4_get", AsyncMock(return_value=OPENED))):
+              patch.object(server, "ymm4_get", AsyncMock(side_effect=[BACKUP_FILE, OPENED]))):
             self.assertEqual(await server.dispatch(RESTORE), receipt)
 
     async def test_indeterminate_failure_cannot_claim_the_restore_route_is_unavailable(self):
@@ -178,12 +210,12 @@ class CheckpointRestoreDispatchTests(unittest.IsolatedAsyncioTestCase):
             with (
                 self.subTest(flag=flag),
                 patch.object(server, "ymm4_post", AsyncMock(return_value=receipt)) as post,
-                patch.object(server, "ymm4_get", AsyncMock(return_value=OPENED)) as get,
+                patch.object(server, "ymm4_get", AsyncMock(side_effect=[BACKUP_FILE, OPENED])) as get,
             ):
                 result = await server.dispatch(RESTORE)
                 if flag is False:
                     self.assertEqual(result, receipt)
-                    get.assert_awaited_once_with("/project")
+                    self.assertEqual(get.await_args_list, [call(BACKUP_QUERY), call("/project")])
                 else:
                     self.assertIs(result["success"], False)
                     self.assertEqual(result["error_code"], "RESTORE_OUTCOME_UNKNOWN")

@@ -177,6 +177,7 @@ namespace YMM4McpPlugin
             private FileStream? stream;
 
             internal string BackupPath { get; } = path;
+            internal long ByteLength { get; private set; }
 
             internal bool LockDirectories()
             {
@@ -229,9 +230,12 @@ namespace YMM4McpPlugin
                     if (stream == null)
                         handle.Dispose();
                 }
-                return stream.Length != 0 && string.Equals(
-                    Convert.ToHexString(SHA256.HashData(stream)), expectedSha256,
-                    StringComparison.OrdinalIgnoreCase);
+                long length = stream.Length;
+                if (length <= 0 || !string.Equals(Convert.ToHexString(SHA256.HashData(stream)),
+                        expectedSha256, StringComparison.OrdinalIgnoreCase))
+                    return false;
+                ByteLength = length;
+                return true;
             }
 
             public void Dispose()

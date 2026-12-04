@@ -253,6 +253,8 @@ if (OperatingSystem.IsWindows())
                    backup, restoreDir, checkpointId, project, project, hash))
         {
             Check(verified?.BackupPath == backup, "the verified path must be the owned backup");
+            Check(verified?.ByteLength == new FileInfo(backup).Length,
+                "the restore receipt must use the byte count of the verified file");
             Check(File.ReadAllText(backup) == "original backup payload",
                 "the host must be able to open a second read handle");
             bool writeBlocked = false;
