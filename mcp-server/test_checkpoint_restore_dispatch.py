@@ -38,6 +38,8 @@ class CheckpointRestoreDispatchTests(unittest.IsolatedAsyncioTestCase):
             {**OPENED, "projectPath": RESTORED["original_project_path"]},
             {**OPENED, "isSaved": False},
             {**OPENED, "isSaved": 1},
+            {**OPENED, "hasUnsavedChanges": True},
+            {**OPENED, "hasUnsavedChanges": None},
             {**OPENED, "error_code": "UNAVAILABLE"},
             {**OPENED, "outcome_unknown": True},
             None,
@@ -77,12 +79,19 @@ class CheckpointRestoreDispatchTests(unittest.IsolatedAsyncioTestCase):
         post.assert_awaited_once_with("/edits/restore-backup", {
             "checkpoint_id": CHECKPOINT, "confirm_restore_backup": True})
 
-    async def test_http_404_for_the_restore_route_is_reported_as_unavailable(self):
+    async def test_http_rejections_distinguish_unavailable_busy_and_unknown(self):
         route = "/api/edits/restore-backup"
+        busy = {"success": False, "error_code": "EDIT_BUSY", "error": "別の操作が進行中です",
+                "retryable": False, "outcome_unknown": False}
         cases = (
             (404, {"error": "Not Found", "path": route}, "CHECKPOINT_RESTORE_UNAVAILABLE"),
             (404, {"error": "Not Found", "path": "/api/edits/rollback"}, "RESTORE_OUTCOME_UNKNOWN"),
             (500, {"error": "Not Found", "path": route}, "RESTORE_OUTCOME_UNKNOWN"),
+            (409, busy, "EDIT_BUSY"),
+            (409, {**busy, "error_code": "INTERNAL_ERROR"}, "RESTORE_OUTCOME_UNKNOWN"),
+            (409, {**busy, "outcome_unknown": True}, "RESTORE_OUTCOME_UNKNOWN"),
+            (409, {**busy, "checkpoint_id": "cp_00000000"}, "RESTORE_OUTCOME_UNKNOWN"),
+            (500, busy, "RESTORE_OUTCOME_UNKNOWN"),
         )
         for status, body, expected in cases:
             with self.subTest(status=status, body=body):
@@ -102,7 +111,26 @@ class CheckpointRestoreDispatchTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(result["error_code"], expected)
                 self.assertEqual(result.get("outcome_unknown", False),
                                  expected == "RESTORE_OUTCOME_UNKNOWN")
+                self.assertEqual(result["checkpoint_id"], CHECKPOINT)
                 self.assertEqual(requests, [("POST", route)])
+
+    async def test_restore_failures_cannot_hide_unknown_or_mismatched_results(self):
+        for receipt in (
+            {"success": False, "error_code": "RESTORE_OUTCOME_UNKNOWN"},
+            {"success": False, "error_code": "RESTORE_OUTCOME_UNKNOWN", "outcome_unknown": False},
+            {"success": False, "error_code": "UNSAVED_CHANGES", "checkpoint_id": "cp_00000000"},
+            {"success": False, "error_code": "RESTORE_OUTCOME_UNKNOWN",
+             "outcome_unknown": True, "checkpoint_id": "cp_00000000"},
+        ):
+            with self.subTest(receipt=receipt), \
+                 patch.object(server, "ymm4_post", AsyncMock(return_value=receipt)) as post, \
+                 patch.object(server, "ymm4_get", new_callable=AsyncMock) as get:
+                result = await server.dispatch(RESTORE)
+                self.assertEqual(result["error_code"], "RESTORE_OUTCOME_UNKNOWN")
+                self.assertIs(result["outcome_unknown"], True)
+                self.assertEqual(result["checkpoint_id"], CHECKPOINT)
+                post.assert_awaited_once()
+                get.assert_not_awaited()
 
     async def test_structured_restore_failure_is_preserved(self):
         for code in ("UNSAVED_CHANGES", "CHECKPOINT_BACKUP_UNAVAILABLE", "RESTORE_OUTCOME_UNKNOWN"):

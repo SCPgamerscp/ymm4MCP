@@ -564,25 +564,35 @@ async def restore_checkpoint_backup(checkpoint_id: str) -> dict:
         restored = await ymm4_post("/edits/restore-backup", {
             "checkpoint_id": checkpoint_id, "confirm_restore_backup": True})
     except httpx.HTTPStatusError as exc:
-        if exc.response.status_code == 404:
+        status = exc.response.status_code
+        if status in (404, 409):
             try:
-                missing_route = exc.response.json()
+                refusal = exc.response.json()
             except ValueError:
-                missing_route = None
+                refusal = None
             # Older plugins return this response before dispatching an edit.
-            if missing_route == {"error": "Not Found", "path": "/api/edits/restore-backup"}:
+            if status == 404 and refusal == {"error": "Not Found", "path": "/api/edits/restore-backup"}:
                 return {"success": False, "error_code": "CHECKPOINT_RESTORE_UNAVAILABLE",
-                        "checkpoint_id": checkpoint_id, "details": missing_route}
+                        "checkpoint_id": checkpoint_id, "details": refusal}
+            # EDIT_BUSY with an explicit known outcome comes from the host edit
+            # gate, before it dispatches the requested restore.
+            if (status == 409 and isinstance(refusal, dict) and refusal.get("success") is False
+                    and refusal.get("error_code") == "EDIT_BUSY"
+                    and refusal.get("outcome_unknown") is False
+                    and refusal.get("checkpoint_id", checkpoint_id) == checkpoint_id):
+                return {**refusal, "checkpoint_id": checkpoint_id}
         return {**unknown, "error": str(exc)}
     except (httpx.HTTPError, ValueError) as exc:
         return {**unknown, "error": str(exc)}
     if not isinstance(restored, dict):
         return {**unknown, "details": restored}
     if restored.get("success") is False:
+        if restored.get("checkpoint_id", checkpoint_id) != checkpoint_id:
+            return {**unknown, "details": restored}
         code = restored.get("error_code")
         outcome_unknown = restored.get("outcome_unknown", False)
-        if code == "RESTORE_OUTCOME_UNKNOWN" and outcome_unknown is True:
-            return restored
+        if code == "RESTORE_OUTCOME_UNKNOWN":
+            return restored if outcome_unknown is True else {**unknown, "details": restored}
         if outcome_unknown is not False or not isinstance(code, str) or not code:
             return {**unknown, "details": restored}
         if code == "NOT_FOUND":
@@ -614,6 +624,7 @@ async def restore_checkpoint_backup(checkpoint_id: str) -> dict:
     except (httpx.HTTPError, ValueError) as exc:
         return {**unknown, "backup_path": backup, "error": str(exc)}
     if (opened_project != expected_project or opened.get("isSaved") is not True or
+            opened.get("hasUnsavedChanges", False) is not False or
             opened.get("outcome_unknown", False) is not False):
         return {**unknown, "backup_path": backup, "verification": opened,
                 "error": "指定したバックアップが保存済みプロジェクトとして開かれていることを確認できません"}
