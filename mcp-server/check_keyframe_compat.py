@@ -252,6 +252,16 @@ def _unacknowledged_insert_is_isolated(current: dict[str, list[dict]],
             == baseline[prop])
 
 
+def _other_animations_unchanged(current: dict[str, list[dict]],
+                                baseline: dict[str, list[dict]], prop: str, at: int) -> bool:
+    # Adding a shared frame can expose a placeholder in another animation.
+    # Its explicit null is safe, but a real value could be lost on removal.
+    return current.keys() == baseline.keys() and all(
+        [frame for frame in current[name] if frame["at"] != at or frame["value"] is not None]
+        == original for name, original in baseline.items() if name != prop
+    )
+
+
 def run_probe(client: httpx.Client, base: str, headers: dict[str, str],
               item_id: str, at: int | None, values: dict[str, float]) -> None:
     last_frame = at is None
@@ -352,6 +362,11 @@ def run_probe(client: httpx.Client, base: str, headers: dict[str, str],
             # Use a distinct, finite value without changing the frame. This
             # checks that the host replaces rather than appends a duplicate.
             reedit_value = value * 0.9 if abs(value) >= 1.0 else value + 0.5
+            current, inventory_revision = read_inventory()
+            if inventory_revision != cleanup_revision or current.get(prop) != frames:
+                raise ProbeError(f"{prop}: item changed before re-edit")
+            if not _other_animations_unchanged(current, baseline, prop, at):
+                raise ProbeError(f"{prop}: unrelated animation changed; refusing re-edit")
             verify_active_item(prop, cleanup_revision)
             reedit = mutate(prop, cleanup_revision, "set", value=reedit_value)
             new_revision = reedit.get("revision")
@@ -387,19 +402,22 @@ def run_probe(client: httpx.Client, base: str, headers: dict[str, str],
                 try:
                     frames, revision = read_frames(prop)
                     if has_frame(frames, at):
+                        if cleanup_revision is not None and revision != cleanup_revision:
+                            raise ProbeError(
+                                f"{prop}: item changed after readback; refusing cleanup")
+                        current, inventory_revision = read_inventory()
+                        if inventory_revision != revision or current.get(prop) != frames:
+                            raise ProbeError(f"{prop}: item changed after readback; refusing cleanup")
                         if cleanup_revision is None:
                             # The POST failed or its response was lost. A new
                             # frame might belong to another editor, not us.
-                            current, inventory_revision = read_inventory()
-                            if (inventory_revision != revision
-                                    or not _unacknowledged_insert_is_isolated(
-                                        current, baseline, prop, at, value)):
+                            if not _unacknowledged_insert_is_isolated(current, baseline, prop, at, value):
                                 raise ProbeError(
                                     f"{prop}: unacknowledged edit is ambiguous; "
                                     "refusing destructive cleanup")
-                        elif revision != cleanup_revision:
+                        elif not _other_animations_unchanged(current, baseline, prop, at):
                             raise ProbeError(
-                                f"{prop}: item changed after readback; refusing cleanup")
+                                f"{prop}: unrelated animation changed; refusing cleanup")
                         verify_active_item(prop, revision)
                         removed = mutate(prop, cleanup_revision or revision, "remove")
                         revision = removed.get("revision")

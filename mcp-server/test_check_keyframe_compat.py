@@ -35,6 +35,7 @@ class FakeYmm4:
         self.corrupt_original_on_remove = None
         self.corrupt_other_on_remove = None
         self.corrupt_unrelated_on_remove = None
+        self.shared_opacity_changes = {}
         self.item_length = 100
         self.item_start = 80
         self.item_type = "ImageItem"
@@ -118,6 +119,8 @@ class FakeYmm4:
             else:
                 self.frames[prop].append({"at": at, "value": value})
             self.revision += 1
+            if len(self.posts) in self.shared_opacity_changes:
+                self.frames["Opacity"].append({"at": at, "value": self.shared_opacity_changes[len(self.posts)]})
             if is_reedit and prop == self.fail_reedit:
                 return httpx.Response(200, json={"success": False,
                                                   "error_code": "KEYFRAME_METHOD_UNAVAILABLE"})
@@ -150,6 +153,8 @@ class FakeYmm4:
         elif action == "remove":
             if prop != self.fail_remove:
                 self.frames[prop] = [f for f in self.frames[prop] if f["at"] != at]
+                if self.shared_opacity_changes:
+                    self.frames["Opacity"] = [f for f in self.frames["Opacity"] if f["at"] != at]
             if prop == self.corrupt_original_on_remove:
                 self.frames[prop][0]["value"] += 1
             if prop == self.corrupt_other_on_remove:
@@ -437,6 +442,23 @@ class LiveProbeProtocolTests(unittest.TestCase):
         self.assertEqual([p["action"] for p in fake.posts],
                          ["set", "set", "remove"])
         self.assertEqual(fake.frames["Zoom"], [{"at": 0, "value": 1.0}])
+
+    def test_shared_frame_with_another_value_blocks_reedit_and_cleanup(self):
+        for post_number in (1, 2):
+            with self.subTest(post_number=post_number):
+                fake = FakeYmm4()
+                fake.shared_opacity_changes = {post_number: 35.0}
+                with self.assertRaisesRegex(ProbeError, "CLEANUP FAILED.*unrelated animation"):
+                    probe(fake)
+                self.assertEqual([p["action"] for p in fake.posts], ["set"] * post_number)
+                self.assertEqual(fake.frames["Opacity"][-1], {"at": 24, "value": 35.0})
+
+    def test_shared_frame_with_no_other_value_can_be_reedited_and_removed(self):
+        fake = FakeYmm4()
+        fake.shared_opacity_changes = {1: None}
+        probe(fake)
+        self.assertEqual([p["action"] for p in fake.posts], ["set", "set", "remove"] * 2)
+        self.assertEqual(fake.frames["Opacity"], [{"at": 0, "value": 100.0}])
 
     def test_reedit_failure_after_mutation_refuses_stale_cleanup(self):
         fake = FakeYmm4()
