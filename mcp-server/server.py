@@ -948,6 +948,42 @@ def _tachie_axis_keys(report, item_id, revision, prop, timeline_id):
     return animations[0]["keyframes"]
 
 
+def _tachie_inventory(snapshot):
+    if (not isinstance(snapshot, dict) or snapshot.get("success", True) is not True or
+            "error" in snapshot or "error_code" in snapshot or
+            snapshot.get("outcome_unknown", False) is not False or
+            not isinstance(snapshot.get("items"), list)):
+        return None
+    items = snapshot["items"]
+    count = snapshot.get("count", len(items))
+    if type(count) is not int or count != len(items) or any(not isinstance(item, dict) for item in items):
+        return None
+    return items
+
+
+def _tachie_voice_item(items, voice_id):
+    matches = [item for item in items if item.get("item_id") == voice_id]
+    if len(matches) == 1 and scene_media.is_known_item_type(matches[0].get("type"), ("voiceitem",)):
+        return matches[0]
+    return None
+
+
+async def _tachie_voice_timing_issue(timeline_id, voice_id, voice_frame):
+    try:
+        snapshot = await ymm4_get("/items")
+    except (httpx.HTTPError, ValueError) as exc:
+        return {"error_code": "TACHIE_VOICE_TIMING_UNAVAILABLE", "error": str(exc)}
+    items = _tachie_inventory(snapshot)
+    if items is None or not _is_live_timeline_id(snapshot.get("timeline_id")):
+        return {"error_code": "TACHIE_VOICE_TIMING_UNAVAILABLE"}
+    if snapshot["timeline_id"] != timeline_id:
+        return {"error_code": "TACHIE_TIMELINE_CHANGED"}
+    voice = _tachie_voice_item(items, voice_id)
+    if voice is None or type(voice.get("frame")) is not int or voice["frame"] != voice_frame:
+        return {"error_code": "TACHIE_VOICE_TIMING_CHANGED", "voice_item_id": voice_id}
+    return None
+
+
 async def _tachie_reaction(args: dict, *, shake: bool) -> dict:
     """Plan a bounded reaction on an untouched axis, then verify the applied points."""
     action_name = "shake_tachie" if shake else "jump_tachie"
@@ -974,12 +1010,10 @@ async def _tachie_reaction(args: dict, *, shake: bool) -> dict:
     if expected_timeline is not None and not _is_live_timeline_id(expected_timeline):
         raise ValueError("expected_timeline_id must be a valid live timeline identifier")
     snapshot = await ymm4_get("/items")
-    if (not isinstance(snapshot, dict) or snapshot.get("success", True) is not True or
-            "error" in snapshot or "error_code" in snapshot or
-            snapshot.get("outcome_unknown", False) is not False or
-            not isinstance(snapshot.get("items"), list)):
+    items = _tachie_inventory(snapshot)
+    if items is None:
         return {"success": False, "error_code": "ITEMS_UNAVAILABLE", "details": snapshot}
-    matches = [item for item in snapshot["items"] if isinstance(item, dict) and item.get("item_id") == item_id]
+    matches = [item for item in items if item.get("item_id") == item_id]
     if len(matches) != 1 or not scene_media.is_known_item_type(matches[0].get("type"), ("tachieitem",)):
         return {"success": False, "error_code": "TACHIE_ITEM_NOT_FOUND"}
     timeline_id = snapshot.get("timeline_id")
@@ -989,14 +1023,13 @@ async def _tachie_reaction(args: dict, *, shake: bool) -> dict:
     if expected_timeline is not None and expected_timeline != timeline_id:
         return {"success": False, "error_code": "TACHIE_TIMELINE_CHANGED"}
     item = matches[0]
+    voice_frame = None
     if voice_id is not None:
-        voices = [candidate for candidate in snapshot["items"] if isinstance(candidate, dict) and
-                  candidate.get("item_id") == voice_id and
-                  scene_media.is_known_item_type(candidate.get("type"), ("voiceitem",))]
-        if len(voices) != 1:
+        voice = _tachie_voice_item(items, voice_id)
+        if voice is None:
             return {"success": False, "error_code": "VOICE_ITEM_NOT_FOUND"}
-        at = integer(integer(voices[0].get("frame"), "voice frame") -
-                     integer(item.get("frame"), "tachie frame") + at, "reaction at")
+        voice_frame = integer(voice.get("frame"), "voice frame")
+        at = integer(voice_frame - integer(item.get("frame"), "tachie frame") + at, "reaction at")
     revision = item.get("revision")
     if not isinstance(revision, str) or not revision:
         return {"success": False, "error_code": "TACHIE_REVISION_UNAVAILABLE"}
@@ -1047,15 +1080,22 @@ async def _tachie_reaction(args: dict, *, shake: bool) -> dict:
     if (not isinstance(checkpoint, dict) or "error" in checkpoint or "error_code" in checkpoint or
             checkpoint.get("outcome_unknown", False) is not False):
         return backup_failure
+    backup = checkpoint.get("backup_path")
+    if not is_absolute_media_path(backup) or not backup.lower().endswith(".ymmp"):
+        return backup_failure
     try:
         backup_project = project_identity({"success": checkpoint.get("success"),
                                            "projectPath": checkpoint.get("project_path")})
+        backup_key = project_identity({"success": True, "projectPath": backup})
     except ValueError:
         return backup_failure
-    backup = checkpoint.get("backup_path")
-    if backup_project != project_key or not is_absolute_media_path(backup):
+    if backup_project != project_key or backup_key == project_key:
         return backup_failure
     applied = []
+    if voice_frame is not None:
+        issue = await _tachie_voice_timing_issue(timeline_id, voice_id, voice_frame)
+        if issue is not None:
+            return {"success": False, **issue, "applied": applied, "backup_path": backup}
     seen_revisions = {revision}
     for point in points:
         try:
@@ -1095,6 +1135,11 @@ async def _tachie_reaction(args: dict, *, shake: bool) -> dict:
             any(abs(actual_curve[frame] - value) >= 1e-6 for frame, value in expected_curve.items())):
         return {"success": False, "error_code": "TACHIE_JUMP_VERIFY_FAILED",
                 "applied": applied, "backup_path": backup, "details": checked, "outcome_unknown": True}
+    if voice_frame is not None:
+        issue = await _tachie_voice_timing_issue(timeline_id, voice_id, voice_frame)
+        if issue is not None:
+            return {"success": False, **issue, "applied": applied,
+                    "backup_path": backup, "outcome_unknown": True}
     return {**result, "dry_run": False, "revision": revision, "applied": applied,
             "backup_path": backup, "verified": True}
 

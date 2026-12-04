@@ -21,11 +21,16 @@ def write_response(revision, prop, point):
             "prop": prop, "at": point["at"], "action": "set"}
 
 
+def voice_items(frame):
+    return {**ITEMS, "count": 2, "items": [
+        {**ITEMS["items"][0], "frame": 100},
+        {"item_id": "voice:1", "type": "VoiceItem", "frame": frame, "length": 30},
+    ]}
+
+
 class JumpTests(unittest.IsolatedAsyncioTestCase):
     async def test_reaction_can_start_at_voice_frame_relative_to_tachie(self):
-        items = {**ITEMS, "items": [
-            {**ITEMS["items"][0], "frame": 100},
-            {"item_id": "voice:1", "type": "VoiceItem", "frame": 120, "length": 30}]}
+        items = voice_items(120)
         with patch.object(server, "ymm4_get", AsyncMock(side_effect=[items, Y])), \
              patch.object(server, "ymm4_post", new_callable=AsyncMock) as post:
             result = await server.dispatch({"action": "jump_tachie", "item_id": "tachie:1",
@@ -33,6 +38,61 @@ class JumpTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result["at"], 23)
         self.assertEqual(result["keyframes"][0]["at"], 23)
         post.assert_not_awaited()
+
+    async def test_voice_moved_during_backup_blocks_keyframe_writes(self):
+        with (patch.object(server, "ymm4_get", AsyncMock(side_effect=[
+                  voice_items(120), Y, PROJECT, voice_items(125)])),
+              patch.object(server, "ymm4_post", AsyncMock(return_value=CHECKPOINT)) as post):
+            result = await server.dispatch({"action": "jump_tachie", "item_id": "tachie:1",
+                                            "voice_item_id": "voice:1", "dry_run": False})
+        self.assertEqual(result.get("error_code"), "TACHIE_VOICE_TIMING_CHANGED")
+        self.assertEqual(result["applied"], [])
+        self.assertEqual(result["backup_path"], CHECKPOINT["backup_path"])
+        post.assert_awaited_once_with("/edits/checkpoint", {"backup": True, "reason": "Before tachie jump"})
+
+    async def test_final_curve_cannot_certify_reaction_when_voice_timing_changed(self):
+        points = [{"at": 20, "value": 100}, {"at": 26, "value": 60}, {"at": 32, "value": 100}]
+        checked = {**Y, "revision": "r4", "animations": [
+            {"prop": "Y", "keyframes": [{"at": 0, "value": 100}, *points]}]}
+        initial = voice_items(120)
+
+        async def get(path):
+            nonlocal items_reads
+            if path == "/items":
+                items_reads += 1
+                return final if items_reads == 3 else initial
+            if path == "/project":
+                return PROJECT
+            return checked if post.await_count > 1 else Y
+
+        for final, error in (
+                (initial, None), (voice_items(125), "TACHIE_VOICE_TIMING_CHANGED"),
+                ({**initial, "count": 3}, "TACHIE_VOICE_TIMING_UNAVAILABLE"),
+                ({**initial, "timeline_id": OTHER_TIMELINE}, "TACHIE_TIMELINE_CHANGED")):
+            items_reads = 0
+            with (self.subTest(final=final),
+                  patch.object(server, "ymm4_get", AsyncMock(side_effect=get)),
+                  patch.object(server, "ymm4_post", AsyncMock(side_effect=[
+                      CHECKPOINT,
+                      *(write_response(f"r{i}", "Y", point) for i, point in enumerate(points, 2))
+                  ])) as post):
+                result = await server.dispatch({"action": "jump_tachie", "item_id": "tachie:1",
+                                                "voice_item_id": "voice:1", "dry_run": False})
+                self.assertEqual(result.get("error_code"), error)
+                self.assertEqual(result.get("verified", False), error is None)
+                self.assertEqual(result["backup_path"], CHECKPOINT["backup_path"])
+                self.assertEqual(result["applied"], points)
+                if error:
+                    self.assertTrue(result["outcome_unknown"])
+
+    async def test_backup_path_cannot_alias_original_project(self):
+        checkpoint = {**CHECKPOINT, "backup_path": r"c:\PROJECT.ymmp"}
+        with (patch.object(server, "ymm4_get", AsyncMock(side_effect=[ITEMS, Y, PROJECT])),
+              patch.object(server, "ymm4_post", AsyncMock(return_value=checkpoint)) as post):
+            result = await server.dispatch({"action": "jump_tachie", "item_id": "tachie:1",
+                                            "dry_run": False})
+        self.assertEqual(result.get("error_code"), "TACHIE_BACKUP_REQUIRED")
+        post.assert_awaited_once_with("/edits/checkpoint", {"backup": True, "reason": "Before tachie jump"})
 
     async def test_missing_voice_stops_before_keyframe_lookup(self):
         with patch.object(server, "ymm4_get", AsyncMock(return_value=ITEMS)) as get, \
