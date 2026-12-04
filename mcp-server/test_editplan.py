@@ -1325,6 +1325,44 @@ class EditPlanDispatchTests(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual([call.args[0] for call in post.await_args_list],
                                      [] if existing else ["/items/video"])
 
+    async def test_reused_media_timing_drift_cannot_be_saved_as_a_binding(self):
+        # Video without an explicit length uses the observed native duration.
+        args = {**one_video_plan(), "idempotency_key": "reused-media-timing"}
+        args["plan"]["scenes"][0]["items"][0].pop("length")
+        original = video_item()
+        for changes in ({"frame": 1}, {"layer": 2}, {"length": 20}, {"length": None}):
+            for action in ("apply_edit", "reconcile_edit"):
+                with (
+                    self.subTest(action=action, changes=changes),
+                    patch.object(server, "ymm4_get", AsyncMock(side_effect=[
+                        {"characters": []}, {"items": [original]}, {"bindings": []},
+                        {"items": [{**original, **changes}]},
+                    ])),
+                    patch.object(server, "ymm4_post", AsyncMock(return_value={"success": True})) as post,
+                ):
+                    result = await server.dispatch({"action": action, **args})
+                    self.assertEqual(result.get("error_code"), "EDIT_VERIFY_FAILED", result)
+                    self.assertEqual(result["verification_failures"][0]["fields"], list(changes))
+                    post.assert_not_awaited()
+
+    async def test_replay_rechecks_bound_media_coordinates_and_explicit_length(self):
+        args = {**one_video_plan(), "idempotency_key": "bound-media-placement"}
+        binding = {"idempotency_key": args["idempotency_key"],
+                   "plan_hash": editplan.plan_hash(editplan.parse_plan(args)),
+                   "items": [{"id": "clip", "item_id": "native:clip", "revision": "r1"}]}
+        for changes in ({"frame": 1}, {"frame": False}, {"layer": 2}, {"length": 20}):
+            with (
+                self.subTest(changes=changes),
+                patch.object(server, "ymm4_get", AsyncMock(side_effect=[
+                    {"characters": []}, {"items": [video_item(**changes)]}, {"bindings": [binding]},
+                ])),
+                patch.object(server, "ymm4_post", new_callable=AsyncMock) as post,
+            ):
+                result = await server.dispatch({"action": "reconcile_edit", **args})
+                self.assertEqual(result.get("error_code"), "EDIT_STATE_CONFLICT", result)
+                self.assertEqual(result["conflicts"][0]["reason"], "MEDIA_PLACEMENT_UNVERIFIED")
+                post.assert_not_awaited()
+
     async def test_replay_rejects_saved_media_binding_for_another_item_type(self):
         args = {**one_video_plan(), "idempotency_key": "verify-media-type"}
         binding = {"idempotency_key": args["idempotency_key"],

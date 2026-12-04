@@ -436,6 +436,14 @@ def binding_conflict(plan, current_items, record):
                 reason = "MEDIA_TYPE_UNVERIFIED"
             elif not _matches_media_source(current, item["source"]):
                 reason = "MEDIA_SOURCE_UNVERIFIED"
+            elif (type(current.get("layer")) is not int or current["layer"] != item["layer"]
+                  or _placement_mismatches(item, current)):
+                reason = "MEDIA_PLACEMENT_UNVERIFIED"
+            else:
+                try:
+                    observed_next_frame(current, 0)
+                except ValueError:
+                    reason = "MEDIA_TIMING_UNVERIFIED"
             if reason is not None:
                 changed.append({"id": item["id"], "item_id": bound["item_id"], "reason": reason})
     if changed:
@@ -475,7 +483,9 @@ def verify_applied_items(details, current_items):
             continue
         current = matches[0]
         expected = detail.get("result", detail)
-        fields = ("revision", "frame", "layer", "length") if detail["op"] == "add" else ("revision",)
+        source = detail.get("requested_source_path")
+        fields = (("revision", "frame", "layer", "length")
+                  if detail["op"] == "add" or source is not None else ("revision",))
         if not isinstance(expected, dict):
             failures.append({"id": detail["id"], "item_id": item_id,
                              "reason": "STATE_MISMATCH", "fields": list(fields)})
@@ -493,7 +503,6 @@ def verify_applied_items(details, current_items):
                       if not valid(field, expected.get(field))
                       or not valid(field, current.get(field))
                       or current[field] != expected[field]]
-        source = detail.get("requested_source_path")
         if source is not None:
             if not is_known_item_type(current.get("type"), (detail["kind"] + "item",)):
                 mismatches.append("type")
@@ -537,7 +546,8 @@ def replay_record(plan, current_items, record):
 
 def _placement_mismatches(item, current):
     return [field for field in ("frame", "length")
-            if item[f"{field}_source"] == "explicit" and current.get(field) != item[field]]
+            if item[f"{field}_source"] == "explicit" and
+            (type(current.get(field)) is not int or current[field] != item[field])]
 
 
 def observed_next_frame(item, gap):
@@ -694,14 +704,16 @@ def diff_plan(plan, current_items=None, bindings=None, character_names=None):
             continue
         ops.append({**item, "op": "add", "payload": add_payload(item), "reason": "missing"})
 
-    # Later sequential items use the actual end of a retained voice or media
-    # clip whose length was deferred to the host.
+    # Later sequential items use actual timing. Retained media also needs
+    # valid geometry for the post-apply check before binding persistence.
     for op in ops:
-        if op["op"] != "keep" or (op["kind"] != "voice" and op["length_source"] != "deferred"):
+        if op["op"] != "keep" or (op["kind"] != "voice" and "source" not in op):
             continue
         current = current_by_id[op["item_id"]]
         try:
             observed_next_frame(current, plan["gap"])
+            if "source" in op:
+                integer(current.get("layer"), "actual layer")
         except ValueError:
             warnings.append({"code": "CONTENT_STATE_CONFLICT", "severity": "error",
                              "reason": ("VOICE_TIMING_UNVERIFIED" if op["kind"] == "voice"
