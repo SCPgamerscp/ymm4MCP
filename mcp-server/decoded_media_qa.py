@@ -1444,6 +1444,7 @@ def inspect(path, *, require_audio=True, sample_seconds=8, full_decode=False,
     # A track outside all chosen windows must not be silently certified.
     sampled_tracks = set()
     sample_counts = {}
+    has_delayed_video = any((video["start_seconds"] or 0) > 0 for video in video_details)
 
     def record_signal(kind, event, code, destination):
         records = signal_records[kind]
@@ -1548,14 +1549,18 @@ def inspect(path, *, require_audio=True, sample_seconds=8, full_decode=False,
                               bridge_sample_windows=check_sample_continuity) if kind == "video" else
                 f"silencedetect=noise=-50dB:d={sample_silence_seconds:.6f},"
                 "astats=metadata=0:reset=0")
-            command = ["ffmpeg", "-hide_banner", "-nostdin", "-nostats",
-                       "-v", "info", "-xerror", "-ss", seek_seconds,
-                       "-i", str(target), "-t", format(length, ".6f"),
-                       "-map", (f"0:{stream['index']}" if kind == "video" and has_cover_art
-                                else f"0:v:{ordinal}" if kind == "video"
-                                else f"0:a:{ordinal}"),
-                       "-vf" if kind == "video" else "-af", signal_filter,
-                       "-abort_on", "empty_output+empty_output_stream", "-f", "null", "-"]
+            command = ["ffmpeg", "-hide_banner", "-nostdin", "-nostats", "-v", "info", "-xerror"]
+            # Even a zero input seek may jump to the first video keyframe,
+            # skipping audio that precedes the video in the first sample.
+            if start != 0 or kind != "audio" or not has_delayed_video:
+                command.extend(("-ss", seek_seconds))
+            command.extend([
+                "-i", str(target), "-t", format(length, ".6f"),
+                "-map", (f"0:{stream['index']}" if kind == "video" and has_cover_art
+                         else f"0:v:{ordinal}" if kind == "video"
+                         else f"0:a:{ordinal}"),
+                "-vf" if kind == "video" else "-af", signal_filter,
+                "-abort_on", "empty_output+empty_output_stream", "-f", "null", "-"])
             remaining = sample_deadline - time.monotonic()
             if remaining <= 0:
                 return failure("EXPORT_DECODE_TIMEOUT", "動画サンプルの総検証時間を超えました")

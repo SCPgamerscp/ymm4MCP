@@ -63,6 +63,20 @@ class RealFfmpegExportQaTests(unittest.TestCase):
         self.assertIn("EXPORT_SAMPLE_LONG_SILENCE",
                       {issue["code"] for issue in report["issues"]})
 
+    def test_first_audio_sample_decodes_when_video_starts_after_the_window(self):
+        path = Path(self.directory.name) / "audio-before-video.mp4"
+        subprocess.run([
+            "ffmpeg", "-hide_banner", "-loglevel", "error", "-nostdin", "-y",
+            "-itsoffset", "1.3", "-f", "lavfi", "-i", "color=c=blue:s=64x64:r=10:d=2",
+            "-f", "lavfi", "-i", "sine=frequency=1000:sample_rate=48000:d=4",
+            "-c:v", "mpeg4", "-c:a", "aac", str(path),
+        ], check=True, capture_output=True, timeout=30)
+        report = qa.inspect(str(path), sample_seconds=1, duration_tolerance_seconds=2,
+                            expected_video_streams=1, expected_audio_streams=1)
+        self.assertTrue(report["passed"], report)
+        self.assertTrue(any(peak["sample_start_seconds"] == 0
+                            for peak in report["audio_peaks"]), report)
+
     def test_sampled_silence_limit_counts_contiguous_one_second_windows(self):
         report = self.inspect(sample_seconds=1, max_silence_seconds=2)
 
