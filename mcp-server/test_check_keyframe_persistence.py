@@ -29,6 +29,7 @@ class FakeYmm4:
         self.item_metadata = {}
         self.item_revision = "r1"
         self.animation_item_id = self.item_id
+        self.project_timeline_metadata = {}
         self.timeline_metadata = {}
         self.animation_timeline_metadata = None
         self.frames = {"Zoom": [{"at": 0, "value": 1.0}, {"at": 24, "value": 1.25}],
@@ -42,7 +43,7 @@ class FakeYmm4:
         assert request.headers["X-Ymm4-Token"] == "test-token"
         if request.url.path == "/api/project":
             return httpx.Response(200, json={"success": True,
-                "projectPath": str(self.path), "isSaved": self.saved})
+                "projectPath": str(self.path), "isSaved": self.saved, **self.project_timeline_metadata})
         if request.url.path == "/api/items":
             return httpx.Response(200, json={"items": [{"item_id": self.item_id,
                 "identity_persistent": self.persistent,
@@ -86,6 +87,7 @@ class KeyframePersistenceTests(unittest.TestCase):
 
     def test_capture_then_save_and_reopen_verifies_full_inventory(self):
         self.fake.timeline_metadata = {"timeline_id": BEFORE_TIMELINE}
+        self.fake.project_timeline_metadata = self.fake.timeline_metadata
         self.capture()
         self.assertFalse(self.fake.saved)
         data = json.loads(self.snapshot.read_text())
@@ -97,6 +99,40 @@ class KeyframePersistenceTests(unittest.TestCase):
         self.fake.timeline_metadata["timeline_id"] = REOPENED_TIMELINE
         verify(self.client, BASE, HEADERS, self.snapshot)
         self.assertTrue(all(r.method == "GET" for r in self.fake.requests))
+
+    def test_capture_rejects_item_inventory_from_a_different_project_timeline(self):
+        self.fake.project_timeline_metadata = {"timeline_id": BEFORE_TIMELINE}
+        for metadata in ({}, {"timeline_id": REOPENED_TIMELINE}):
+            with self.subTest(metadata=metadata):
+                self.fake.timeline_metadata = metadata
+                with self.assertRaisesRegex(ProbeError, "Project timeline does not match"):
+                    self.capture()
+                self.assertFalse(self.snapshot.exists())
+
+    def test_capture_rejects_unavailable_project_timeline_identity(self):
+        self.fake.project_timeline_metadata = {"timeline_id": None}
+        self.fake.timeline_metadata = {"timeline_id": BEFORE_TIMELINE}
+        with self.assertRaisesRegex(ProbeError, "Project timeline identity is unavailable"):
+            self.capture()
+        self.assertFalse(self.snapshot.exists())
+
+    def test_verify_rejects_project_timeline_switch_after_readback(self):
+        self.fake.timeline_metadata = {"timeline_id": BEFORE_TIMELINE}
+        self.fake.project_timeline_metadata = self.fake.timeline_metadata.copy()
+        self.capture()
+        self.save()
+        self.fake.timeline_metadata["timeline_id"] = REOPENED_TIMELINE
+        self.fake.project_timeline_metadata["timeline_id"] = REOPENED_TIMELINE
+
+        def switch_after_reading_image(request):
+            result = self.fake(request)
+            if request.url.path == "/api/items/keyframes":
+                self.fake.project_timeline_metadata["timeline_id"] = "timeline:" + "c" * 32
+            return result
+
+        with httpx.Client(transport=httpx.MockTransport(switch_after_reading_image), trust_env=False) as client:
+            with self.assertRaisesRegex(ProbeError, "Project changed during save/reopen verification"):
+                verify(client, BASE, HEADERS, self.snapshot)
 
     def test_verify_rejects_saving_without_reopening_live_timeline(self):
         self.fake.timeline_metadata = {"timeline_id": BEFORE_TIMELINE}
