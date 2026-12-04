@@ -35,6 +35,27 @@ try
 {
     string source = Path.Combine(root, "project.ymmp");
     string backups = Path.Combine(root, "backups");
+    string template = Path.Combine(root, "template.ymmp");
+    File.WriteAllText(template, "original");
+    File.SetLastWriteTimeUtc(template, new DateTime(2026, 12, 2, 14, 0, 0, DateTimeKind.Utc));
+    var fileInfo = new FileInfo(template);
+    using (var json = JsonDocument.Parse(JsonSerializer.Serialize(new
+    {
+        bytes = fileInfo.Length,
+        last_write_utc = fileInfo.LastWriteTimeUtc.ToString("O"),
+    })))
+    {
+        var expected = TemplateFileState.Parse(json.RootElement);
+        Check(expected.Matches(template), "an unchanged source must still be usable");
+        File.AppendAllText(template, "-updated");
+        File.SetLastWriteTimeUtc(template, expected.LastWriteUtc);
+        Check(!expected.Matches(template), "a source with changed length must block opening");
+        File.WriteAllText(template, "replaced");
+        File.SetLastWriteTimeUtc(template, expected.LastWriteUtc.AddSeconds(10));
+        Check(!expected.Matches(template), "a same-size replacement must block opening");
+        File.Delete(template);
+        Check(!expected.Matches(template), "a missing source must block opening");
+    }
     Check(ProjectBackup.CanUseSaveDestination(source, overwrite: false),
         "a new destination must pass the initial save check");
     File.WriteAllText(source, "created while the save waits for the UI");

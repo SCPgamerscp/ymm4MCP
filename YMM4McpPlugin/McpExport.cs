@@ -170,6 +170,7 @@ namespace YMM4McpPlugin
             string path = RequireAbsolutePath(body, "path");
             bool force = !templateOpen && GetBool(body, "force", false);
             string? expectedCurrent = null;
+            TemplateFileState? expectedFile = null;
             if (templateOpen)
             {
                 if (!body.TryGetValue("expected_current_project_path", out var expected) ||
@@ -177,10 +178,12 @@ namespace YMM4McpPlugin
                     throw new ArgumentException("expected_current_project_path must be an absolute path or null");
                 if (expected.ValueKind == JsonValueKind.String)
                     expectedCurrent = RequireAbsolutePath(body, "expected_current_project_path");
+                if (body.TryGetValue("expected_template_file", out var state))
+                    expectedFile = TemplateFileState.Parse(state);
             }
             if (!path.EndsWith(".ymmp", StringComparison.OrdinalIgnoreCase))
                 throw new ArgumentException("project path must end with .ymmp");
-            if (!File.Exists(path))
+            if (expectedFile == null && !File.Exists(path))
                 return Failure("FILE_NOT_FOUND", "プロジェクトファイルがありません: " + path);
             return await RunOnUi(async () =>
             {
@@ -192,6 +195,8 @@ namespace YMM4McpPlugin
                         EditCheckpointSafety.SameProject(expectedCurrent, current);
                     if (isSaved is not true || !sameProject)
                         return Failure("TEMPLATE_CURRENT_PROJECT_CHANGED", "現在のプロジェクトが切り替わったか、保存状態を確認できません");
+                    if (expectedFile is TemplateFileState file && !file.Matches(path))
+                        return Failure("TEMPLATE_SOURCE_FILE_CHANGED", "テンプレートファイルが変更されたか、ファイルの状態を確認できません");
                 }
                 else if (!force)
                 {

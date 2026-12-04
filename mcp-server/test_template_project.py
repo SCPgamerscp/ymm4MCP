@@ -11,11 +11,13 @@ ARGS = {"action": "create_from_template", "template_path": "C:/projects/template
 CAPABILITIES = {"success": True, "features": {
     "guarded_template_open": True, "guarded_template_save": True,
     "guarded_template_video_settings": True,
+    "guarded_template_file_state": True,
 }}
 SAVED_PROJECT = {"success": True, "isSaved": True, "projectPath": "C:/projects/old.ymmp"}
 
 
-TEMPLATE_FOUND = {"success": True, "exists": True, "path": ARGS["template_path"]}
+SOURCE_FILE = {"bytes": 512, "last_write_utc": "2026-12-02T14:00:00.1234567Z"}
+TEMPLATE_FOUND = {"success": True, "exists": True, "path": ARGS["template_path"], **SOURCE_FILE}
 DESTINATION_AVAILABLE = {"success": True, "exists": False, "path": ARGS["path"]}
 OPENED = {"success": True, "action": "open", "path": r"c:\PROJECTS\template.ymmp"}
 SAVED = {"success": True, "action": "save-as", "path": r"c:\PROJECTS\new.ymmp"}
@@ -89,7 +91,8 @@ class TemplateProjectTests(unittest.IsolatedAsyncioTestCase):
     async def test_older_plugin_cannot_save_a_template_with_verified_settings(self):
         source = {**SAVED_PROJECT, "projectPath": ARGS["template_path"], **VIDEO_SETTINGS}
         capabilities = {"success": True, "features": {
-            "guarded_template_open": True, "guarded_template_save": True}}
+            "guarded_template_open": True, "guarded_template_save": True,
+            "guarded_template_file_state": True}}
         with (patch.object(server, "ymm4_get", AsyncMock(side_effect=[
                   TEMPLATE_FOUND, DESTINATION_AVAILABLE, SAVED_PROJECT, capabilities, source])),
               patch.object(server, "ymm4_post", AsyncMock(side_effect=[OPENED, SAVED])) as post):
@@ -107,9 +110,54 @@ class TemplateProjectTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(get.await_count, 3)
         post.assert_not_awaited()
 
+    async def test_incomplete_source_file_info_stops_before_open(self):
+        for metadata in ({}, {**SOURCE_FILE, "bytes": 0}, {**SOURCE_FILE, "bytes": True},
+                         {**SOURCE_FILE, "bytes": 1 << 63},
+                         {**SOURCE_FILE, "last_write_utc": "2026-02-30T00:00:00.0000000Z"}):
+            source = {"success": True, "exists": True, "path": ARGS["template_path"], **metadata}
+            with (self.subTest(metadata=metadata),
+                  patch.object(server, "ymm4_get", AsyncMock(side_effect=[
+                      source, DESTINATION_AVAILABLE, SAVED_PROJECT, CAPABILITIES])),
+                  patch.object(server, "ymm4_post", AsyncMock(return_value={
+                      "success": False, "error_code": "FILE_NOT_FOUND"})) as post):
+                result = await server.dispatch(ARGS)
+                self.assertEqual(result.get("error_code"), "TEMPLATE_SOURCE_FILE_UNVERIFIED")
+                post.assert_not_awaited()
+
+    async def test_plugin_without_source_file_check_does_not_open(self):
+        capabilities = {"success": True, "features": {
+            **CAPABILITIES["features"], "guarded_template_file_state": False}}
+        with (patch.object(server, "ymm4_get", AsyncMock(side_effect=[
+                  TEMPLATE_FOUND, DESTINATION_AVAILABLE, SAVED_PROJECT, capabilities])),
+              patch.object(server, "ymm4_post", AsyncMock(return_value={
+                  "success": False, "error_code": "FILE_NOT_FOUND"})) as post):
+            result = await server.dispatch(ARGS)
+        self.assertEqual(result.get("error_code"), "TEMPLATE_SOURCE_FILE_GUARD_UNAVAILABLE")
+        post.assert_not_awaited()
+
+    async def test_file_replaced_before_open_stops_without_saving(self):
+        replaced = {**SOURCE_FILE, "last_write_utc": "2026-12-02T14:00:00.1234568Z"}
+
+        async def post(path, body):
+            if path == "/project/open-template" and body.get("expected_template_file") == SOURCE_FILE:
+                self.assertNotEqual(body["expected_template_file"], replaced)
+                return {"success": False, "error_code": "TEMPLATE_SOURCE_FILE_CHANGED"}
+            return OPENED
+
+        with (patch.object(server, "ymm4_get", AsyncMock(side_effect=[
+                  TEMPLATE_FOUND, DESTINATION_AVAILABLE, SAVED_PROJECT, CAPABILITIES,
+                  {**SAVED_PROJECT, "projectPath": ARGS["template_path"]}])),
+              patch.object(server, "ymm4_post", AsyncMock(side_effect=post)) as sender):
+            result = await server.dispatch(ARGS)
+        self.assertEqual(result.get("error_code"), "TEMPLATE_SOURCE_FILE_CHANGED")
+        sender.assert_awaited_once_with("/project/open-template", {
+            "path": ARGS["template_path"], "expected_current_project_path": SAVED_PROJECT["projectPath"],
+            "expected_template_file": SOURCE_FILE,
+        })
+
     async def test_open_save_as_then_verify(self):
         with patch.object(server, "ymm4_get", AsyncMock(side_effect=[
-                {"success": True, "exists": True, "path": "c:\\PROJECTS\\template.ymmp"},
+                {**TEMPLATE_FOUND, "path": "c:\\PROJECTS\\template.ymmp"},
                 {"success": True, "exists": False, "path": "c:\\PROJECTS\\new.ymmp"},
                 SAVED_PROJECT, CAPABILITIES,
                 {"success": True, "isSaved": True, "projectPath": "C:/projects/template.ymmp"},
@@ -126,7 +174,8 @@ class TemplateProjectTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([call.args[0] for call in post.await_args_list],
                          ["/project/open-template", "/project/save-template-as"])
         self.assertEqual(post.await_args_list[0].args[1], {
-            "path": ARGS["template_path"], "expected_current_project_path": SAVED_PROJECT["projectPath"]})
+            "path": ARGS["template_path"], "expected_current_project_path": SAVED_PROJECT["projectPath"],
+            "expected_template_file": SOURCE_FILE})
         self.assertEqual(post.await_args_list[-1].args[1], {
             "path": ARGS["path"], "expected_template_path": ARGS["template_path"]})
         target_info = f"/media/info?path={quote(ARGS['path'], safe='')}"
@@ -364,6 +413,7 @@ class TemplateProjectTests(unittest.IsolatedAsyncioTestCase):
                 post.assert_awaited_once_with("/project/open-template", {
                     "path": ARGS["template_path"],
                     "expected_current_project_path": current["projectPath"] or None,
+                    "expected_template_file": SOURCE_FILE,
                 })
 
     async def test_template_switch_at_save_does_not_verify_or_retry(self):

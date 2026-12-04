@@ -8,5 +8,6 @@
   <ItemGroup>
     <Compile Include="../../YMM4McpPlugin/ProjectBackup.cs" Link="ProjectBackup.cs" />
     <Compile Include="../../YMM4McpPlugin/TemplateVideoSettings.cs" Link="TemplateVideoSettings.cs" />
+    <Compile Include="../../YMM4McpPlugin/TemplateFileState.cs" Link="TemplateFileState.cs" />
   </ItemGroup>
 </Project>

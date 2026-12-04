@@ -27,6 +27,7 @@ import os
 import ntpath
 import re
 import sys
+from datetime import datetime
 from typing import Any
 from urllib.parse import quote
 import httpx
@@ -622,6 +623,16 @@ async def create_from_template(args: dict) -> dict:
     target = await ymm4_get(destination_info_path)
     if not _template_media_matches(source, template, True):
         return {"success": False, "error_code": "TEMPLATE_NOT_FOUND", "details": source}
+    size, modified = source.get("bytes"), source.get("last_write_utc")
+    try:
+        if (type(size) is not int or not 0 < size < 1 << 63 or
+                not isinstance(modified, str) or re.fullmatch(
+                    r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}\.[0-9]{7}Z", modified) is None):
+            raise ValueError("template file metadata is incomplete")
+        # Validate the date while retaining the original 100 ns precision for the host.
+        datetime.fromisoformat(modified[:26])
+    except ValueError:
+        return {"success": False, "error_code": "TEMPLATE_SOURCE_FILE_UNVERIFIED", "details": source}
     if not _template_media_matches(target, destination, False):
         return {"success": False, "error_code": "TEMPLATE_DESTINATION_UNAVAILABLE", "details": target}
     current = await ymm4_get("/project")
@@ -645,9 +656,12 @@ async def create_from_template(args: dict) -> dict:
         return {"success": False, "error_code": "TEMPLATE_GUARDED_SAVE_UNAVAILABLE"}
     if features.get("guarded_template_open") is not True:
         return {"success": False, "error_code": "TEMPLATE_GUARDED_OPEN_UNAVAILABLE"}
+    if features.get("guarded_template_file_state") is not True:
+        return {"success": False, "error_code": "TEMPLATE_SOURCE_FILE_GUARD_UNAVAILABLE"}
     try:
         opened = await ymm4_post("/project/open-template", {
-            "path": template, "expected_current_project_path": current_path})
+            "path": template, "expected_current_project_path": current_path,
+            "expected_template_file": {"bytes": size, "last_write_utc": modified}})
     except Exception as exc:
         return {"success": False, "error_code": "TEMPLATE_OPEN_OUTCOME_UNKNOWN",
                 "outcome_unknown": True, "error": str(exc)}
@@ -656,8 +670,9 @@ async def create_from_template(args: dict) -> dict:
         return {"success": False, "error_code": "TEMPLATE_OPEN_OUTCOME_UNKNOWN",
                 "outcome_unknown": True, "details": opened}
     if open_outcome is False:
-        code = ("TEMPLATE_CURRENT_PROJECT_CHANGED" if opened.get("error_code") == "TEMPLATE_CURRENT_PROJECT_CHANGED"
-                else "TEMPLATE_OPEN_FAILED")
+        code = opened.get("error_code")
+        if code not in ("TEMPLATE_CURRENT_PROJECT_CHANGED", "TEMPLATE_SOURCE_FILE_CHANGED"):
+            code = "TEMPLATE_OPEN_FAILED"
         return {"success": False, "error_code": code, "details": opened}
     opened_state = None
     for attempt in range(20):
