@@ -4,9 +4,15 @@ from unittest.mock import AsyncMock, patch
 
 import server
 
-ITEMS = {"success": True, "items": [{"item_id": "tachie:1", "type": "TachieItem",
+TIMELINE = "timeline:" + "1" * 32
+OTHER_TIMELINE = "timeline:" + "2" * 32
+PROJECT = {"success": True, "isSaved": True, "projectPath": "C:/project.ymmp",
+           "timeline_id": TIMELINE}
+CHECKPOINT = {"success": True, "project_path": PROJECT["projectPath"], "backup_path": "C:/backup.ymmp"}
+ITEMS = {"success": True, "timeline_id": TIMELINE, "items": [{"item_id": "tachie:1", "type": "TachieItem",
                                       "revision": "r1", "length": 100}]}
-Y = {"success": True, "revision": "r1", "item_id": "tachie:1", "animations": [
+Y = {"success": True, "timeline_id": TIMELINE, "supports_expected_timeline_id": True,
+     "revision": "r1", "item_id": "tachie:1", "animations": [
     {"prop": "Y", "keyframes": [{"at": 0, "value": 100}]}]}
 
 
@@ -17,7 +23,7 @@ def write_response(revision, prop, point):
 
 class JumpTests(unittest.IsolatedAsyncioTestCase):
     async def test_reaction_can_start_at_voice_frame_relative_to_tachie(self):
-        items = {"success": True, "items": [
+        items = {**ITEMS, "items": [
             {**ITEMS["items"][0], "frame": 100},
             {"item_id": "voice:1", "type": "VoiceItem", "frame": 120, "length": 30}]}
         with patch.object(server, "ymm4_get", AsyncMock(side_effect=[items, Y])), \
@@ -69,9 +75,9 @@ class JumpTests(unittest.IsolatedAsyncioTestCase):
         checked = {**Y, "revision": "r6", "animations": [
             {"prop": "X", "keyframes": [{"at": 0, "value": 100}, *points]}]}
         with patch.object(server, "ymm4_get", AsyncMock(side_effect=[
-                ITEMS, x, {"success": True, "isSaved": True}, checked])), \
+                ITEMS, x, PROJECT, checked])), \
              patch.object(server, "ymm4_post", AsyncMock(side_effect=[
-                 {"success": True, "backup_path": "C:/backup.ymmp"},
+                 CHECKPOINT,
                  *(write_response(f"r{i}", "X", point) for i, point in enumerate(points, 2))])) as post:
             result = await server.dispatch({"action": "shake_tachie", "item_id": "tachie:1",
                                             "at": 20, "duration_frames": 8,
@@ -81,6 +87,9 @@ class JumpTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([call.args[1]["expected_revision"] for call in post.await_args_list[1:]],
                          ["r1", "r2", "r3", "r4", "r5"])
         self.assertTrue(all(call.args[1]["prop"] == "X" for call in post.await_args_list[1:]))
+        self.assertTrue(all(call.args[1].get("expected_timeline_id") == TIMELINE
+                            for call in post.await_args_list[1:]))
+        self.assertEqual(result["timeline_id"], TIMELINE)
 
     async def test_dry_run_plans_without_mutation(self):
         with patch.object(server, "ymm4_get", AsyncMock(side_effect=[ITEMS, Y])) as get, \
@@ -107,10 +116,9 @@ class JumpTests(unittest.IsolatedAsyncioTestCase):
         points = [{"at": 20, "value": 100}, {"at": 26, "value": 60}, {"at": 32, "value": 100}]
         checked = {**Y, "revision": "r4", "animations": [
             {"prop": "Y", "keyframes": [{"at": 0, "value": 100}, *points]}]}
-        with patch.object(server, "ymm4_get", AsyncMock(side_effect=[ITEMS, Y, {
-                "success": True, "isSaved": True}, checked])), \
+        with patch.object(server, "ymm4_get", AsyncMock(side_effect=[ITEMS, Y, PROJECT, checked])), \
              patch.object(server, "ymm4_post", AsyncMock(side_effect=[
-                 {"success": True, "backup_path": "C:/backup.ymmp"},
+                 CHECKPOINT,
                  *(write_response(f"r{i}", "Y", point) for i, point in enumerate(points, 2))])) as post:
             result = await server.dispatch({"action": "jump_tachie", "item_id": "tachie:1",
                                             "at": 20, "dry_run": False})
@@ -118,6 +126,61 @@ class JumpTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result["revision"], "r4")
         self.assertEqual([call.args[1]["expected_revision"] for call in post.await_args_list[1:]],
                          ["r1", "r2", "r3"])
+        self.assertTrue(all(call.args[1].get("expected_timeline_id") == TIMELINE
+                            for call in post.await_args_list[1:]))
+
+    async def test_reaction_rejects_a_stale_preview_timeline_before_backup(self):
+        with patch.object(server, "ymm4_get", AsyncMock(side_effect=[ITEMS, Y, PROJECT])) as get, \
+             patch.object(server, "ymm4_post", AsyncMock(return_value={})) as post:
+            result = await server.dispatch({"action": "jump_tachie", "item_id": "tachie:1",
+                                            "dry_run": False, "expected_timeline_id": OTHER_TIMELINE})
+        self.assertEqual(result["error_code"], "TACHIE_TIMELINE_CHANGED")
+        get.assert_awaited_once_with("/items")
+        post.assert_not_awaited()
+
+    async def test_reaction_rejects_mismatched_or_unguarded_keyframe_readback(self):
+        for state, code in (
+            ({**Y, "timeline_id": OTHER_TIMELINE}, "TACHIE_KEYFRAMES_UNAVAILABLE"),
+            ({**Y, "supports_expected_timeline_id": False}, "TACHIE_TIMELINE_GUARD_UNAVAILABLE"),
+        ):
+            with self.subTest(state=state), \
+                 patch.object(server, "ymm4_get", AsyncMock(side_effect=[ITEMS, state, PROJECT])) as get, \
+                 patch.object(server, "ymm4_post", AsyncMock(return_value={})) as post:
+                result = await server.dispatch({"action": "jump_tachie", "item_id": "tachie:1",
+                                                "dry_run": False})
+                self.assertEqual(result["error_code"], code)
+                self.assertEqual(get.await_count, 2)
+                post.assert_not_awaited()
+
+    async def test_reaction_rejects_a_backup_from_a_different_project(self):
+        other_checkpoint = {**CHECKPOINT, "project_path": "C:/different.ymmp"}
+        with patch.object(server, "ymm4_get", AsyncMock(side_effect=[ITEMS, Y, PROJECT])), \
+             patch.object(server, "ymm4_post", AsyncMock(return_value=other_checkpoint)) as post:
+            result = await server.dispatch({"action": "jump_tachie", "item_id": "tachie:1",
+                                            "dry_run": False})
+        self.assertEqual(result["error_code"], "TACHIE_BACKUP_REQUIRED")
+        post.assert_awaited_once_with("/edits/checkpoint", {"backup": True, "reason": "Before tachie jump"})
+
+    async def test_project_timeline_switch_stops_before_creating_backup(self):
+        with patch.object(server, "ymm4_get", AsyncMock(side_effect=[
+                ITEMS, Y, {**PROJECT, "timeline_id": OTHER_TIMELINE}])), \
+             patch.object(server, "ymm4_post", new_callable=AsyncMock) as post:
+            result = await server.dispatch({"action": "jump_tachie", "item_id": "tachie:1",
+                                            "dry_run": False})
+        self.assertEqual(result["error_code"], "TACHIE_TIMELINE_CHANGED")
+        post.assert_not_awaited()
+
+    async def test_legacy_host_can_plan_but_cannot_mutate_without_timeline_identity(self):
+        items = {name: value for name, value in ITEMS.items() if name != "timeline_id"}
+        keys = {name: value for name, value in Y.items()
+                if name not in ("timeline_id", "supports_expected_timeline_id")}
+        request = {"action": "jump_tachie", "item_id": "tachie:1", "at": 20}
+        with patch.object(server, "ymm4_get", AsyncMock(side_effect=[items, keys, items])), \
+             patch.object(server, "ymm4_post", new_callable=AsyncMock) as post:
+            self.assertTrue((await server.dispatch(request))["dry_run"])
+            result = await server.dispatch({**request, "dry_run": False})
+        self.assertEqual(result["error_code"], "TACHIE_TIMELINE_UNAVAILABLE")
+        post.assert_not_awaited()
 
     async def test_final_readback_must_match_exactly_one_complete_axis_on_the_target(self):
         points = [{"at": 0, "value": 100}, {"at": 20, "value": 100},
@@ -126,6 +189,7 @@ class JumpTests(unittest.IsolatedAsyncioTestCase):
                    "animations": [{"prop": "Y", "keyframes": points}]}
         variants = (
             {**correct, "item_id": "tachie:other"},
+            {**correct, "timeline_id": OTHER_TIMELINE},
             {**correct, "outcome_unknown": True},
             {**correct, "animations": correct["animations"] * 2},
             {**correct, "animations": [{"prop": "Y", "keyframes": [
@@ -138,9 +202,9 @@ class JumpTests(unittest.IsolatedAsyncioTestCase):
             receipts = [write_response(f"r{i}", "Y", point) for i, point in enumerate(points[1:], 2)]
             with (self.subTest(checked=checked),
                   patch.object(server, "ymm4_get", AsyncMock(side_effect=[
-                      ITEMS, Y, {"success": True, "isSaved": True}, checked])),
+                      ITEMS, Y, PROJECT, checked])),
                   patch.object(server, "ymm4_post", AsyncMock(side_effect=[
-                      {"success": True, "backup_path": "C:/backup.ymmp"}, *receipts]))):
+                      CHECKPOINT, *receipts]))):
                 result = await server.dispatch({"action": "jump_tachie", "item_id": "tachie:1",
                                                 "at": 20, "dry_run": False})
                 self.assertEqual(result["error_code"], "TACHIE_JUMP_VERIFY_FAILED")
@@ -156,9 +220,9 @@ class JumpTests(unittest.IsolatedAsyncioTestCase):
                       {"at": 28}, {"revision": "r1"}, {"outcome_unknown": True}):
             with (self.subTest(extra=extra),
                   patch.object(server, "ymm4_get", AsyncMock(side_effect=[
-                      ITEMS, Y, {"success": True, "isSaved": True}])),
+                      ITEMS, Y, PROJECT])),
                   patch.object(server, "ymm4_post", AsyncMock(side_effect=[
-                      {"success": True, "backup_path": "C:/backup.ymmp"}, first, {**second, **extra}])) as post):
+                      CHECKPOINT, first, {**second, **extra}])) as post):
                 result = await server.dispatch({"action": "jump_tachie", "item_id": "tachie:1",
                                                 "at": 20, "dry_run": False})
                 self.assertEqual(result["error_code"], "TACHIE_JUMP_PARTIAL")
