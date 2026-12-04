@@ -26,6 +26,29 @@ class RippleDispatchTests(unittest.IsolatedAsyncioTestCase):
                 get.assert_awaited_once_with("/items")
                 post.assert_not_awaited()
 
+    async def test_live_preflight_rejects_an_unconfirmed_active_timeline(self):
+        snapshot = {"success": True, "count": 1, "items": [
+            {"item_id": "native:cut", "frame": 10, "length": 10,
+             "layer": 1, "revision": "r1"}]}
+        for identity, valid in (({"timeline_id": None}, False), ({"timeline_id": "invalid"}, False),
+                                ({"timeline_id": "timeline:" + "a" * 32}, True), ({}, True)):
+            with self.subTest(identity=identity), \
+                 patch.object(server, "ymm4_get", AsyncMock(return_value={**snapshot, **identity})) as get, \
+                 patch.object(server, "ymm4_post", new_callable=AsyncMock) as post:
+                result = await server.dispatch({
+                    "action": "plan_ripple_delete", "start_frame": 10, "end_frame": 20,
+                    "expected_revisions": {"native:cut": "r1"}})
+
+                self.assertEqual(result["success"], valid, result)
+                self.assertFalse(result["executable"])
+                if valid:
+                    self.assertEqual(result["delete_count"], 1)
+                else:
+                    self.assertEqual(result["error_code"], "RIPPLE_TIMELINE_UNAVAILABLE")
+                    self.assertNotIn("operations", result)
+                get.assert_awaited_once_with("/items")
+                post.assert_not_awaited()
+
     async def test_caller_snapshot_with_a_different_timeline_id_does_not_pass(self):
         before = {"count": 1, "items": [
             {"item_id": "after", "frame": 20, "length": 10, "layer": 1, "revision": "r1"}],

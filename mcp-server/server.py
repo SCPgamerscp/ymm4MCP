@@ -1057,7 +1057,14 @@ async def dispatch(args: dict) -> Any:
             plan = plan_ripple_delete(snapshot, start_frame=start, end_frame=end,
                                       layers=layers, expected_revisions=revisions,
                                       require_count=not capture)
-            if not capture or not plan["success"]:
+            if not plan["success"]:
+                return plan
+            if not capture:
+                try:
+                    snapshot_timeline_id(snapshot)
+                except ValueError:
+                    return {"success": False, "dry_run": True, "executable": False,
+                            "error_code": "RIPPLE_TIMELINE_UNAVAILABLE"}
                 return plan
             project_after = await _read_ripple_host_state("/project")
             try:
