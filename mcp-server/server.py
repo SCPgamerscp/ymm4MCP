@@ -675,6 +675,10 @@ def _ducking_final_inventory_issue(snapshot, bgm, revision, timeline_id, voice_t
             any(type(matches[0].get(field)) is not int or matches[0][field] != bgm[field]
                 for field in ("frame", "length"))):
         return "BGM_DUCKING_VERIFY_FAILED", "bgm"
+    try:
+        ducking.item_span(matches[0], "bgm")
+    except ValueError:
+        return "BGM_DUCKING_VERIFY_FAILED", "bgm"
 
     expected = {voice["item_id"]: (voice["frame"], voice["length"])
                 for voice in voice_timing["items"]}
@@ -689,9 +693,7 @@ def _ducking_final_inventory_issue(snapshot, bgm, revision, timeline_id, voice_t
         if not is_voice or (not planned and overlap is None):
             continue
         try:
-            start = integer(item.get("frame"), "voice.frame")
-            length = integer(item.get("length"), "voice.length", 1)
-            end = integer(start + length, "voice.end")
+            start, end = ducking.item_span(item, "voice")
         except ValueError:
             return "BGM_DUCKING_VERIFY_FAILED", "voice_timing"
         if overlap is not None and (start >= overlap["end_frame"] or end <= overlap["start_frame"]):
@@ -700,7 +702,7 @@ def _ducking_final_inventory_issue(snapshot, bgm, revision, timeline_id, voice_t
             continue
         if not ducking.valid_identifier(item_id) or item_id in observed:
             return "BGM_DUCKING_VERIFY_FAILED", "voice_timing"
-        observed[item_id] = (start, length)
+        observed[item_id] = (start, end - start)
     if observed != expected:
         return "BGM_DUCKING_VERIFY_FAILED", "voice_timing"
     return None
@@ -786,13 +788,11 @@ async def run_bgm_ducking(args: dict) -> dict:
                 return {"success": False, "error_code": "ITEM_ID_AMBIGUOUS", "item_id": key}
             seen_ids.add(key)
     try:
-        bgm_start = integer(bgm.get("frame"), "bgm.frame")
-        bgm_end = integer(bgm_start + integer(bgm.get("length"), "bgm.length", 1), "bgm.end")
+        bgm_start, bgm_end = ducking.item_span(bgm, "bgm")
         overlapping_voices = []
         outside = []
         for voice in voices:
-            start = integer(voice.get("frame"), "voice.frame")
-            end = integer(start + integer(voice.get("length"), "voice.length", 1), "voice.end")
+            start, end = ducking.item_span(voice, "voice")
             if start < bgm_end and end > bgm_start:
                 overlapping_voices.append(voice)
             elif selected is not None:

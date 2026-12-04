@@ -77,6 +77,21 @@ class ReadbackItemIdentityTests(unittest.TestCase):
 
 
 class DuckingHostIdentityTests(unittest.IsolatedAsyncioTestCase):
+    async def test_inconsistent_initial_end_frame_stops_before_keyframe_access(self):
+        for items in ([{**BGM, "endFrame": 99}, VOICE],
+                      [BGM, {**VOICE, "endFrame": 30, "end_frame": 31}],
+                      [BGM, {**VOICE, "endFrame": 30.0}]):
+            for dry_run in (True, False):
+                with (self.subTest(items=items, dry_run=dry_run),
+                      patch.object(server, "ymm4_get", AsyncMock(
+                          side_effect=[{**ITEMS, "items": items}, KEYS, {"success": False}])) as get,
+                      patch.object(server, "ymm4_post", new_callable=AsyncMock) as post):
+                    result = await server.dispatch({
+                        "action": "duck_bgm", "bgm_item_id": "bgm:1", "dry_run": dry_run})
+                    self.assertEqual(result.get("error_code"), "VOICE_TIMING_UNAVAILABLE")
+                    get.assert_awaited_once_with("/items")
+                    post.assert_not_awaited()
+
     async def test_baseline_from_another_timeline_does_not_produce_a_plan(self):
         wrong = {**KEYS, "timeline_id": "timeline:" + "b" * 32}
         with (patch.object(server, "ymm4_get", AsyncMock(side_effect=[ITEMS, wrong])),
@@ -409,6 +424,28 @@ class DuckingHostIdentityTests(unittest.IsolatedAsyncioTestCase):
                     mutation_receipts(), final_readback=readback(), selection=selection,
                     final_inventory={**FINAL_ITEMS, "items": [extra, VOICE, bgm]})
                 self.assertTrue(result["verified"])
+
+    async def test_inconsistent_final_end_frame_preserves_write_receipts_and_backup(self):
+        bgm = FINAL_ITEMS["items"][0]
+        for items, check in (([{**bgm, "endFrame": 101}, VOICE], "bgm"),
+                             ([bgm, {**VOICE, "end_frame": "30"}], "voice_timing")):
+            with self.subTest(items=items):
+                result, _ = await self._apply(
+                    mutation_receipts(), final_readback=readback(),
+                    final_inventory={**FINAL_ITEMS, "items": items})
+                self.assertEqual(result.get("error_code"), "BGM_DUCKING_VERIFY_FAILED")
+                self.assertEqual(result["check"], check)
+                self.assertEqual(result["applied"], ducking.plan(BGM, [VOICE], 100.0))
+                self.assertEqual(result["backup_path"], BACKUP["backup_path"])
+                self.assertNotIn("verified", result)
+
+    async def test_matching_final_end_frames_verify(self):
+        bgm = {**FINAL_ITEMS["items"][0], "endFrame": 100}
+        voice = {**VOICE, "endFrame": 30, "end_frame": 30}
+        result, _ = await self._apply(
+            mutation_receipts(), final_readback=readback(),
+            final_inventory={**FINAL_ITEMS, "items": [bgm, voice]})
+        self.assertTrue(result["verified"])
 
     async def test_final_inventory_rejects_a_stale_bgm_or_an_unavailable_timeline(self):
         for inventory, code, check in (

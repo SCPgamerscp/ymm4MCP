@@ -23,6 +23,17 @@ def _finite_input(value, name):
         raise ValueError(f"{name} must be a finite number") from exc
 
 
+def item_span(item, label):
+    """Read the half-open span and validate any host-reported end frame."""
+    start = integer(item.get("frame"), f"{label}.frame")
+    length = integer(item.get("length"), f"{label}.length", 1)
+    end = integer(start + length, f"{label}.end")
+    for field in ("endFrame", "end_frame"):
+        if field in item and integer(item[field], f"{label}.{field}") != end:
+            raise ValueError(f"{label}.{field} must equal frame + length")
+    return start, end
+
+
 def plan(bgm: dict, voices: list[dict], base_volume: float, *, ratio: float = .3,
          attack_frames: int = 5, release_frames: int = 10) -> list[dict]:
     if not isinstance(bgm, dict):
@@ -35,18 +46,15 @@ def plan(bgm: dict, voices: list[dict], base_volume: float, *, ratio: float = .3
     base_volume = _finite_input(base_volume, "base_volume")
     if base_volume <= 0:
         raise ValueError("base_volume must be positive")
-    start = integer(bgm.get("frame"), "bgm.frame")
-    length = integer(bgm.get("length"), "bgm.length", 1)
-    end = integer(start + length, "bgm.end")
+    start, end = item_span(bgm, "bgm")
+    length = end - start
     if not isinstance(voices, list) or len(voices) > 500:
         raise ValueError("at most 500 voice items are supported")
     spans = []
     for index, voice in enumerate(voices):
         if not isinstance(voice, dict):
             raise ValueError(f"voices[{index}] must be an object")
-        frame = integer(voice.get("frame"), "voice.frame")
-        duration = integer(voice.get("length"), "voice.length", 1)
-        tail = integer(frame + duration, "voice.end")
+        frame, tail = item_span(voice, "voice")
         if frame < end and tail > start:
             spans.append((max(frame, start), min(tail, end)))
     merged = []
