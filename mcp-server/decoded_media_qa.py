@@ -374,6 +374,15 @@ def _audio_overall_silent(log):
     return _audio_overall_peak(log) == -math.inf
 
 
+def _silence_filter(seconds, *, compensate_timestamps):
+    detect = f"silencedetect=noise=-50dB:d={seconds:.6f}"
+    if compensate_timestamps:
+        # Audio packet gaps are silent on playback but contain no samples
+        # for silencedetect. Match timestamps before measuring silence.
+        return "aresample=async=1:min_comp=0.001:min_hard_comp=0.001," + detect
+    return detect
+
+
 def _optional_stream_time(value, *, signed=False):
     """Parse optional ffprobe stream times without accepting ambiguous values."""
     if value is None or value == "N/A":
@@ -1549,8 +1558,8 @@ def inspect(path, *, require_audio=True, sample_seconds=8, full_decode=False,
             signal_filter = (
                 video_filters(sample_black_seconds, video_details[ordinal]["fps"],
                               bridge_sample_windows=check_sample_continuity) if kind == "video" else
-                f"silencedetect=noise=-50dB:d={sample_silence_seconds:.6f},"
-                "astats=metadata=0:reset=0")
+                "astats=metadata=0:reset=0," + _silence_filter(
+                    sample_silence_seconds, compensate_timestamps=max_silence_seconds is not None))
             command = ["ffmpeg", "-hide_banner", "-nostdin", "-nostats", "-v", "info", "-xerror"]
             # Input seeks before a video track starts can jump to its first
             # keyframe and skip the earlier audio. Decode from the start for
@@ -1961,14 +1970,16 @@ def inspect(path, *, require_audio=True, sample_seconds=8, full_decode=False,
                 # coordinates below (late-starting audio is not at t=0).
                 filters = (
                     "setpts=PTS-STARTPTS," + video_filters(black_detect_seconds, video_details[ordinal]["fps"])
-                    if kind == "video" else
-                    "asetpts=PTS-STARTPTS,"
-                    f"silencedetect=noise=-50dB:d={max(silence_floors[ordinal], silence_detect_seconds):.6f}")
+                    if kind == "video" else "asetpts=PTS-STARTPTS")
                 measure_peaks = kind == "audio" and (
                     max_audio_peak_dbfs is not None or max_stereo_imbalance_db is not None)
                 if measure_peaks:
                     filters += (",astats=metadata=0:reset=0:"
                                 "measure_overall=none:measure_perchannel=Peak_level")
+                if kind == "audio":
+                    filters += "," + _silence_filter(
+                        max(silence_floors[ordinal], silence_detect_seconds),
+                        compensate_timestamps=max_silence_seconds is not None)
                 selector = (f"0:{stream['index']}" if kind == "video" and has_cover_art
                             else f"0:v:{ordinal}" if kind == "video"
                             else f"0:a:{ordinal}")

@@ -131,6 +131,32 @@ class RealFfmpegExportQaTests(unittest.TestCase):
                       {issue["code"] for issue in report["issues"]})
         self.assertTrue(self.inspect(sample_seconds=1, max_silence_seconds=3)["passed"])
 
+    def test_silence_gate_detects_a_gap_between_audio_packets(self):
+        path = Path(self.directory.name) / "audio-timestamp-gap.mp4"
+        subprocess.run([
+            "ffmpeg", "-hide_banner", "-loglevel", "error", "-nostdin", "-y",
+            "-f", "lavfi", "-i", "testsrc2=s=64x64:r=10:d=8",
+            "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000:d=8",
+            "-af", "aselect='not(between(t,1.3,2.7))'",
+            "-c:v", "mpeg4", "-c:a", "aac", str(path),
+        ], check=True, capture_output=True, timeout=30)
+
+        short_samples = qa.inspect(str(path), sample_seconds=1, max_silence_seconds=0.5)
+        self.assertTrue(short_samples["passed"], short_samples)
+        for full_scan, sample_seconds in ((False, 8), (True, 1)):
+            with self.subTest(full_scan=full_scan):
+                report = qa.inspect(str(path), sample_seconds=sample_seconds,
+                                    full_decode=full_scan, full_signal_scan=full_scan,
+                                    max_silence_seconds=0.5)
+                self.assertTrue(report["success"], report)
+                self.assertFalse(report["passed"], report)
+                self.assertIn("EXPORT_SILENCE_DURATION_EXCEEDED",
+                              {issue["code"] for issue in report["issues"]})
+                self.assertEqual(len(report["long_silences"]), 1, report)
+                silence = report["long_silences"][0]
+                self.assertAlmostEqual(silence["video_start_seconds"], 1.3, delta=0.05)
+                self.assertAlmostEqual(silence["video_end_seconds"], 2.7, delta=0.05)
+
     def test_sampled_black_limit_counts_short_fragments_across_windows(self):
         video = Path(self.directory.name) / "black-across-windows.mp4"
         subprocess.run([
