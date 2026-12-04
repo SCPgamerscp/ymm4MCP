@@ -1804,7 +1804,7 @@ def _edit_receipt_succeeded(receipt):
             receipt.get("outcome_unknown", False) is False)
 
 
-async def _delete_item_ids(item_ids: list[str], timeline_id: str | None) -> dict:
+async def _delete_item_ids(item_ids: list[str], timeline_id: str | None, *, retained_item_ids=()) -> dict:
     ids = [item_id for item_id in item_ids if isinstance(item_id, str) and item_id]
     if not ids:
         return {"success": True, "removed": 0, "item_ids": []}
@@ -1839,6 +1839,11 @@ async def _delete_item_ids(item_ids: list[str], timeline_id: str | None) -> dict
         return _rollback_unverified(ids, {"error_code": "ROLLBACK_TIMELINE_CHANGED" if observed_id
                                           else "ROLLBACK_TIMELINE_UNAVAILABLE"})
     remaining = [item_id for item_id in ids if item_id in inventory]
+    missing_retained = sorted(set(retained_item_ids).difference(inventory))
+    if missing_retained:
+        return {**_rollback_unverified(ids, {"error_code": "ROLLBACK_RETAINED_ITEMS_MISSING",
+                                            "missing_item_ids": missing_retained}),
+                "remaining_item_ids": remaining}
     if remaining:
         return {"success": False, "error_code": "ROLLBACK_VERIFY_FAILED",
                 "error": "失敗シーンの追加アイテムが削除後も残っています",
@@ -1866,7 +1871,8 @@ async def _persist_edit_bindings(plan: dict, bindings: list[dict]) -> dict | Non
 
 async def _partial_edit_result(plan, *, error_code, error, failed_id, failed_index, failed_scene,
                                added, details, bindings, committed, scenes, scene_added_ids,
-                               atomic, timeline_id, scene_details=None, scene_bindings=None, extra=None,
+                               atomic, timeline_id, initial_item_ids, scene_details=None,
+                               scene_bindings=None, extra=None,
                                outcome_unknown=False, timeline_changed=False):
     rollback = None
     rolled_back = False
@@ -1874,12 +1880,16 @@ async def _partial_edit_result(plan, *, error_code, error, failed_id, failed_ind
     remaining_details = list(details)
     binding_timeline_error = "TIMELINE_CHANGED" if timeline_changed else None
     if atomic and scene_added_ids and not outcome_unknown:
-        rollback = await _delete_item_ids(scene_added_ids, timeline_id)
+        retained_item_ids = set(initial_item_ids).union(row["item_id"] for row in bindings)
+        rollback = await _delete_item_ids(scene_added_ids, timeline_id,
+                                          retained_item_ids=retained_item_ids)
         rolled_back = rollback.get("success") is True
         outcome_unknown = rollback.get("outcome_unknown") is True
         timeline_error = rollback.get("verification", {}).get("error_code")
         if timeline_error == "ROLLBACK_TIMELINE_CHANGED":
             binding_timeline_error = "TIMELINE_CHANGED"
+        elif timeline_error == "ROLLBACK_RETAINED_ITEMS_MISSING":
+            binding_timeline_error = timeline_error
         elif outcome_unknown and timeline_id is not None:
             # Binding writes target the currently open project. An uncertain rollback
             # cannot establish that it is still the project that owns these bindings.
@@ -2109,6 +2119,7 @@ async def run_edit_plan(args: dict, dry_run: bool) -> dict:
                     failed_id=op["id"], failed_index=op_index, failed_scene=scene_id,
                     added=added, details=details, bindings=bindings, committed=committed,
                     scenes=scene_reports, scene_added_ids=scene_added_ids, atomic=atomic, timeline_id=timeline_id,
+                    initial_item_ids=current_by_id.keys(),
                     scene_details=scene_details, scene_bindings=scene_bindings, outcome_unknown=True)
             if not _edit_receipt_succeeded(res):
                 timeline_changed = isinstance(res, dict) and res.get("error_code") == "TIMELINE_CHANGED"
@@ -2120,6 +2131,7 @@ async def run_edit_plan(args: dict, dry_run: bool) -> dict:
                     failed_id=op["id"], failed_index=op_index, failed_scene=scene_id,
                     added=added, details=details, bindings=bindings, committed=committed,
                     scenes=scene_reports, scene_added_ids=scene_added_ids, atomic=atomic, timeline_id=timeline_id,
+                    initial_item_ids=current_by_id.keys(),
                     scene_details=scene_details, scene_bindings=scene_bindings, extra={"failure": res},
                     outcome_unknown=outcome_unknown, timeline_changed=timeline_changed)
             item_id = res.get("item_id")
@@ -2135,6 +2147,7 @@ async def run_edit_plan(args: dict, dry_run: bool) -> dict:
                     failed_id=op["id"], failed_index=op_index, failed_scene=scene_id,
                     added=added, details=details, bindings=[], committed=committed,
                     scenes=scene_reports, scene_added_ids=scene_added_ids, atomic=atomic, timeline_id=timeline_id,
+                    initial_item_ids=current_by_id.keys(),
                     scene_details=scene_details, extra={"verification": verification}, outcome_unknown=True)
             added += 1
             scene_added += 1
@@ -2156,6 +2169,7 @@ async def run_edit_plan(args: dict, dry_run: bool) -> dict:
                         failed_id=op["id"], failed_index=op_index, failed_scene=scene_id,
                         added=added, details=details, bindings=bindings, committed=committed,
                         scenes=scene_reports, scene_added_ids=scene_added_ids, atomic=atomic, timeline_id=timeline_id,
+                        initial_item_ids=current_by_id.keys(),
                         scene_details=scene_details, scene_bindings=scene_bindings)
                 cursor[scene_id] = payload.get("frame", 0) + op.get("length", 1) + gap
         bindings.extend(scene_bindings)

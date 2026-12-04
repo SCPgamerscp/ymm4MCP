@@ -765,7 +765,9 @@ class EditPlanDispatchTests(unittest.IsolatedAsyncioTestCase):
                 {"id": "t3", "type": "text", "text": "fail", "length": 10, "layer": 1, "frame": 40},
             ]},
         ]}, "idempotency_key": "ep-2"}
-        get, posted = self._patches([], [{"name": "ゆっくり霊夢"}], post)
+        snapshots = iter(([], [{"item_id": "native:intro", "revision": "r",
+                                "frame": 0, "layer": 1, "length": 10, "type": "TextItem"}]))
+        get, posted = self._patches(lambda: next(snapshots), [{"name": "ゆっくり霊夢"}], post)
         with get, posted:
             result = await server.dispatch({"action": "apply_edit", **plan})
         self.assertFalse(result["success"])
@@ -816,6 +818,47 @@ class EditPlanDispatchTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(result["committed_scenes"], ["intro"])
                 self.assertEqual(result["binding_error"]["error_code"], "TIMELINE_UNAVAILABLE")
                 self.assertEqual(result["rollback"]["verification"]["error_code"], verification_error)
+
+    async def test_scene_rollback_checks_original_and_committed_items(self):
+        intro = {"item_id": "native:intro", "revision": "r1", "frame": 0,
+                 "layer": 1, "length": 10, "type": "TextItem", "text": "keep"}
+        original = {**intro, "item_id": "native:original", "frame": 90, "text": "original"}
+        temporary = {**intro, "item_id": "native:temporary", "frame": 20, "text": "temp"}
+        plan = {"plan": {"scenes": [
+            {"id": "intro", "items": [
+                {"id": "keep", "type": "text", "text": "keep", "layer": 1, "length": 10}]},
+            {"id": "body", "items": [
+                {"id": "temp", "type": "text", "text": "temp", "layer": 1, "frame": 20, "length": 10},
+                {"id": "fail", "type": "text", "text": "fail", "layer": 1, "frame": 40, "length": 10}]},
+        ]}, "idempotency_key": "rollback-retains-items"}
+        for remaining, missing in (
+            ([original], ["native:intro"]),
+            ([intro], ["native:original"]),
+            ([original, intro], []),
+        ):
+            with self.subTest(missing=missing):
+                gets = [{"characters": []},
+                        {"items": [original], "count": 1, "timeline_id": ROLLBACK_TIMELINE_ID},
+                        {"bindings": []},
+                        {"items": remaining, "count": len(remaining), "timeline_id": ROLLBACK_TIMELINE_ID}]
+                posts = [{**intro, "success": True}, {**temporary, "success": True},
+                         {"success": False, "error": "add failed"},
+                         {"success": True, "removed": 1, "item_ids": ["native:temporary"]},
+                         {"success": True}]
+                with patch.object(server, "ymm4_get", AsyncMock(side_effect=gets)), \
+                     patch.object(server, "ymm4_post", AsyncMock(side_effect=posts)) as post:
+                    result = await server.dispatch({"action": "apply_edit", **plan})
+
+                self.assertEqual(result["rolled_back"], not missing, result)
+                self.assertEqual(result["added"], 1, result)
+                saved = any(entry.args[0] == "/edits/bindings" for entry in post.await_args_list)
+                self.assertEqual(saved, not missing)
+                if missing:
+                    self.assertTrue(result["outcome_unknown"])
+                    self.assertEqual(result["binding_error"]["error_code"], "ROLLBACK_RETAINED_ITEMS_MISSING")
+                    self.assertEqual(result["rollback"]["verification"],
+                                     {"error_code": "ROLLBACK_RETAINED_ITEMS_MISSING",
+                                      "missing_item_ids": missing})
 
     async def test_checkpoint_and_rollback_dispatch(self):
         with patch.object(server, "ymm4_post", AsyncMock(return_value={"success": True, "checkpoint_id": "cp_" + "a" * 32})) as post:
