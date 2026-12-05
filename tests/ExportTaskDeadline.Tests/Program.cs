@@ -51,6 +51,17 @@ try
 catch (InvalidOperationException) { failed = true; }
 Check(failed, "Native exporter failures must be propagated");
 
+using var nativeCancellation = new CancellationTokenSource();
+nativeCancellation.Cancel();
+foreach (Task native in new[] {
+    Task.FromCanceled(nativeCancellation.Token),
+    Task.FromException(new OperationCanceledException("YMM4 stopped its own encoder")) })
+{
+    Check(await ExportTaskDeadline.WaitForCompletion(
+        native, DateTime.UtcNow.AddSeconds(2), CancellationToken.None) == ExportTaskOutcome.Failed,
+        "A native cancellation without an MCP cancel request must be reported as an export failure");
+}
+
 var inspectionTime = new DateTime(2026, 11, 1, 0, 0, 0, DateTimeKind.Utc);
 var inspectionDeadline = inspectionTime.AddSeconds(1);
 var lateInspection = ExportTaskDeadline.TryInspectOutput(() =>

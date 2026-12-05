@@ -53,7 +53,15 @@ namespace YMM4McpPlugin
             // A delayed timer and a native completion can both become ready
             // after the deadline. Winning WhenAny alone does not prove timeliness.
             if (utcNow() >= deadlineUtc) return ExportTaskOutcome.TimedOut;
-            await nativeTask; // Propagate native exporter errors to the job handler.
+            try
+            {
+                await nativeTask; // Propagate other native exporter errors to the job handler.
+            }
+            catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
+            {
+                // YMM4 stopped the encoder independently of the MCP cancel request.
+                return ExportTaskOutcome.Failed;
+            }
             if (nativeTask is Task<bool> result && !await result)
                 return ExportTaskOutcome.Failed;
             return ExportTaskOutcome.Completed;
