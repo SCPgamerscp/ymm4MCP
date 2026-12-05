@@ -283,6 +283,7 @@ TOOLS = [
                 "length": {"type": "integer", "minimum": 1, "maximum": 2147483647},
                 "item_id": {"type": "string", "description": "items/add_itemで返された安定ID。property/delete/select/keyframeではframe+layerより優先"},
                 "expected_revision": {"type": "string", "description": "property/delete/keyframe時の楽観ロック。最新itemsのrevisionと不一致なら変更しない"},
+                "expected_timeline_id": {"type": "string", "pattern": "^timeline:[0-9a-f]{32}$", "description": "set_expression/jump_tachie/shake_tachie: プレビューで確認したtimeline_id。不一致なら編集しない"},
                 "prop": {"type": "string", "description": "property/keyframe: X, Y, Opacity, Zoom などのプロパティ名"},
                 "value": {"description": "propertyでは文字列。keyframeでは数値"},
                 "at": {"type": "integer", "minimum": 0, "description": "keyframe: アイテム開始からの相対フレーム"},
@@ -835,13 +836,17 @@ async def run_bgm_ducking(args: dict) -> dict:
     return {**result, "dry_run": False, "applied": applied, "backup_path": backup, "verified": True}
 
 
+def _is_live_timeline_id(value: object) -> bool:
+    return isinstance(value, str) and re.fullmatch(r"timeline:[0-9a-f]{32}", value) is not None
+
+
 async def set_expression(args: dict) -> dict:
     """Resolve a caller-supplied expression label to one FaceItem update."""
     item_id = args.get("item_id")
     expression = args.get("expression")
     mapping = args.get("expression_map")
     dry_run = args.get("dry_run", True)
-    if not isinstance(item_id, str) or not item_id.strip():
+    if not ducking.valid_identifier(item_id):
         raise ValueError("set_expression requires item_id")
     if not isinstance(expression, str) or not 1 <= len(expression) <= 64:
         raise ValueError("expression must be a nonempty label of at most 64 characters")
@@ -855,35 +860,69 @@ async def set_expression(args: dict) -> dict:
     if not isinstance(dry_run, bool):
         raise ValueError("dry_run must be boolean")
     expected = args.get("expected_revision")
-    if expected is not None and (not isinstance(expected, str) or not expected):
-        raise ValueError("expected_revision must be a nonempty string")
+    if expected is not None and not ducking.valid_identifier(expected, max_length=256):
+        raise ValueError("expected_revision must be a valid revision identifier")
+    expected_timeline = args.get("expected_timeline_id")
+    if expected_timeline is not None and not _is_live_timeline_id(expected_timeline):
+        raise ValueError("expected_timeline_id must be a valid live timeline identifier")
     snapshot = await ymm4_get("/items")
-    if not isinstance(snapshot, dict) or snapshot.get("success") is False or "error" in snapshot or \
-            not isinstance(snapshot.get("items"), list):
+    if (not isinstance(snapshot, dict) or
+            ("success" in snapshot and snapshot["success"] is not True) or
+            "error" in snapshot or "error_code" in snapshot or
+            snapshot.get("outcome_unknown", False) is not False or
+            not isinstance(snapshot.get("items"), list)):
         return {"success": False, "error_code": "ITEMS_UNAVAILABLE", "details": snapshot}
+    if "count" in snapshot and (type(snapshot["count"]) is not int or
+                                snapshot["count"] != len(snapshot["items"])):
+        return {"success": False, "error_code": "ITEMS_INVENTORY_INCOMPLETE",
+                "reported_count": snapshot["count"], "observed_count": len(snapshot["items"])}
     matches = [item for item in snapshot["items"] if isinstance(item, dict) and item.get("item_id") == item_id]
-    if len(matches) != 1 or not str(matches[0].get("type", "")).lower().endswith("faceitem"):
+    if len(matches) != 1 or not scene_media.is_known_item_type(
+            matches[0].get("type"), ("faceitem", "tachiefaceitem")):
         return {"success": False, "error_code": "FACE_ITEM_NOT_FOUND", "item_id": item_id}
+    timeline_id = snapshot.get("timeline_id")
+    if (("timeline_id" in snapshot or not dry_run or expected_timeline is not None) and
+            not _is_live_timeline_id(timeline_id)):
+        return {"success": False, "error_code": "FACE_TIMELINE_UNAVAILABLE", "item_id": item_id}
+    if expected_timeline is not None and expected_timeline != timeline_id:
+        return {"success": False, "error_code": "FACE_TIMELINE_CHANGED", "item_id": item_id}
     revision = matches[0].get("revision")
-    if not isinstance(revision, str) or not revision:
+    if not ducking.valid_identifier(revision, max_length=256):
         return {"success": False, "error_code": "FACE_REVISION_UNAVAILABLE", "item_id": item_id}
     if expected is not None and expected != revision:
         return {"success": False, "error_code": "REVISION_CONFLICT", "item_id": item_id}
     result = {"success": True, "dry_run": dry_run, "item_id": item_id,
               "expression": expression, "face_path": mapping[expression], "revision": revision}
+    if timeline_id is not None:
+        result["timeline_id"] = timeline_id
     if dry_run:
         return result
+    unknown = {"success": False, "error_code": "EXPRESSION_OUTCOME_UNKNOWN",
+               "item_id": item_id, "outcome_unknown": True}
+    payload = {"item_id": item_id, "expected_revision": revision, "FacePath": mapping[expression],
+               "require_face_path_readback": True, "expected_timeline_id": timeline_id}
     try:
-        changed = await ymm4_post("/items/face/param", {
-            "item_id": item_id, "expected_revision": revision, "FacePath": mapping[expression]})
-    except httpx.HTTPError as exc:
-        return {"success": False, "error_code": "EXPRESSION_OUTCOME_UNKNOWN",
-                "item_id": item_id, "outcome_unknown": True, "error": str(exc)}
-    if not isinstance(changed, dict) or changed.get("success") is not True:
+        changed = await ymm4_post("/items/face/param", payload)
+    except (httpx.HTTPError, ValueError) as exc:
+        return {**unknown, "error": str(exc)}
+    if (isinstance(changed, dict) and changed.get("success") is False and
+            changed.get("outcome_unknown", False) is False and
+            (changed.get("changed") is False or
+             ("changed" not in changed and changed.get("outcome_unknown") is False))):
         return {"success": False, "error_code": "EXPRESSION_UPDATE_FAILED",
                 "item_id": item_id, "details": changed}
-    return {**result, "dry_run": False, "revision": changed.get("revision"),
-            "host_result": changed}
+    if (not isinstance(changed, dict) or changed.get("success") is not True or
+            "error" in changed or changed.get("error_code") is not None or
+            changed.get("item_id") != item_id or changed.get("changed") is not True or
+            changed.get("outcome_unknown") is not False or
+            changed.get("timeline_id") != timeline_id or
+            changed.get("face_path") != mapping[expression] or
+            changed.get("results") != ["FacePath=OK"] or
+            not ducking.valid_identifier(changed.get("revision"), max_length=256) or
+            changed["revision"] == revision):
+        return {**unknown, "details": changed}
+    return {**result, "dry_run": False, "revision": changed["revision"],
+            "verified": True, "host_result": changed}
 
 
 async def jump_tachie(args: dict) -> dict:
@@ -892,6 +931,57 @@ async def jump_tachie(args: dict) -> dict:
 
 async def shake_tachie(args: dict) -> dict:
     return await _tachie_reaction(args, shake=True)
+
+
+def _tachie_axis_keys(report, item_id, revision, prop, timeline_id):
+    if (not isinstance(report, dict) or report.get("success") is not True or
+            "error" in report or "error_code" in report or
+            report.get("outcome_unknown", False) is not False or
+            report.get("item_id") != item_id or report.get("revision") != revision or
+            report.get("timeline_id") != timeline_id or
+            not isinstance(report.get("animations"), list)):
+        return None
+    animations = [animation for animation in report["animations"]
+                  if isinstance(animation, dict) and animation.get("prop") == prop]
+    if len(animations) != 1 or not isinstance(animations[0].get("keyframes"), list):
+        return None
+    return animations[0]["keyframes"]
+
+
+def _tachie_inventory(snapshot):
+    if (not isinstance(snapshot, dict) or snapshot.get("success", True) is not True or
+            "error" in snapshot or "error_code" in snapshot or
+            snapshot.get("outcome_unknown", False) is not False or
+            not isinstance(snapshot.get("items"), list)):
+        return None
+    items = snapshot["items"]
+    count = snapshot.get("count", len(items))
+    if type(count) is not int or count != len(items) or any(not isinstance(item, dict) for item in items):
+        return None
+    return items
+
+
+def _tachie_voice_item(items, voice_id):
+    matches = [item for item in items if item.get("item_id") == voice_id]
+    if len(matches) == 1 and scene_media.is_known_item_type(matches[0].get("type"), ("voiceitem",)):
+        return matches[0]
+    return None
+
+
+async def _tachie_voice_timing_issue(timeline_id, voice_id, voice_frame):
+    try:
+        snapshot = await ymm4_get("/items")
+    except (httpx.HTTPError, ValueError) as exc:
+        return {"error_code": "TACHIE_VOICE_TIMING_UNAVAILABLE", "error": str(exc)}
+    items = _tachie_inventory(snapshot)
+    if items is None or not _is_live_timeline_id(snapshot.get("timeline_id")):
+        return {"error_code": "TACHIE_VOICE_TIMING_UNAVAILABLE"}
+    if snapshot["timeline_id"] != timeline_id:
+        return {"error_code": "TACHIE_TIMELINE_CHANGED"}
+    voice = _tachie_voice_item(items, voice_id)
+    if voice is None or type(voice.get("frame")) is not int or voice["frame"] != voice_frame:
+        return {"error_code": "TACHIE_VOICE_TIMING_CHANGED", "voice_item_id": voice_id}
+    return None
 
 
 async def _tachie_reaction(args: dict, *, shake: bool) -> dict:
@@ -916,22 +1006,30 @@ async def _tachie_reaction(args: dict, *, shake: bool) -> dict:
     expected = args.get("expected_revision")
     if expected is not None and (not isinstance(expected, str) or not expected):
         raise ValueError("expected_revision must be a nonempty string")
+    expected_timeline = args.get("expected_timeline_id")
+    if expected_timeline is not None and not _is_live_timeline_id(expected_timeline):
+        raise ValueError("expected_timeline_id must be a valid live timeline identifier")
     snapshot = await ymm4_get("/items")
-    if not isinstance(snapshot, dict) or snapshot.get("success") is False or \
-            not isinstance(snapshot.get("items"), list):
+    items = _tachie_inventory(snapshot)
+    if items is None:
         return {"success": False, "error_code": "ITEMS_UNAVAILABLE", "details": snapshot}
-    matches = [item for item in snapshot["items"] if isinstance(item, dict) and item.get("item_id") == item_id]
-    if len(matches) != 1 or not str(matches[0].get("type", "")).lower().endswith("tachieitem"):
+    matches = [item for item in items if item.get("item_id") == item_id]
+    if len(matches) != 1 or not scene_media.is_known_item_type(matches[0].get("type"), ("tachieitem",)):
         return {"success": False, "error_code": "TACHIE_ITEM_NOT_FOUND"}
+    timeline_id = snapshot.get("timeline_id")
+    if (("timeline_id" in snapshot or not dry_run or expected_timeline is not None) and
+            not _is_live_timeline_id(timeline_id)):
+        return {"success": False, "error_code": "TACHIE_TIMELINE_UNAVAILABLE"}
+    if expected_timeline is not None and expected_timeline != timeline_id:
+        return {"success": False, "error_code": "TACHIE_TIMELINE_CHANGED"}
     item = matches[0]
+    voice_frame = None
     if voice_id is not None:
-        voices = [candidate for candidate in snapshot["items"] if isinstance(candidate, dict) and
-                  candidate.get("item_id") == voice_id and
-                  str(candidate.get("type", "")).lower().endswith("voiceitem")]
-        if len(voices) != 1:
+        voice = _tachie_voice_item(items, voice_id)
+        if voice is None:
             return {"success": False, "error_code": "VOICE_ITEM_NOT_FOUND"}
-        at = integer(integer(voices[0].get("frame"), "voice frame") -
-                     integer(item.get("frame"), "tachie frame") + at, "reaction at")
+        voice_frame = integer(voice.get("frame"), "voice frame")
+        at = integer(voice_frame - integer(item.get("frame"), "tachie frame") + at, "reaction at")
     revision = item.get("revision")
     if not isinstance(revision, str) or not revision:
         return {"success": False, "error_code": "TACHIE_REVISION_UNAVAILABLE"}
@@ -942,13 +1040,11 @@ async def _tachie_reaction(args: dict, *, shake: bool) -> dict:
         return {"success": False, "error_code": "JUMP_OUTSIDE_ITEM"}
     key_path = f"/items/keyframes?item_id={quote(item_id, safe='')}&prop={prop}"
     state = await ymm4_get(key_path)
-    if not isinstance(state, dict) or state.get("success") is not True or state.get("revision") != revision:
+    keys = _tachie_axis_keys(state, item_id, revision, prop, timeline_id)
+    if keys is None:
         return {"success": False, "error_code": "TACHIE_KEYFRAMES_UNAVAILABLE", "details": state}
-    animations = [a for a in (state.get("animations") or []) if isinstance(a, dict) and a.get("prop") == prop]
-    if len(animations) != 1:
-        return {"success": False, "error_code": f"TACHIE_{prop}_UNSUPPORTED"}
-    keys = animations[0].get("keyframes")
-    if not isinstance(keys, list) or len(keys) != 1 or not isinstance(keys[0], dict) or keys[0].get("at") != 0:
+    if (len(keys) != 1 or not isinstance(keys[0], dict) or
+            type(keys[0].get("at")) is not int or keys[0]["at"] != 0):
         return {"success": False, "error_code": f"TACHIE_HAS_EXISTING_{prop}_KEYFRAMES"}
     baseline = finite_number(keys[0].get("value"), f"baseline {prop}")
     points = ([{"at": at, "value": baseline},
@@ -963,48 +1059,98 @@ async def _tachie_reaction(args: dict, *, shake: bool) -> dict:
     result = {"success": True, "dry_run": dry_run, "item_id": item_id,
               "voice_item_id": voice_id, "at": at,
               "revision": revision, "keyframes": points}
+    if timeline_id is not None:
+        result["timeline_id"] = timeline_id
     if dry_run:
         return result
+    if state.get("supports_expected_timeline_id") is not True:
+        return {"success": False, "error_code": "TACHIE_TIMELINE_GUARD_UNAVAILABLE"}
+    if voice_frame is not None and state.get("supports_tachie_voice_anchor") is not True:
+        return {"success": False, "error_code": "TACHIE_VOICE_GUARD_UNAVAILABLE"}
     project = await ymm4_get("/project")
-    if not isinstance(project, dict) or project.get("success") is not True or project.get("isSaved") is not True:
+    try:
+        project_key = project_identity(project)
+    except ValueError:
         return {"success": False, "error_code": "PROJECT_SAVE_REQUIRED", "details": project}
+    if (project.get("isSaved") is not True or project.get("hasUnsavedChanges", False) is not False or
+            project.get("outcome_unknown", False) is not False):
+        return {"success": False, "error_code": "PROJECT_SAVE_REQUIRED", "details": project}
+    if project.get("timeline_id", timeline_id) != timeline_id:
+        return {"success": False, "error_code": "TACHIE_TIMELINE_CHANGED"}
     checkpoint = await ymm4_post("/edits/checkpoint", {"backup": True, "reason": f"Before tachie {'shake' if shake else 'jump'}"})
-    backup = checkpoint.get("backup_path") if isinstance(checkpoint, dict) else None
-    if not isinstance(checkpoint, dict) or checkpoint.get("success") is not True or not isinstance(backup, str) or not backup:
-        return {"success": False, "error_code": "TACHIE_BACKUP_REQUIRED", "details": checkpoint}
+    backup_failure = {"success": False, "error_code": "TACHIE_BACKUP_REQUIRED", "details": checkpoint}
+    if (not isinstance(checkpoint, dict) or "error" in checkpoint or "error_code" in checkpoint or
+            checkpoint.get("outcome_unknown", False) is not False):
+        return backup_failure
+    backup = checkpoint.get("backup_path")
+    if not is_absolute_media_path(backup) or not backup.lower().endswith(".ymmp"):
+        return backup_failure
+    try:
+        backup_project = project_identity({"success": checkpoint.get("success"),
+                                           "projectPath": checkpoint.get("project_path")})
+        backup_key = project_identity({"success": True, "projectPath": backup})
+    except ValueError:
+        return backup_failure
+    if backup_project != project_key or backup_key == project_key:
+        return backup_failure
     applied = []
+    if voice_frame is not None:
+        issue = await _tachie_voice_timing_issue(timeline_id, voice_id, voice_frame)
+        if issue is not None:
+            return {"success": False, **issue, "applied": applied, "backup_path": backup}
+    seen_revisions = {revision}
     for point in points:
+        payload = {"item_id": item_id, "expected_revision": revision,
+                   "expected_timeline_id": timeline_id, "prop": prop, "action": "set", **point}
+        if voice_frame is not None:
+            payload.update(action="set_tachie_voice_checked", expected_voice_item_id=voice_id,
+                           expected_voice_frame=voice_frame)
         try:
-            changed = await ymm4_post("/items/keyframe", {"item_id": item_id, "expected_revision": revision,
-                                                           "prop": prop, "action": "set", **point})
-        except httpx.HTTPError as exc:
+            changed = await ymm4_post("/items/keyframe", payload)
+        except (httpx.HTTPError, ValueError) as exc:
             return {"success": False, "error_code": "TACHIE_JUMP_OUTCOME_UNKNOWN", "error": str(exc),
                     "applied": applied, "backup_path": backup, "outcome_unknown": True}
-        if not isinstance(changed, dict) or changed.get("success") is not True or \
-                not isinstance(changed.get("revision"), str) or not changed["revision"]:
+        if (voice_frame is not None and isinstance(changed, dict) and changed.get("success") is False and
+                changed.get("error_code") == "TACHIE_VOICE_TIMING_CHANGED" and
+                changed.get("outcome_unknown") is False):
+            return {**changed, "voice_item_id": voice_id, "applied": applied, "backup_path": backup}
+        if (not isinstance(changed, dict) or changed.get("success") is not True or
+                "error" in changed or "error_code" in changed or
+                changed.get("outcome_unknown", False) is not False or
+                changed.get("item_id") != item_id or changed.get("prop") != prop or
+                changed.get("action") != "set" or type(changed.get("at")) is not int or
+                changed["at"] != point["at"] or
+                not ducking.valid_identifier(changed.get("revision"), max_length=256) or
+                changed["revision"] in seen_revisions):
             return {"success": False, "error_code": "TACHIE_JUMP_PARTIAL", "details": changed,
-                    "applied": applied, "backup_path": backup}
+                    "applied": applied, "backup_path": backup, "outcome_unknown": True}
         revision = changed["revision"]
+        seen_revisions.add(revision)
         applied.append(point)
     try:
         checked = await ymm4_get(key_path)
-    except httpx.HTTPError as exc:
+    except (httpx.HTTPError, ValueError) as exc:
         return {"success": False, "error_code": "TACHIE_JUMP_VERIFY_UNKNOWN", "error": str(exc),
                 "applied": applied, "backup_path": backup, "outcome_unknown": True}
-    found = next((a.get("keyframes", []) for a in (checked.get("animations") or [])
-                  if isinstance(a, dict) and a.get("prop") == prop), []) if isinstance(checked, dict) and checked.get("success") is True else []
-    def matches_point(key, point):
-        if not isinstance(key, dict) or key.get("at") != point["at"]:
-            return False
-        try:
-            return abs(finite_number(key.get("value"), f"{prop} value") - point["value"]) < 1e-6
-        except ValueError:
-            return False
-    if checked.get("revision") != revision or not all(
-            any(matches_point(key, point) for key in found) for point in points):
+    found = _tachie_axis_keys(checked, item_id, revision, prop, timeline_id)
+    expected_curve = {0: baseline}
+    expected_curve.update((point["at"], point["value"]) for point in points)
+    try:
+        actual_curve = {key["at"]: finite_number(key.get("value"), f"{prop} value")
+                        for key in (found or []) if isinstance(key, dict) and type(key.get("at")) is int}
+    except (OverflowError, ValueError):
+        actual_curve = {}
+    if (found is None or len(found) != len(expected_curve) or actual_curve.keys() != expected_curve.keys() or
+            any(abs(actual_curve[frame] - value) >= 1e-6 for frame, value in expected_curve.items())):
         return {"success": False, "error_code": "TACHIE_JUMP_VERIFY_FAILED",
-                "applied": applied, "backup_path": backup, "details": checked}
-    return {**result, "dry_run": False, "applied": applied, "backup_path": backup, "verified": True}
+                "applied": applied, "backup_path": backup, "details": checked, "outcome_unknown": True}
+    if voice_frame is not None:
+        issue = await _tachie_voice_timing_issue(timeline_id, voice_id, voice_frame)
+        if issue is not None:
+            return {"success": False, **issue, "applied": applied,
+                    "backup_path": backup, "outcome_unknown": True}
+    return {**result, "dry_run": False, "revision": revision, "applied": applied,
+            "backup_path": backup, "verified": True}
 
 
 async def dispatch(args: dict) -> Any:

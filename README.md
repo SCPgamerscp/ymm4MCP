@@ -346,7 +346,9 @@ YMM4内部の Animation API をリフレクションで叩くため、対象バ�
 
 `shake_tachie` は同じ安全確認で X 座標を左右に揺らします。`item_id`、相対 `at`、`duration_frames`（4〜120）、`shake_distance` を指定し、適用前に5点の予定を確認できます。既存の X アニメーションがある場合は停止します。
 
-`jump_tachie` / `shake_tachie` に `voice_item_id` を渡すと、VoiceItem の開始フレームを基準に `at` を指定できます。対象の立ち絵開始からの相対位置に変換し、範囲外なら編集前に停止します。
+`jump_tachie` / `shake_tachie` に `voice_item_id` を渡すと、VoiceItem の開始フレームを基準に `at` を指定できます。立ち絵の開始位置からの相対フレームに変換し、範囲外なら編集前に停止します。適用時はYMM4が打刻のたびにセリフの開始位置を再確認します。セリフの移動や削除を検出した場合は、適用済みのキーとバックアップ先を返し、残りの打刻を中止します。
+
+適用時は、初回の一覧・各打刻・最後の読戻しを同じタイムラインに固定し、バックアップが検証済みのプロジェクトから作成されたことも照合します。プレビューの `timeline_id` を `expected_timeline_id` として適用時に渡すと、その間の切り替えも検出できます。タイムラインの照合に対応していないプラグインでは、予定の確認まで実行できます。最後の読戻しでは軸全体を照合し、余分なキーや重複キーがある場合は結果不明として、確認済みの打刻とバックアップ先を返します。
 
 `get_info/scenes` は `scene_ranges=[{"id":"intro","start_frame":0,"end_frame":300}, ...]` を指定し、現在のタイムラインをシーン範囲ごとに読み取ります。各シーンは重なるレイヤーを二重計上しない `covered_frames` と残りの `uncovered_frames` も返します。境界をまたぐアイテムは両側に `crosses_boundary=true` で現れ、シーン内で見える半開区間を `visible_start_frame` / `visible_end_frame` とシーン相対位置で返します。どの範囲にも入らないアイテムは `unassigned_item_ids` に含まれます。範囲は呼び出し側が定義し、YMM4プロジェクトには保存されません。
 
@@ -400,7 +402,9 @@ YMM4内部の Animation API をリフレクションで叩くため、対象バ�
 
 複数の `face_param` を同時に送る場合、名前と値の変換をすべて事前検証します。不明な名前や変換できない値があれば `FACE_PARAM_INVALID` を返し、どの値も変更しません。YMM4 側の setter が実行中に失敗した場合は変更済みの可能性があるため、戻り値の `changed` と `outcome_unknown` を確認してください。
 
-`action="set_expression"` は `item_id`、`expression`（例: `angry`）、`expression_map={"angry":"C:/faces/angry.png"}` を受け取ります。現在の FaceItem と revision を確認し、表情名を明示した `FacePath` に変換します。既定の `dry_run=true` では編集しません。`dry_run=false` と `expected_revision` を指定すると、競合を検出して一つの顔アイテムを変更します。表情素材の対応表はプロジェクトごとに指定してください。
+`action="set_expression"` は `item_id`、`expression`（例: `angry`）、`expression_map={"angry":"C:/faces/angry.png"}` を受け取ります。現在の FaceItem と revision を確認し、表情名を明示した `FacePath` に変換します。既定の `dry_run=true` では編集しません。`dry_run=false` と `expected_revision` を指定すると、競合を検出して一つの顔アイテムを変更します。適用には `FacePath` の読戻しに対応したプラグインが必要です。適用後の項目・revision・表情パスを確認できた場合に `verified: true` を返します。書き込み後に読戻しを確認できない場合は `EXPRESSION_OUTCOME_UNKNOWN` を返します。表情素材の対応表はプロジェクトごとに指定してください。
+
+表情の適用には編集中のタイムラインの `timeline_id` が必要です。プレビューで返ったIDを適用時に `expected_timeline_id` として渡すと、タイムラインが切り替わっていた場合に更新を停止します。IDを返さない旧プラグインでもプレビューは可能です。
 
 `edit_item/property` は設定後に同じプロパティを読み直し、要求値と一致したときだけ `verified: true` を返します。YMM4側で値が丸められた、または拒否された場合は `PROPERTY_VERIFY_FAILED` と実際の値を返します。setterの例外や読み取り失敗は `outcome_unknown: true` です。失敗後は再送前に `items` で現在状態を確認してください。
 

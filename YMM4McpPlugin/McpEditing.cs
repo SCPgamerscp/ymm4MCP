@@ -19,6 +19,29 @@ namespace YMM4McpPlugin
         private readonly SemaphoreSlim _editGate = new(1, 1);
         private static readonly ConditionalWeakTable<object, RuntimeItemIdentity> RuntimeItemIdentities = new();
         private static readonly ConditionalWeakTable<object, RuntimeItemRevision> RuntimeItemRevisions = new();
+        private static readonly ConditionalWeakTable<object, string> RuntimeTimelineIds = new();
+
+        private static object? GetTimelineModel(object timelineViewModel)
+            => timelineViewModel.GetType().GetField("timeline", BindingFlags.NonPublic | BindingFlags.Instance)
+                ?.GetValue(timelineViewModel);
+
+        private static string? GetTimelineId(object? timelineModel)
+            => timelineModel == null ? null : RuntimeTimelineIds.GetValue(timelineModel,
+                static _ => "timeline:" + Guid.NewGuid().ToString("N"));
+
+        private static string? GetExpectedTimelineId(Dictionary<string, JsonElement> body)
+        {
+            if (!body.ContainsKey("expected_timeline_id")) return null;
+            string id = GetStr(body, "expected_timeline_id", "");
+            if (!id.StartsWith("timeline:", StringComparison.Ordinal) ||
+                !Guid.TryParseExact(id[9..], "N", out _))
+                throw new ArgumentException("expected_timeline_id must be a live timeline identifier");
+            return id;
+        }
+
+        private static bool IsCurrentTimeline(object vm, object timeline, string expectedId)
+            => ReferenceEquals(GetPropObj(vm, "ActiveTimelineViewModel"), timeline)
+                && GetTimelineId(GetTimelineModel(timeline)) == expectedId;
 
         private sealed class RuntimeItemIdentity
         {
@@ -46,7 +69,9 @@ namespace YMM4McpPlugin
             return (RuntimeItemIdentities.GetValue(item, _ => new RuntimeItemIdentity()).Value, false);
         }
 
-        private static string GetItemRevision(object item)
+        private static string GetItemRevision(object item) => GetItemRevision(item, out _);
+
+        private static string GetItemRevision(object item, out string? facePath)
         {
             string Snapshot(string name)
             {
@@ -60,7 +85,10 @@ namespace YMM4McpPlugin
                 Snapshot("Text"), Snapshot("FilePath"), Snapshot("Name"), Snapshot("IsEnabled"),
                 ItemSnapshotFormatting.Format(RuntimeItemRevisions.GetValue(item, _ => new RuntimeItemRevision()).Generation)
             });
-            return Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(state))).ToLowerInvariant();
+            // UI edits can change the expression without going through MarkItemChanged.
+            var observedState = FacePathMutation.AddToRevisionState(item, state, out facePath);
+            return observedState == null ? "" :
+                Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(observedState))).ToLowerInvariant();
         }
 
         private static void MarkItemChanged(object item)
@@ -81,6 +109,8 @@ namespace YMM4McpPlugin
         {
             if (string.IsNullOrWhiteSpace(expectedRevision)) return null;
             string actual = GetItemRevision(item);
+            if (actual.Length == 0)
+                return Failure("FACE_REVISION_UNAVAILABLE", "FacePath を読み取れないため、アイテムのリビジョンを確認できません");
             return string.Equals(actual, expectedRevision, StringComparison.Ordinal)
                 ? null
                 : Failure("REVISION_CONFLICT", "アイテムは取得後に変更されています。最新状態を取得してから再実行してください");
