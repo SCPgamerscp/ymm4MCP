@@ -100,6 +100,7 @@ namespace YMM4McpPlugin
                     item_id = identity.id,
                     revision = GetItemRevision(item),
                     identity_persistent = identity.persistent,
+                    supports_tachie_voice_anchor = true,
                     frame = located.frame,
                     layer = located.layer,
                     timeline_id = vm != null && tvm != null && timelineId != null &&
@@ -126,6 +127,18 @@ namespace YMM4McpPlugin
                 return Failure("TIMELINE_REQUIRES_ITEM_ID", "expected_timeline_id を使う場合は item_id も指定してください");
             TimelineInputValidation.RequireItemTarget(body);
             string prop = GetStr(body, "prop", "");
+            string? voiceItemId = null;
+            int expectedVoiceFrame = -1;
+            if (string.Equals(GetStr(body, "action", ""), "set_tachie_voice_checked", StringComparison.OrdinalIgnoreCase))
+            {
+                voiceItemId = GetStr(body, "expected_voice_item_id", "");
+                expectedVoiceFrame = NonNegative(body, "expected_voice_frame", -1);
+                if (prop is not ("X" or "Y") || string.IsNullOrWhiteSpace(itemId) ||
+                    string.IsNullOrWhiteSpace(expectedRevision) || expectedTimelineId == null ||
+                    string.IsNullOrWhiteSpace(voiceItemId) || voiceItemId.Length > 1024 || expectedVoiceFrame < 0)
+                    throw new ArgumentException("set_tachie_voice_checked requires an axis, item, revision, timeline and voice anchor");
+                body["action"] = JsonSerializer.SerializeToElement("set");
+            }
             if (string.IsNullOrWhiteSpace(prop)) throw new ArgumentException("prop is required");
             string action = GetStr(body, "action", "set").ToLowerInvariant();
             if (action is not ("set" or "remove" or "clear"))
@@ -155,6 +168,15 @@ namespace YMM4McpPlugin
                 var anim = ResolveAnimation(item, prop);
                 if (anim == null)
                     return Failure("KEYFRAME_UNSUPPORTED", "プロパティ '" + prop + "' はAnimationではありません");
+
+                if (voiceItemId != null)
+                {
+                    // Reuse the live selector so an ambiguous or missing voice never authorizes a write.
+                    var voice = LocateTimelineItem(voiceItemId, -1, -1).item;
+                    if (voice == null || voice.GetType().Name != "VoiceItem" ||
+                        GetPropObj(voice, "Frame") is not int voiceFrame || voiceFrame != expectedVoiceFrame)
+                        return Failure("TACHIE_VOICE_TIMING_CHANGED", "セリフの開始位置が変わったか確認できないため打刻を中止しました");
+                }
 
                 // Do not create a key beyond the item's visible duration.
                 // The host can otherwise accept a frame which will not survive

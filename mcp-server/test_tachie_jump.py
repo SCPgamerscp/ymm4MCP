@@ -12,6 +12,7 @@ CHECKPOINT = {"success": True, "project_path": PROJECT["projectPath"], "backup_p
 ITEMS = {"success": True, "timeline_id": TIMELINE, "items": [{"item_id": "tachie:1", "type": "TachieItem",
                                       "revision": "r1", "length": 100}]}
 Y = {"success": True, "timeline_id": TIMELINE, "supports_expected_timeline_id": True,
+     "supports_tachie_voice_anchor": True,
      "revision": "r1", "item_id": "tachie:1", "animations": [
     {"prop": "Y", "keyframes": [{"at": 0, "value": 100}]}]}
 
@@ -84,6 +85,45 @@ class JumpTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(result["applied"], points)
                 if error:
                     self.assertTrue(result["outcome_unknown"])
+
+    async def test_voice_move_between_writes_stops_at_the_next_guarded_key(self):
+        first_point = {"at": 20, "value": 100}
+        voice_frame = 120
+        native_writes = []
+
+        async def send(path, payload):
+            nonlocal voice_frame
+            if path == "/edits/checkpoint":
+                return CHECKPOINT
+            if payload["action"] == "set_tachie_voice_checked":
+                if payload["expected_voice_item_id"] != "voice:1" or payload["expected_voice_frame"] != voice_frame:
+                    return {"success": False, "error_code": "TACHIE_VOICE_TIMING_CHANGED",
+                            "outcome_unknown": False}
+            native_writes.append(payload["at"])
+            voice_frame = 125
+            return write_response(f"r{len(native_writes) + 1}", "Y", payload)
+
+        with (patch.object(server, "ymm4_get", AsyncMock(side_effect=[
+                  voice_items(120), Y, PROJECT, voice_items(120), Y])),
+              patch.object(server, "ymm4_post", AsyncMock(side_effect=send)) as post):
+            result = await server.dispatch({"action": "jump_tachie", "item_id": "tachie:1",
+                                            "voice_item_id": "voice:1", "dry_run": False})
+        self.assertEqual(result.get("error_code"), "TACHIE_VOICE_TIMING_CHANGED")
+        self.assertEqual(native_writes, [20])
+        self.assertEqual(post.await_count, 3)
+        self.assertEqual(result["applied"], [first_point])
+        self.assertEqual(result["backup_path"], CHECKPOINT["backup_path"])
+        self.assertIs(result["outcome_unknown"], False)
+
+    async def test_missing_native_voice_guard_stops_before_backup(self):
+        keys = {**Y, "supports_tachie_voice_anchor": False}
+        with (patch.object(server, "ymm4_get", AsyncMock(side_effect=[
+                  voice_items(120), keys, PROJECT, voice_items(120)])),
+              patch.object(server, "ymm4_post", AsyncMock(return_value=CHECKPOINT)) as post):
+            result = await server.dispatch({"action": "jump_tachie", "item_id": "tachie:1",
+                                            "voice_item_id": "voice:1", "dry_run": False})
+        self.assertEqual(result.get("error_code"), "TACHIE_VOICE_GUARD_UNAVAILABLE")
+        post.assert_not_awaited()
 
     async def test_backup_path_cannot_alias_original_project(self):
         checkpoint = {**CHECKPOINT, "backup_path": r"c:\PROJECT.ymmp"}

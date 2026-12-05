@@ -1065,6 +1065,8 @@ async def _tachie_reaction(args: dict, *, shake: bool) -> dict:
         return result
     if state.get("supports_expected_timeline_id") is not True:
         return {"success": False, "error_code": "TACHIE_TIMELINE_GUARD_UNAVAILABLE"}
+    if voice_frame is not None and state.get("supports_tachie_voice_anchor") is not True:
+        return {"success": False, "error_code": "TACHIE_VOICE_GUARD_UNAVAILABLE"}
     project = await ymm4_get("/project")
     try:
         project_key = project_identity(project)
@@ -1098,13 +1100,20 @@ async def _tachie_reaction(args: dict, *, shake: bool) -> dict:
             return {"success": False, **issue, "applied": applied, "backup_path": backup}
     seen_revisions = {revision}
     for point in points:
+        payload = {"item_id": item_id, "expected_revision": revision,
+                   "expected_timeline_id": timeline_id, "prop": prop, "action": "set", **point}
+        if voice_frame is not None:
+            payload.update(action="set_tachie_voice_checked", expected_voice_item_id=voice_id,
+                           expected_voice_frame=voice_frame)
         try:
-            changed = await ymm4_post("/items/keyframe", {"item_id": item_id, "expected_revision": revision,
-                                                           "expected_timeline_id": timeline_id,
-                                                           "prop": prop, "action": "set", **point})
+            changed = await ymm4_post("/items/keyframe", payload)
         except (httpx.HTTPError, ValueError) as exc:
             return {"success": False, "error_code": "TACHIE_JUMP_OUTCOME_UNKNOWN", "error": str(exc),
                     "applied": applied, "backup_path": backup, "outcome_unknown": True}
+        if (voice_frame is not None and isinstance(changed, dict) and changed.get("success") is False and
+                changed.get("error_code") == "TACHIE_VOICE_TIMING_CHANGED" and
+                changed.get("outcome_unknown") is False):
+            return {**changed, "voice_item_id": voice_id, "applied": applied, "backup_path": backup}
         if (not isinstance(changed, dict) or changed.get("success") is not True or
                 "error" in changed or "error_code" in changed or
                 changed.get("outcome_unknown", False) is not False or
