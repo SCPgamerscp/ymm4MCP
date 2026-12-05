@@ -1,4 +1,5 @@
 """Fail-closed preflight for untrustworthy YMM4 ripple source snapshots."""
+from pathlib import Path
 import unittest
 
 from ripple_planning import plan_ripple_delete
@@ -16,6 +17,19 @@ def plan(items, **snapshot_fields):
 
 
 class RippleHostSnapshotIntegrityTests(unittest.TestCase):
+    def test_plugin_advertises_the_same_live_timeline_in_project_and_items(self):
+        path = Path(__file__).resolve().parents[1] / "YMM4McpPlugin" / "McpHttpServer.cs"
+        source = path.read_text(encoding="utf-8-sig")
+        project = source.split("private object GetProjectInfo()", 1)[1].split(
+            "private object GetTimelineItems()", 1)[0]
+        items = source.split("private object GetTimelineItems()", 1)[1].split(
+            "private async Task<object> SetTimelineDuration", 1)[0]
+        for name, endpoint in (("project", project), ("items", items)):
+            with self.subTest(endpoint=name):
+                self.assertIn("GetTimelineModel(tvm)", endpoint)
+                self.assertIn("GetTimelineId(", endpoint)
+                self.assertIn("timeline_id =", endpoint)
+
     def test_untrustworthy_host_status_cannot_authorize_plan(self):
         for status in (False, None, 0, 1, "true", "false"):
             with self.subTest(status=status):
@@ -94,7 +108,7 @@ class RippleRevisionIntegrityTests(unittest.TestCase):
         kwargs = {"start_frame": 10, "end_frame": 20,
                   "expected_revisions": {"a": "r1"}}
         good = {"success": True, "count": 2,
-                "items": [item("a", 10), item("b", 0)]}
+                "items": [item("a", 10, revision="r2"), item("b", 0)]}
         self.assertTrue(verify_ripple_result(before, good, **kwargs)["passed"])
         for revision in (None, False, 0, "contains whitespace"):
             with self.subTest(revision=revision):
@@ -117,7 +131,7 @@ class RippleRevisionIntegrityTests(unittest.TestCase):
         before = {"success": True, "count": 2,
                   "items": [item("a", 20), item("b", 0)]}
         after = {"success": True, "count": 2,
-                 "items": [item("a", 10), item("b", 0, revision="r2")]}
+                 "items": [item("a", 10, revision="r2"), item("b", 0, revision="r2")]}
         result = verify_ripple_result(before, after, start_frame=10,
             end_frame=20, expected_revisions={"a": "r1"})
         self.assertFalse(result["passed"])
