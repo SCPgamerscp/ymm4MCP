@@ -4,7 +4,12 @@ $ErrorActionPreference = 'Stop'
 $temporaryRoot = if ($env:RUNNER_TEMP) { $env:RUNNER_TEMP } else { [IO.Path]::GetTempPath() }
 $archive = Join-Path $temporaryRoot 'YukkuriMovieMaker_v4_Lite.zip'
 $directory = Join-Path $temporaryRoot 'ymm4-lite'
-$source = 'https://files.manjubox.net/YukkuriMovieMaker_v4_Lite.zip'
+# YMM4 4.58 moved to .NET 11. Keep the build references aligned with the
+# plugin's net10.0 target until the plugin moves to .NET 11.
+$releaseTag = 'v4.57.0.1'
+$releaseApi = "https://api.github.com/repos/manju-summoner/YukkuriMovieMaker4/releases/tags/$releaseTag"
+$assetBase = "https://github.com/manju-summoner/YukkuriMovieMaker4/releases/download/$releaseTag"
+$source = $null
 $maxAttempts = 3
 
 # Begin each invocation with a fresh archive. A failed HTTP transfer may leave
@@ -14,6 +19,15 @@ Remove-Item -LiteralPath $archive -Force -ErrorAction SilentlyContinue
 for ($attempt = 1; $attempt -le $maxAttempts; $attempt++) {
     $downloadCompleted = $false
     try {
+        if (-not $source) {
+            $release = Invoke-RestMethod -Uri $releaseApi -TimeoutSec 30 -ErrorAction Stop
+            $assets = @($release.assets | Where-Object { $_.name -cmatch '^[A-Za-z0-9_.-]+_Lite\.zip$' })
+            if ($release.tag_name -cne $releaseTag -or $assets.Count -ne 1) {
+                throw "Expected one official YMM4 Lite archive for $releaseTag"
+            }
+            $source = "$assetBase/$($assets[0].name)"
+        }
+
         # A failed HTTP transfer can leave a partial ZIP. PowerShell's -Resume
         # uses HTTP Range where supported; if the server cannot resume, it
         # downloads from the beginning. Never reuse partially expanded DLLs.

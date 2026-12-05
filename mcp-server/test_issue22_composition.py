@@ -122,15 +122,22 @@ class ComposedPullRequestHeadTests(unittest.TestCase):
 
 
     def test_real_export_qa_uses_runner_ffmpeg_before_apt(self):
-        # Unconditional apt update/install can stall the cross-platform
-        # verification even when both binaries are already on the runner.
+        setup = self.source.split(
+            "- name: Ensure FFmpeg and ffprobe are available for real export QA", 1
+        )[1].split("- name: Install composed MCP dependencies", 1)[0]
+        available, fallback = setup.split("          else\n", 1)
         self.assertIn(
             "if command -v ffmpeg >/dev/null 2>&1 && command -v ffprobe >/dev/null 2>&1; then",
-            self.source,
+            available,
         )
-        self.assertIn("sudo apt-get install -y -qq ffmpeg", self.source)
-        self.assertIn("ffmpeg -version | head -n 1", self.source)
-        self.assertIn("ffprobe -version | head -n 1", self.source)
+        self.assertNotIn("apt-get", available)
+        self.assertIn("timeout-minutes: 9", available)
+        self.assertIn("for attempt in 1 2 3; do", fallback)
+        self.assertRegex(fallback, r"sudo timeout .* apt-get .* update")
+        self.assertRegex(fallback, r"sudo timeout .* apt-get .* install --download-only .*ffmpeg")
+        self.assertIn("sudo apt-get install --no-download -y -qq ffmpeg", fallback)
+        self.assertIn("ffmpeg -version", setup)
+        self.assertIn("ffprobe -version", setup)
 
 
     def test_curated_suite_does_not_repeat_full_windows_package_download(self):

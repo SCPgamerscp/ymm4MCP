@@ -191,6 +191,8 @@ TOOLS = [
                 "checkpoint_id": {"type": "string", "description": "get_info/checkpoints と control/rollback の対象"},
                 "reason": {"type": "string", "description": "control/checkpoint: 操作ログに残す理由"},
                 "backup": {"type": "boolean", "description": "control/checkpoint: 保存済み.ymmpがあればコピーする"},
+                "restore_backup": {"type": "boolean", "description": "control/rollback: 保存済みのバックアップを別プロジェクトとして開く"},
+                "confirm_restore_backup": {"type": "boolean", "description": "control/rollback: バックアップを開くことへの明示的な確認。restore_backup=true の場合は必須"},
                 "expected": {"type": "array", "maxItems": 1000, "items": {"type": "object"}, "description": "validate: 配置期待値。verify_items: 必須item_idと検証対象revision/frame/layer/length/type/textを1つ以上指定（読み取り専用）"},
                 "before_snapshot": {"type": "object", "description": "verify_ripple_delete: 旧方式。呼び出し側提供の編集前スナップショット（真正性は保証されない）"},
                 "capture_evidence": {"type": "boolean", "description": "plan_ripple_delete: trueなら検証済みホストスナップショットをサーバー内に10分保存しplan_idを返す（読み取り専用）"},
@@ -553,6 +555,131 @@ def _same_project_path(a: str, b: str) -> bool:
     if len(a) >= 2 and a[1] == ":" or a.startswith("\\\\"):
         return ntpath.normcase(ntpath.normpath(a)) == ntpath.normcase(ntpath.normpath(b))
     return os.path.normpath(a) == os.path.normpath(b)
+
+
+async def restore_checkpoint_backup(checkpoint_id: str) -> dict:
+    unknown = {"success": False, "error_code": "RESTORE_OUTCOME_UNKNOWN",
+               "checkpoint_id": checkpoint_id, "outcome_unknown": True}
+    try:
+        restored = await ymm4_post("/edits/restore-backup", {
+            "checkpoint_id": checkpoint_id, "confirm_restore_backup": True})
+    except httpx.HTTPStatusError as exc:
+        status = exc.response.status_code
+        if status in (404, 409):
+            try:
+                refusal = exc.response.json()
+            except ValueError:
+                refusal = None
+            # Older plugins return this response before dispatching an edit.
+            if status == 404 and refusal == {"error": "Not Found", "path": "/api/edits/restore-backup"}:
+                return {"success": False, "error_code": "CHECKPOINT_RESTORE_UNAVAILABLE",
+                        "checkpoint_id": checkpoint_id, "details": refusal}
+            # EDIT_BUSY with an explicit known outcome comes from the host edit
+            # gate, before it dispatches the requested restore.
+            if (status == 409 and isinstance(refusal, dict) and refusal.get("success") is False
+                    and refusal.get("error_code") == "EDIT_BUSY"
+                    and refusal.get("outcome_unknown") is False
+                    and refusal.get("checkpoint_id", checkpoint_id) == checkpoint_id):
+                return {**refusal, "checkpoint_id": checkpoint_id}
+        return {**unknown, "error": str(exc)}
+    except (httpx.HTTPError, ValueError) as exc:
+        return {**unknown, "error": str(exc)}
+    if not isinstance(restored, dict):
+        return {**unknown, "details": restored}
+    if restored.get("success") is False:
+        if restored.get("checkpoint_id", checkpoint_id) != checkpoint_id:
+            return {**unknown, "details": restored}
+        code = restored.get("error_code")
+        outcome_unknown = restored.get("outcome_unknown", False)
+        if code == "RESTORE_OUTCOME_UNKNOWN":
+            return restored if outcome_unknown is True else {**unknown, "details": restored}
+        if outcome_unknown is not False or not isinstance(code, str) or not code:
+            return {**unknown, "details": restored}
+        if code == "NOT_FOUND":
+            return {"success": False, "error_code": "CHECKPOINT_RESTORE_UNAVAILABLE",
+                    "checkpoint_id": checkpoint_id, "details": restored}
+        return restored
+    backup = restored.get("backup_path")
+    original = restored.get("original_project_path")
+    digest = restored.get("backup_sha256")
+    size = restored.get("backup_bytes")
+    if (restored.get("success") is not True or "error" in restored or "error_code" in restored or
+            restored.get("outcome_unknown", False) is not False or
+            restored.get("action") != "restore_backup" or restored.get("checkpoint_id") != checkpoint_id or
+            not is_absolute_media_path(backup) or not backup.lower().endswith(".ymmp") or
+            not is_absolute_media_path(original) or not original.lower().endswith(".ymmp") or
+            _same_project_path(backup, original) or
+            not isinstance(digest, str) or re.fullmatch(r"[0-9a-fA-F]{64}", digest) is None or
+            type(size) is not int or not 0 < size < 1 << 63):
+        return {**unknown, "details": restored}
+    expected_filename = checkpoint_id + ".ymmp"
+    if ntpath.splitdrive(backup)[0]:
+        filename_matches = ntpath.normcase(ntpath.basename(backup)) == ntpath.normcase(expected_filename)
+    else:
+        filename_matches = backup.rsplit("/", 1)[-1] == expected_filename
+    if not filename_matches:
+        return {**unknown, "details": restored}
+    file_unknown = {**unknown, "backup_path": backup, "check": "backup_file"}
+    try:
+        expected_project = project_identity({"success": True, "projectPath": backup})
+    except ValueError as exc:
+        return {**file_unknown, "error": str(exc)}
+
+    async def read_backup_file():
+        try:
+            info = await ymm4_get(f"/media/info?path={quote(backup, safe='')}")
+            file_project = project_identity({
+                "success": True, "projectPath": info.get("path") if isinstance(info, dict) else None})
+        except (httpx.HTTPError, ValueError) as exc:
+            return None, {**file_unknown, "error": str(exc)}
+        modified = info.get("last_write_utc")
+        if (file_project != expected_project or info.get("success") is not True or
+                "error" in info or "error_code" in info or
+                info.get("outcome_unknown", False) is not False or info.get("exists") is not True or
+                type(info.get("bytes")) is not int or info["bytes"] != size or
+                (modified is not None and (not isinstance(modified, str) or not modified.strip()))):
+            return None, {**file_unknown, "verification": info}
+        return info, None
+
+    project_unknown = {**unknown, "backup_path": backup, "check": "active_project"}
+
+    async def read_opened_project():
+        try:
+            opened = await ymm4_get("/project")
+            opened_project = project_identity(opened)
+        except (httpx.HTTPError, ValueError) as exc:
+            return None, {**project_unknown, "error": str(exc)}
+        timeline_id = opened.get("timeline_id")
+        if (opened_project != expected_project or opened.get("isSaved") is not True or
+                opened.get("hasUnsavedChanges", False) is not False or
+                opened.get("outcome_unknown", False) is not False or
+                ("timeline_id" in opened and (not isinstance(timeline_id, str) or
+                 re.fullmatch(r"timeline:[0-9a-f]{32}", timeline_id) is None))):
+            return None, {**project_unknown, "verification": opened,
+                          "error": "指定したバックアップが保存済みプロジェクトとして開かれていることを確認できません"}
+        return opened, None
+
+    before, error = await read_backup_file()
+    if error is not None:
+        return error
+    opened_before, error = await read_opened_project()
+    if error is not None:
+        return error
+    # A successful project read can overlap a file change. Require valid
+    # observations on both sides, even if an older host omits the timestamp.
+    after, error = await read_backup_file()
+    if error is not None:
+        return error
+    if before.get("last_write_utc") != after.get("last_write_utc"):
+        return {**file_unknown, "verification": after,
+                "error": "プロジェクトの確認中にバックアップファイルの更新時刻が変わりました"}
+    opened_after, error = await read_opened_project()
+    if error is not None:
+        return error
+    if opened_before.get("timeline_id") != opened_after.get("timeline_id"):
+        return {**project_unknown, "verification": opened_after,
+                "error": "バックアップを確認している間にタイムラインが変わりました"}
+    return restored
 
 
 async def create_from_template(args: dict) -> dict:
@@ -1380,6 +1507,16 @@ async def dispatch(args: dict) -> Any:
                     checkpoint_id = args.get("checkpoint_id")
                     if not editplan.checkpoint_id_ok(checkpoint_id):
                         raise ValueError("checkpoint_id is invalid")
+                    restore_backup = args.get("restore_backup", False)
+                    confirmed = args.get("confirm_restore_backup", False)
+                    if not isinstance(restore_backup, bool) or not isinstance(confirmed, bool):
+                        raise ValueError("restore_backup and confirm_restore_backup must be boolean")
+                    if restore_backup:
+                        if not confirmed:
+                            return {"success": False, "error_code": "RESTORE_CONFIRMATION_REQUIRED"}
+                        return await restore_checkpoint_backup(checkpoint_id)
+                    if confirmed:
+                        raise ValueError("confirm_restore_backup requires restore_backup=true")
                     return await ymm4_post("/edits/rollback", {"checkpoint_id": checkpoint_id})
                 # YMM4内部コマンドをトリガー（UIメニュー限定機能を直接実行）
                 case "undo": return await ymm4_post("/command", {"name": "UndoCommand"})
