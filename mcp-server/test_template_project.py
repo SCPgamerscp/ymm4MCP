@@ -12,6 +12,7 @@ CAPABILITIES = {"success": True, "features": {
     "guarded_template_open": True, "guarded_template_save": True,
     "guarded_template_video_settings": True,
     "guarded_template_file_state": True,
+    "guarded_template_save_file_state": True,
 }}
 SAVED_PROJECT = {"success": True, "isSaved": True, "projectPath": "C:/projects/old.ymmp"}
 
@@ -85,6 +86,7 @@ class TemplateProjectTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result["error_code"], "TEMPLATE_SOURCE_SETTINGS_CHANGED")
         self.assertEqual(sender.await_args.args, ("/project/save-template-as", {
             "path": ARGS["path"], "expected_template_path": ARGS["template_path"],
+            "expected_template_file": SOURCE_FILE,
             "expected_template_video_settings": VIDEO_SETTINGS,
         }))
 
@@ -92,7 +94,7 @@ class TemplateProjectTests(unittest.IsolatedAsyncioTestCase):
         source = {**SAVED_PROJECT, "projectPath": ARGS["template_path"], **VIDEO_SETTINGS}
         capabilities = {"success": True, "features": {
             "guarded_template_open": True, "guarded_template_save": True,
-            "guarded_template_file_state": True}}
+            "guarded_template_file_state": True, "guarded_template_save_file_state": True}}
         with (patch.object(server, "ymm4_get", AsyncMock(side_effect=[
                   TEMPLATE_FOUND, DESTINATION_AVAILABLE, SAVED_PROJECT, capabilities, source])),
               patch.object(server, "ymm4_post", AsyncMock(side_effect=[OPENED, SAVED])) as post):
@@ -155,6 +157,44 @@ class TemplateProjectTests(unittest.IsolatedAsyncioTestCase):
             "expected_template_file": SOURCE_FILE,
         })
 
+    async def test_plugin_without_save_source_file_guard_does_not_open(self):
+        features = dict(CAPABILITIES["features"])
+        features.pop("guarded_template_save_file_state")
+        with (patch.object(server, "ymm4_get", AsyncMock(side_effect=[
+                  TEMPLATE_FOUND, DESTINATION_AVAILABLE, SAVED_PROJECT,
+                  {"success": True, "features": features}])),
+              patch.object(server, "ymm4_post", AsyncMock(return_value=OPENED)) as post):
+            result = await server.dispatch(ARGS)
+        self.assertEqual(result["error_code"], "TEMPLATE_SOURCE_FILE_SAVE_GUARD_UNAVAILABLE")
+        post.assert_not_awaited()
+
+    async def test_file_replaced_after_open_stops_the_native_save_at_the_same_path(self):
+        # YMM4 still shows the same template path and video settings, while
+        # another process has replaced the file at that path.
+        source = {**SAVED_PROJECT, "projectPath": ARGS["template_path"], **VIDEO_SETTINGS}
+        destination = {**SAVED_PROJECT, "projectPath": ARGS["path"], **VIDEO_SETTINGS}
+        written = {"success": True, "exists": True, "bytes": 123, "path": ARGS["path"]}
+        replacement = {**SOURCE_FILE, "last_write_utc": "2026-12-02T14:00:00.1234568Z"}
+
+        async def post(path, body):
+            if path == "/project/open-template":
+                return OPENED
+            if body.get("expected_template_file", replacement) != replacement:
+                return {"success": False, "error_code": "TEMPLATE_SOURCE_FILE_CHANGED"}
+            return SAVED
+
+        with (patch.object(server, "ymm4_get", AsyncMock(side_effect=[
+                  TEMPLATE_FOUND, DESTINATION_AVAILABLE, SAVED_PROJECT, CAPABILITIES, source,
+                  destination, written, destination, written, destination])) as get,
+              patch.object(server, "ymm4_post", AsyncMock(side_effect=post)) as sender):
+            result = await server.dispatch(ARGS)
+        self.assertEqual(result.get("error_code"), "TEMPLATE_SOURCE_FILE_CHANGED")
+        self.assertEqual(get.await_count, 5)
+        self.assertEqual(sender.await_args.args, ("/project/save-template-as", {
+            "path": ARGS["path"], "expected_template_path": ARGS["template_path"],
+            "expected_template_file": SOURCE_FILE, "expected_template_video_settings": VIDEO_SETTINGS,
+        }))
+
     async def test_open_save_as_then_verify(self):
         with patch.object(server, "ymm4_get", AsyncMock(side_effect=[
                 {**TEMPLATE_FOUND, "path": "c:\\PROJECTS\\template.ymmp"},
@@ -177,7 +217,8 @@ class TemplateProjectTests(unittest.IsolatedAsyncioTestCase):
             "path": ARGS["template_path"], "expected_current_project_path": SAVED_PROJECT["projectPath"],
             "expected_template_file": SOURCE_FILE})
         self.assertEqual(post.await_args_list[-1].args[1], {
-            "path": ARGS["path"], "expected_template_path": ARGS["template_path"]})
+            "path": ARGS["path"], "expected_template_path": ARGS["template_path"],
+            "expected_template_file": SOURCE_FILE})
         target_info = f"/media/info?path={quote(ARGS['path'], safe='')}"
         self.assertEqual([call.args[0] for call in get.await_args_list[-5:]],
                          ["/project", target_info, "/project", target_info, "/project"])
@@ -431,7 +472,8 @@ class TemplateProjectTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(get.await_count, len(gets))
         self.assertEqual(post.await_count, 2)
         self.assertEqual(post.await_args.args, ("/project/save-template-as", {
-            "path": ARGS["path"], "expected_template_path": ARGS["template_path"]}))
+            "path": ARGS["path"], "expected_template_path": ARGS["template_path"],
+            "expected_template_file": SOURCE_FILE}))
 
     async def test_same_path_rejected_before_host_call(self):
         for template, destination in (

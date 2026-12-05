@@ -301,7 +301,7 @@ namespace YMM4McpPlugin
                 checkpoints = true, keyframe_api = true,
                 automatic_visual_audio_qa = false, project_open_save_as = true, guarded_template_save = true,
                 guarded_template_open = true, guarded_template_video_settings = true,
-                guarded_template_file_state = true,
+                guarded_template_file_state = true, guarded_template_save_file_state = true,
                 declarative_edits = true, idempotent_edits = true
             },
             limitations = new[] { "Native operations require an open YMM4 timeline and a compatible MainModel signature.",

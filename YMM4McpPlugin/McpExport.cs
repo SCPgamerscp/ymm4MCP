@@ -224,6 +224,9 @@ namespace YMM4McpPlugin
             TemplateVideoSettings? expectedVideo = templateCopy &&
                 body.TryGetValue("expected_template_video_settings", out var settings)
                 ? TemplateVideoSettings.Parse(settings) : null;
+            TemplateFileState? expectedFile = templateCopy &&
+                body.TryGetValue("expected_template_file", out var state)
+                ? TemplateFileState.Parse(state) : null;
             if (expectedTemplate != null && (overwrite ||
                     !expectedTemplate.EndsWith(".ymmp", StringComparison.OrdinalIgnoreCase) ||
                     EditCheckpointSafety.SameProject(expectedTemplate, path)))
@@ -251,6 +254,10 @@ namespace YMM4McpPlugin
                         return Failure("TEMPLATE_SOURCE_SETTINGS_CHANGED",
                             "保存直前にテンプレートのFPSまたは解像度が変わったか、確認できません");
                 }
+                if (expectedTemplate != null && expectedFile is TemplateFileState file &&
+                    !file.Matches(expectedTemplate))
+                    return Failure("TEMPLATE_SOURCE_FILE_CHANGED",
+                        "保存直前に元のテンプレートファイルが変更されたか、状態を確認できません");
                 // The destination may have been created while the UI was busy.
                 if (!ProjectBackup.CanUseSaveDestination(path, overwrite))
                     return Failure("FILE_EXISTS", "保存先に既存のファイルまたはフォルダがあります");

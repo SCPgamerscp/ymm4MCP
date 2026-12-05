@@ -658,10 +658,13 @@ async def create_from_template(args: dict) -> dict:
         return {"success": False, "error_code": "TEMPLATE_GUARDED_OPEN_UNAVAILABLE"}
     if features.get("guarded_template_file_state") is not True:
         return {"success": False, "error_code": "TEMPLATE_SOURCE_FILE_GUARD_UNAVAILABLE"}
+    if features.get("guarded_template_save_file_state") is not True:
+        return {"success": False, "error_code": "TEMPLATE_SOURCE_FILE_SAVE_GUARD_UNAVAILABLE"}
+    expected_template_file = {"bytes": size, "last_write_utc": modified}
     try:
         opened = await ymm4_post("/project/open-template", {
             "path": template, "expected_current_project_path": current_path,
-            "expected_template_file": {"bytes": size, "last_write_utc": modified}})
+            "expected_template_file": expected_template_file})
     except Exception as exc:
         return {"success": False, "error_code": "TEMPLATE_OPEN_OUTCOME_UNKNOWN",
                 "outcome_unknown": True, "error": str(exc)}
@@ -697,7 +700,8 @@ async def create_from_template(args: dict) -> dict:
             return {"success": False, "error_code": "TEMPLATE_SOURCE_SETTINGS_UNVERIFIED",
                     "field": field, "details": opened_state, "opened_template_path": template}
         video_settings[field] = value
-    save_request = {"path": destination, "expected_template_path": template}
+    save_request = {"path": destination, "expected_template_path": template,
+                    "expected_template_file": expected_template_file}
     if video_settings:
         if features.get("guarded_template_video_settings") is not True:
             return {"success": False, "error_code": "TEMPLATE_SOURCE_SETTINGS_GUARD_UNAVAILABLE",
@@ -713,7 +717,8 @@ async def create_from_template(args: dict) -> dict:
         return {"success": False, "error_code": "TEMPLATE_SAVE_OUTCOME_UNKNOWN",
                 "outcome_unknown": True, "details": saved, "opened_template_path": template}
     if save_outcome is False:
-        if saved.get("error_code") in ("TEMPLATE_SOURCE_CHANGED", "TEMPLATE_SOURCE_SETTINGS_CHANGED"):
+        if saved.get("error_code") in ("TEMPLATE_SOURCE_CHANGED", "TEMPLATE_SOURCE_SETTINGS_CHANGED",
+                                       "TEMPLATE_SOURCE_FILE_CHANGED"):
             return {"success": False, "error_code": saved["error_code"], "details": saved,
                     "template_path": template, "destination_path": destination}
         return {"success": False, "error_code": "TEMPLATE_SAVE_FAILED", "details": saved,
