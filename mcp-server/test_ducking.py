@@ -286,6 +286,30 @@ class DuckingDispatchTests(unittest.IsolatedAsyncioTestCase):
         for mutation in post.await_args_list[1:]:
             self.assertEqual(mutation.args[1]["expected_timeline_id"], LIVE_TIMELINE_ID)
 
+    async def test_apply_verifies_single_precision_volume_through_the_final_readback(self):
+        receipts = mutation_receipts()
+        # The plugin returns round-trippable decimals for stored Single values.
+        for receipt in receipts:
+            receipt["keyframes"] = [
+                {**key, "value": 12.345678} if key["at"] in (20, 30) else key
+                for key in receipt["keyframes"]
+            ]
+        verified = {"success": True, "item_id": "bgm:1", "revision": "r5",
+                    "timeline_id": LIVE_TIMELINE_ID,
+                    "animations": [{"prop": "Volume", "keyframes": receipts[-1]["keyframes"]}]}
+        final_items = {**ITEMS, "items": [{**ITEMS["items"][0], "revision": "r5"}, ITEMS["items"][1]]}
+        project_path = "C:/Projects/episode.ymmp"
+        gets = [ITEMS, KEYS, {"success": True, "isSaved": True, "projectPath": project_path},
+                ITEMS, KEYS, verified, final_items]
+        posts = [{"success": True, "backup_path": "C:/backup/cp.ymmp", "project_path": project_path},
+                 *receipts]
+        with (patch.object(server, "ymm4_get", AsyncMock(side_effect=gets)),
+              patch.object(server, "ymm4_post", AsyncMock(side_effect=posts)) as post):
+            result = await server.dispatch({"action": "duck_bgm", "bgm_item_id": "bgm:1",
+                                            "duck_ratio": .123456785, "dry_run": False})
+        self.assertTrue(result.get("verified"), result)
+        self.assertEqual(post.await_count, len(posts))
+
     async def test_missing_volume_revision_stops_before_the_next_write(self):
         backup = {"success": True, "backup_path": "C:/backup/cp.ymmp",
                   "project_path": "C:/Projects/episode.ymmp"}

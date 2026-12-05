@@ -1,6 +1,7 @@
 """Plan bounded Volume keyframes around the current voice spans."""
 
 import math
+import struct
 import unicodedata
 
 from editing import finite_number, integer
@@ -89,6 +90,19 @@ def plan(bgm: dict, voices: list[dict], base_volume: float, *, ratio: float = .3
     if len(points) > 2000:
         raise ValueError("ducking plan exceeds 2000 keyframes")
     return [{"at": at, "value": value} for at, value in sorted(points.items())]
+
+
+def _volume_matches(observed: float, requested: float) -> bool:
+    if math.isclose(observed, requested, rel_tol=1e-9, abs_tol=0.0):
+        return True
+    # A YMM4 animation may store System.Single, which the plugin reads as a
+    # round-trippable decimal. Accept the same Single value without widening
+    # the tolerance enough to accept a neighboring Single value.
+    try:
+        encoded = struct.pack("!f", requested)
+        return encoded != b"\x00\x00\x00\x00" and struct.pack("!f", observed) == encoded
+    except OverflowError:
+        return False
 
 
 def verify_keyframes(report: dict, revision: str, points: list[dict], base_volume: float,
@@ -214,8 +228,10 @@ def verify_keyframes(report: dict, revision: str, points: list[dict], base_volum
             value = finite_number(key["value"], "keyframe.value")
         except (ValueError, OverflowError):
             return False
-        if (at in seen or at not in expected or value <= 0 or
-                not math.isclose(value, expected[at], rel_tol=1e-9, abs_tol=0.0)):
+        if at in seen or at not in expected or value <= 0:
+            return False
+        requested = expected[at]
+        if (requested < base_volume <= value or not _volume_matches(value, requested)):
             return False
         if "absolute_frame" in key:
             absolute_frame_count += 1

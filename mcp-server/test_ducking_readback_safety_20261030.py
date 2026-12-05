@@ -29,13 +29,24 @@ class ReadbackIntegrityTests(unittest.TestCase):
         self.assertTrue(ducking.verify_keyframes(
             readback(30.000000001), "r2", [{"at": 20, "value": 30.0}], 100.0))
 
+    def test_single_precision_readback_accepts_only_the_same_representable_value(self):
+        points = [{"at": 20, "value": 12.3456785}]
+        self.assertTrue(ducking.verify_keyframes(readback(12.345678), "r2", points, 100.0))
+        self.assertFalse(ducking.verify_keyframes(readback(12.345679), "r2", points, 100.0))
+
+    def test_no_actual_attenuation_never_verifies(self):
+        self.assertFalse(ducking.verify_keyframes(
+            readback(100.0), "r2", [{"at": 20, "value": 99.99999999}], 100.0))
+
     def test_zero_host_volume_cannot_masquerade_as_tiny_duck_volume(self):
         self.assertFalse(ducking.verify_keyframes(
             readback(0.0), "r2", [{"at": 20, "value": 1e-12}], 100.0))
 
     def test_tiny_positive_mismatch_is_not_hidden_by_absolute_tolerance(self):
-        self.assertFalse(ducking.verify_keyframes(
-            readback(1e-12), "r2", [{"at": 20, "value": 2e-12}], 100.0))
+        for value in (1e-12, 1e-50):
+            with self.subTest(value=value):
+                self.assertFalse(ducking.verify_keyframes(
+                    readback(value), "r2", [{"at": 20, "value": value * 2}], 100.0))
 
     def test_nonpositive_expected_volume_is_rejected(self):
         for value in (0, -1, -0.00001):
