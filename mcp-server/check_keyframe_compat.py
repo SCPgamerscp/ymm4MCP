@@ -252,13 +252,14 @@ def _unacknowledged_insert_is_isolated(current: dict[str, list[dict]],
             == baseline[prop])
 
 
-def _other_animations_unchanged(current: dict[str, list[dict]],
-                                baseline: dict[str, list[dict]], prop: str, at: int) -> bool:
+def _original_keys_unchanged(current: dict[str, list[dict]],
+                             baseline: dict[str, list[dict]], prop: str, at: int) -> bool:
     # Adding a shared frame can expose a placeholder in another animation.
     # Its explicit null is safe, but a real value could be lost on removal.
     return current.keys() == baseline.keys() and all(
-        [frame for frame in current[name] if frame["at"] != at or frame["value"] is not None]
-        == original for name, original in baseline.items() if name != prop
+        [frame for frame in current[name]
+         if frame["at"] != at or (name != prop and frame["value"] is not None)]
+        == original for name, original in baseline.items()
     )
 
 
@@ -357,7 +358,6 @@ def run_probe(client: httpx.Client, base: str, headers: dict[str, str],
                     or not math.isfinite(actual)
                     or not math.isclose(actual, value, rel_tol=1e-5, abs_tol=1e-5)):
                 raise ProbeError(f"{prop}: wrong value after insertion: {actual!r}")
-            print(f"PASS {prop}: inserted frame={at} value={actual}")
             # Exercise the second half of #140: editing an EXISTING keyframe.
             # Use a distinct, finite value without changing the frame. This
             # checks that the host replaces rather than appends a duplicate.
@@ -365,8 +365,9 @@ def run_probe(client: httpx.Client, base: str, headers: dict[str, str],
             current, inventory_revision = read_inventory()
             if inventory_revision != cleanup_revision or current.get(prop) != frames:
                 raise ProbeError(f"{prop}: item changed before re-edit")
-            if not _other_animations_unchanged(current, baseline, prop, at):
-                raise ProbeError(f"{prop}: unrelated animation changed; refusing re-edit")
+            if not _original_keys_unchanged(current, baseline, prop, at):
+                raise ProbeError(f"{prop}: original keyframes or unrelated animation changed; refusing re-edit")
+            print(f"PASS {prop}: inserted frame={at} value={actual}")
             verify_active_item(prop, cleanup_revision)
             reedit = mutate(prop, cleanup_revision, "set", value=reedit_value)
             new_revision = reedit.get("revision")
@@ -415,9 +416,9 @@ def run_probe(client: httpx.Client, base: str, headers: dict[str, str],
                                 raise ProbeError(
                                     f"{prop}: unacknowledged edit is ambiguous; "
                                     "refusing destructive cleanup")
-                        elif not _other_animations_unchanged(current, baseline, prop, at):
+                        elif not _original_keys_unchanged(current, baseline, prop, at):
                             raise ProbeError(
-                                f"{prop}: unrelated animation changed; refusing cleanup")
+                                f"{prop}: original keyframes or unrelated animation changed; refusing cleanup")
                         verify_active_item(prop, revision)
                         removed = mutate(prop, cleanup_revision or revision, "remove")
                         revision = removed.get("revision")

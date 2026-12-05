@@ -460,6 +460,23 @@ class LiveProbeProtocolTests(unittest.TestCase):
         self.assertEqual([p["action"] for p in fake.posts], ["set", "set", "remove"] * 2)
         self.assertEqual(fake.frames["Opacity"], [{"at": 0, "value": 100.0}])
 
+    def test_existing_key_in_target_animation_blocks_reedit_and_cleanup_after_corruption(self):
+        for post_number in (1, 2):
+            with self.subTest(post_number=post_number):
+                fake = FakeYmm4()
+                fake.frames["Zoom"].append({"at": 12, "value": 1.5})
+
+                def handler(request):
+                    response = fake(request)
+                    if request.method == "POST" and len(fake.posts) == post_number:
+                        fake.frames["Zoom"][1]["value"] = 2.0
+                    return response
+
+                with self.assertRaisesRegex(ProbeError, "CLEANUP FAILED.*original keyframes"):
+                    probe(handler)
+                self.assertEqual([p["action"] for p in fake.posts], ["set"] * post_number)
+                self.assertEqual([f["at"] for f in fake.frames["Zoom"]], [0, 12, 24])
+
     def test_reedit_failure_after_mutation_refuses_stale_cleanup(self):
         fake = FakeYmm4()
         fake.fail_reedit = "Zoom"
