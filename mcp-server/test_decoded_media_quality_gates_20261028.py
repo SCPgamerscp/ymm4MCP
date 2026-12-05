@@ -187,6 +187,42 @@ class ExportQualityGateTests(unittest.TestCase):
                 self.assertFalse(report["passed"], report)
                 self.assertIn(code, {i["code"] for i in report["issues"]})
 
+    def test_full_decode_checks_observed_frame_count_for_each_track(self):
+        metadata = {"format": {"duration": "4"}, "streams": [
+            {"index": index, "codec_type": "video", "start_time": "0",
+             "duration": "4", "nb_frames": "120"} for index in (0, 1)
+        ]}
+        for progress, actual in (("frame=119\nprogress=end\n", 119),
+                                 ("frame=120\nprogress=continue\nprogress=end\n", None),
+                                 ("frame=120\nframe=119\nprogress=end\n", None)):
+            with self.subTest(progress=progress):
+                counted = []
+
+                def run(command, timeout):
+                    if command[0] == "ffprobe":
+                        return subprocess.CompletedProcess(command, 0, json.dumps(metadata), "")
+                    output = ""
+                    if "-progress" in command:
+                        selector = command[command.index("-map") + 1]
+                        counted.append(selector)
+                        output = (
+                            "frame=30\nprogress=continue\nframe=  120\nprogress=end\n"
+                            if selector == "0:v:0" else progress
+                        )
+                    return subprocess.CompletedProcess(command, 0, output, "")
+
+                with patch.object(qa, "run", side_effect=run):
+                    report = qa.inspect(str(self.video), require_audio=False, full_decode=True,
+                                        expected_video_frames=120)
+                self.assertFalse(report["passed"], report)
+                self.assertEqual(counted, ["0:v:0", "0:v:1"])
+                self.assertEqual(report["video_details"][0]["decoded_frames"], 120)
+                failure = next(issue for issue in report["issues"]
+                               if issue["code"].startswith("EXPORT_VIDEO_FRAME_COUNT_"))
+                self.assertEqual(failure["stream_ordinal"], 1)
+                self.assertEqual(failure["actual"], actual)
+                self.assertEqual(failure["basis"], "decoded")
+
     def test_audio_peak_ceiling_blocks_loud_samples(self):
         report = self.inspect(max_audio_peak_dbfs=-1.0,
                               audio_log="Overall\nPeak level dB: -0.05")

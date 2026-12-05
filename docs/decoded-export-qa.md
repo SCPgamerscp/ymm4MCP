@@ -42,7 +42,7 @@ MCPの `get_info/decoded_export_qa` は、Python MCPサーバーが動いてい�
 
 `max_freeze_seconds` を指定してサンプル検証を行う場合、隣り合うサンプルの重なりが短い箇所では、境界をまたぐサンプルを追加します。境界をまたいで同じ静止画が続くことを観測できた場合は1区間として判定し、画面が切り替わる場合は別々に測定します。
 
-さらに `expected_video_frames`（1〜1,000,000,000）を指定すると、全映像トラックのFFprobe `nb_frames` と照合します。フレーム数不明なら `EXPORT_VIDEO_FRAME_COUNT_UNKNOWN`、不一致なら `EXPORT_VIDEO_FRAME_COUNT_MISMATCH`（error）です。VFRやコンテナによっては `nb_frames` が得られないため、必須の場合のみ指定してください。
+さらに `expected_video_frames`（1〜1,000,000,000）を指定すると、全映像トラックのフレーム数を照合します。サンプル検証ではFFprobeの `nb_frames`（`reported_frames`）を使います。`full_decode:true` では、フレームを複製・間引きせずにデコードして得た実測値（`decoded_frames`）を使います。コンテナに `nb_frames` がない可変フレームレート動画でも、全尺デコードの実測値が一致すれば検証できます。フレーム数不明なら `EXPORT_VIDEO_FRAME_COUNT_UNKNOWN`、不一致なら `EXPORT_VIDEO_FRAME_COUNT_MISMATCH`（error）です。
 
 `min_audio_peak_dbfs` / `max_audio_peak_dbfs`（各 -120〜12dBFS）を指定すると、**各サンプル**の最大サンプルピークが下限未満・上限超過の場合に `EXPORT_SAMPLE_AUDIO_PEAK_TOO_LOW` / `EXPORT_SAMPLE_AUDIO_PEAK_TOO_HIGH`（error）にします。ピークが測定不能な場合は `EXPORT_SAMPLE_AUDIO_PEAK_UNVERIFIABLE`（error）で、完全無音の `-inf` は下限を下回るものとして扱います。ピーク値はLUFS/True Peakではなく、音量感や歪みの確定診断ではありません。
 

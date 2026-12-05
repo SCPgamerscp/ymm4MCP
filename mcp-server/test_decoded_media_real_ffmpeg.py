@@ -77,6 +77,23 @@ class RealFfmpegExportQaTests(unittest.TestCase):
         self.assertTrue(any(peak["sample_start_seconds"] == 0
                             for peak in report["audio_peaks"]), report)
 
+    def test_full_decode_counts_vfr_frames_without_container_metadata(self):
+        path = Path(self.directory.name) / "variable-frame-rate.mkv"
+        subprocess.run([
+            "ffmpeg", "-hide_banner", "-v", "error", "-nostdin", "-y",
+            "-f", "lavfi", "-i", "color=c=blue:s=64x64:r=10:d=3",
+            "-vf", r"select=not(eq(mod(n\,3)\,1))", "-fps_mode", "vfr",
+            "-c:v", "mpeg4", str(path),
+        ], check=True, capture_output=True, timeout=30)
+        sampled = qa.inspect(str(path), require_audio=False, expected_video_frames=20)
+        self.assertIn("EXPORT_VIDEO_FRAME_COUNT_UNKNOWN",
+                      {issue["code"] for issue in sampled["issues"]})
+        report = qa.inspect(str(path), require_audio=False, expected_video_frames=20,
+                            full_decode=True)
+        self.assertTrue(report["passed"], report)
+        self.assertIsNone(report["video_details"][0]["reported_frames"])
+        self.assertEqual(report["video_details"][0]["decoded_frames"], 20)
+
     def test_middle_audio_sample_before_video_reports_silence_at_export_time(self):
         path = Path(self.directory.name) / "audio-lead-in-with-middle-silence.mp4"
         subprocess.run([

@@ -634,6 +634,21 @@ def run(command, timeout):
         result.black_tail_start = black_metadata.pending_start
     return result
 
+def _final_video_frame_count(progress):
+    """Read the frame count from FFmpeg's terminal progress record."""
+    lines = (progress or "").splitlines()
+    if not lines or lines[-1] != "progress=end" or lines.count("progress=end") != 1:
+        return None
+    first = max((i + 1 for i, line in enumerate(lines) if line == "progress=continue"), default=0)
+    fields = lines[first:-1]
+    counts = [line.partition("=")[2].strip() for line in fields if line.startswith("frame=")]
+    if (len(counts) != 1 or not re.fullmatch(r"[0-9]{1,10}", counts[0])
+            or any(line.partition("=")[2].strip() != "0" for line in fields
+                   if line.startswith(("dup_frames=", "drop_frames=")))):
+        return None
+    return int(counts[0]) or None
+
+
 def _has_loudnorm_field(text, fields):
     """Spot damaged loudnorm JSON even when its field names are escaped.
 
@@ -1175,7 +1190,8 @@ def inspect(path, *, require_audio=True, sample_seconds=8, full_decode=False,
                        "actual": len(audios)})
     # Expectations apply to every track. Missing metadata cannot prove a match.
     for ordinal, details in enumerate(video_details):
-        if expected_video_frames is not None and details["reported_frames"] != expected_video_frames:
+        if (not full_decode and expected_video_frames is not None
+                and details["reported_frames"] != expected_video_frames):
             issues.append({
                 "code": ("EXPORT_VIDEO_FRAME_COUNT_UNKNOWN"
                          if details["reported_frames"] is None
@@ -1896,22 +1912,31 @@ def inspect(path, *, require_audio=True, sample_seconds=8, full_decode=False,
     full_stereo_peaks = []
     if full_decode and videos:
         full_decode_ok = True
-        # -map 0:v / 0:a checks every video/audio stream, not only stream 0.
+        # Normally map every track of each kind in one pass. A frame-count
+        # requirement needs separate video outputs because FFmpeg publishes
+        # the progress frame count only for the first video output stream.
         # No signal filters are used here: sample-only diagnostics above remain
         # bounded, and full-file stderr is restricted to decoding errors.
         timeout = min(900, max(60, int(math.ceil(duration * 4))))
         # Both video and audio share a single full-decode budget.
         full_deadline = time.monotonic() + 900
-        for kind, present in (("video", bool(videos)), ("audio", bool(audios))):
-            if not present:
-                continue
-            mapping_args = ["-map", "0:v" if kind == "video" else "0:a"]
-            if kind == "video" and has_cover_art:
-                mapping_args = [part for stream in videos
-                                for part in ("-map", f"0:{stream['index']}")]
+        if expected_video_frames is not None:
+            decode_tracks = [
+                ("video", ordinal, ["-map", f"0:{stream['index']}" if has_cover_art else f"0:v:{ordinal}"])
+                for ordinal, stream in enumerate(videos)
+            ]
+        else:
+            video_mapping = (["-map", "0:v"] if not has_cover_art else
+                             [part for stream in videos for part in ("-map", f"0:{stream['index']}")])
+            decode_tracks = [("video", None, video_mapping)]
+        if audios:
+            decode_tracks.append(("audio", None, ["-map", "0:a"]))
+        for kind, ordinal, mapping_args in decode_tracks:
+            progress_args = (["-fps_mode", "passthrough", "-stats_period", "900", "-progress", "pipe:1"]
+                             if ordinal is not None else [])
             command = ["ffmpeg", "-hide_banner", "-nostdin", "-nostats",
                        "-v", "error", "-xerror", "-i", str(target),
-                       *mapping_args,
+                       *mapping_args, *progress_args,
                        # Every mapped stream must produce decoded output. A
                        # populated first track must not hide an empty second.
                        "-abort_on", "empty_output+empty_output_stream",
@@ -1941,6 +1966,17 @@ def inspect(path, *, require_audio=True, sample_seconds=8, full_decode=False,
                 issues.append({"code": "EXPORT_FULL_DECODE_FAILED",
                                "severity": "error", "stream_type": kind,
                                "details": (decoded.stderr or "")[-500:]})
+                continue
+            if ordinal is not None:
+                actual_frames = _final_video_frame_count(decoded.stdout)
+                video_details[ordinal]["decoded_frames"] = actual_frames
+                if actual_frames != expected_video_frames:
+                    issues.append({
+                        "code": ("EXPORT_VIDEO_FRAME_COUNT_UNKNOWN" if actual_frames is None
+                                 else "EXPORT_VIDEO_FRAME_COUNT_MISMATCH"),
+                        "severity": "error", "stream_type": kind, "stream_ordinal": ordinal,
+                        "basis": "decoded", "expected": expected_video_frames, "actual": actual_frames,
+                    })
     # Full decode proves stream decodability, but sample-only black/silence
     # filters cannot find a defect entirely between the sample windows.
     # Opt-in full signal scanning runs one bounded filter pass per stream,
