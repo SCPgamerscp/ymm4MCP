@@ -1,60 +1,10 @@
-"""Regression tests for malformed host mutation expectations."""
-import pathlib
-import sys
+"""Regression tests for complete BGM Volume readback."""
 import unittest
 
-sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1] / "mcp-server"))
-from ducking import verify_mutation_point, verify_keyframes
+from ducking import verify_keyframes
 
 
-class MutationEchoGuardTests(unittest.TestCase):
-    def test_malformed_expectations_fail_closed(self):
-        echo = [{"at": 3, "value": 0.3}]
-        for point in (None, [], {}, {"at": 3}, {"value": 0.3},
-                      {"at": True, "value": 0.3},
-                      {"at": 3, "value": True},
-                      {"at": 3, "value": "0.3"},
-                      {"at": -1, "value": 0.3},
-                      {"at": 2_147_483_648, "value": 0.3}):
-            with self.subTest(point=point):
-                self.assertFalse(verify_mutation_point(echo, point))
-
-    def test_valid_echo_and_conflicting_echo(self):
-        point = {"at": 3, "value": 0.3}
-        self.assertTrue(verify_mutation_point([point.copy()], point))
-        self.assertFalse(verify_mutation_point([point.copy(), point.copy()], point))
-        self.assertFalse(verify_mutation_point([{"at": 3, "value": 0.4}], point))
-        # A string echo is not evidence that the host stored a numeric keyframe.
-        self.assertFalse(verify_mutation_point([{"at": 3, "value": "0.3"}], point))
-        self.assertFalse(verify_mutation_point([{"at": 3, "value": True}], point))
-
-
-    def test_mutation_echo_rejects_malformed_unrelated_keyframes(self):
-        expected = {"at": 3, "value": 0.3}
-        for bad in (None, "invalid", {}, {"at": True, "value": 1.0},
-                    {"at": -1, "value": 1.0},
-                    {"at": 2_147_483_648, "value": 1.0},
-                    {"at": "4", "value": 1.0}):
-            with self.subTest(bad=bad):
-                self.assertFalse(verify_mutation_point([expected.copy(), bad], expected))
-        self.assertTrue(verify_mutation_point(
-            [expected.copy(), {"at": 4, "value": 1.0}], expected))
-
-    def test_mutation_echo_rejects_invalid_unrelated_values_and_duplicates(self):
-        expected = {"at": 3, "value": 0.3}
-        for bad in ({"at": 4, "value": True},
-                    {"at": 4, "value": "1.0"},
-                    {"at": 4, "value": float("nan")},
-                    {"at": 4, "value": float("inf")},
-                    {"at": 4, "value": -1.0},
-                    {"at": 4, "value": 0.0}):
-            with self.subTest(bad=bad):
-                self.assertFalse(verify_mutation_point([expected.copy(), bad], expected))
-        self.assertFalse(verify_mutation_point(
-            [expected.copy(), {"at": 4, "value": 1.0}, {"at": 4, "value": 2.0}], expected))
-        self.assertTrue(verify_mutation_point(
-            [expected.copy(), {"at": 4, "value": 1.0}], expected))
-
+class FullCurveGuardTests(unittest.TestCase):
     def test_full_curve_rejects_malformed_unrelated_animations(self):
         report = {"success": True, "revision": "rev1", "animations": [
             {"prop": "Volume", "keyframes": [{"at": 0, "value": 1.0}]}]}

@@ -141,9 +141,9 @@ class DuckingConsistencyTests(unittest.IsolatedAsyncioTestCase):
         changed = copy.deepcopy(ITEMS)
         changed["items"][1]["frame"] = 50
         with patch.object(server, "ymm4_get", AsyncMock(side_effect=[
-                 ITEMS, KEYS, {"success": True, "isSaved": True}, changed])), \
+                 ITEMS, KEYS, {"success": True, "isSaved": True, "projectPath": "C:/Projects/episode.ymmp"}, changed])), \
              patch.object(server, "ymm4_post", AsyncMock(return_value={
-                 "success": True, "backup_path": "C:/backup.ymmp"})) as post:
+                 "success": True, "backup_path": "C:/backup.ymmp", "project_path": "C:/Projects/episode.ymmp"})) as post:
             result = await server.dispatch({"action": "duck_bgm", "bgm_item_id": "bgm:1", "dry_run": False})
         self.assertEqual(result["error_code"], "BGM_DUCKING_SNAPSHOT_CONFLICT")
         self.assertEqual(result["applied"], [])
@@ -152,14 +152,20 @@ class DuckingConsistencyTests(unittest.IsolatedAsyncioTestCase):
     async def test_readback_requires_exact_revision_and_key_set(self):
         points = [{"at": 0, "value": 100}, {"at": 15, "value": 100}, {"at": 20, "value": 30},
                   {"at": 30, "value": 30}, {"at": 40, "value": 100}]
-        base = {"success": True, "revision": "r5", "animations": [{"prop": "Volume", "keyframes": points}]}
+        keys = [{**point, "absolute_frame": point["at"]} for point in points]
+        receipts = [{"success": True, "revision": f"r{i + 1}", "volume_revision": str(i) * 64,
+                     "keyframes": keys[:i + 1],
+                     "item_id": "bgm:1", "prop": "Volume", "action": "set", "at": keys[i]["at"]}
+                    for i in range(1, len(keys))]
+        base = {"success": True, "revision": "r5", "item_id": "bgm:1", "timeline_id": ITEMS["timeline_id"],
+                "animations": [{"prop": "Volume", "keyframes": keys}]}
         variants = []
         stale = copy.deepcopy(base)
         stale["revision"] = "r6"
         variants.append(stale)
         for extra in ({"at": 21, "value": 100}, {"at": 20, "value": 30}):
             altered = copy.deepcopy(base)
-            altered["animations"][0]["keyframes"].append(extra)
+            altered["animations"][0]["keyframes"].append({**extra, "absolute_frame": extra["at"]})
             variants.append(altered)
         for bad in (True, float("nan")):
             altered = copy.deepcopy(base)
@@ -168,10 +174,10 @@ class DuckingConsistencyTests(unittest.IsolatedAsyncioTestCase):
         for readback in variants:
             with self.subTest(readback=readback), \
                  patch.object(server, "ymm4_get", AsyncMock(side_effect=[
-                     ITEMS, KEYS, {"success": True, "isSaved": True}, ITEMS, readback])), \
+                     ITEMS, KEYS, {"success": True, "isSaved": True, "projectPath": "C:/Projects/episode.ymmp"}, ITEMS, KEYS, readback])), \
                  patch.object(server, "ymm4_post", AsyncMock(side_effect=[
-                     {"success": True, "backup_path": "C:/backup.ymmp"}, *[
-                         {"success": True, "revision": f"r{i}"} for i in range(2, 6)]])):
+                     {"success": True, "backup_path": "C:/backup.ymmp", "project_path": "C:/Projects/episode.ymmp"},
+                     *receipts])):
                 result = await server.dispatch({"action": "duck_bgm", "bgm_item_id": "bgm:1", "dry_run": False})
                 self.assertEqual(result["error_code"], "BGM_DUCKING_VERIFY_FAILED")
                 self.assertEqual(result["backup_path"], "C:/backup.ymmp")

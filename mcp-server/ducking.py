@@ -1,6 +1,7 @@
 """Plan bounded Volume keyframes around the current voice spans."""
 
 import math
+import struct
 import unicodedata
 
 from editing import finite_number, integer
@@ -23,6 +24,17 @@ def _finite_input(value, name):
         raise ValueError(f"{name} must be a finite number") from exc
 
 
+def item_span(item, label):
+    """Read the half-open span and validate any host-reported end frame."""
+    start = integer(item.get("frame"), f"{label}.frame")
+    length = integer(item.get("length"), f"{label}.length", 1)
+    end = integer(start + length, f"{label}.end")
+    for field in ("endFrame", "end_frame"):
+        if field in item and integer(item[field], f"{label}.{field}") != end:
+            raise ValueError(f"{label}.{field} must equal frame + length")
+    return start, end
+
+
 def plan(bgm: dict, voices: list[dict], base_volume: float, *, ratio: float = .3,
          attack_frames: int = 5, release_frames: int = 10) -> list[dict]:
     if not isinstance(bgm, dict):
@@ -35,18 +47,15 @@ def plan(bgm: dict, voices: list[dict], base_volume: float, *, ratio: float = .3
     base_volume = _finite_input(base_volume, "base_volume")
     if base_volume <= 0:
         raise ValueError("base_volume must be positive")
-    start = integer(bgm.get("frame"), "bgm.frame")
-    length = integer(bgm.get("length"), "bgm.length", 1)
-    end = integer(start + length, "bgm.end")
+    start, end = item_span(bgm, "bgm")
+    length = end - start
     if not isinstance(voices, list) or len(voices) > 500:
         raise ValueError("at most 500 voice items are supported")
     spans = []
     for index, voice in enumerate(voices):
         if not isinstance(voice, dict):
             raise ValueError(f"voices[{index}] must be an object")
-        frame = integer(voice.get("frame"), "voice.frame")
-        duration = integer(voice.get("length"), "voice.length", 1)
-        tail = integer(frame + duration, "voice.end")
+        frame, tail = item_span(voice, "voice")
         if frame < end and tail > start:
             spans.append((max(frame, start), min(tail, end)))
     merged = []
@@ -83,52 +92,24 @@ def plan(bgm: dict, voices: list[dict], base_volume: float, *, ratio: float = .3
     return [{"at": at, "value": value} for at, value in sorted(points.items())]
 
 
-def verify_mutation_point(keyframes: list, point: dict) -> bool:
-    """Check a host mutation echo before allowing the next write."""
-    if (not isinstance(keyframes, list) or len(keyframes) > 2001 or
-            not isinstance(point, dict) or type(point.get("at")) is not int or not 0 <= point["at"] <= 2_147_483_647 or
-            isinstance(point.get("value"), bool) or
-            not isinstance(point.get("value"), (int, float))):
-        return False
-    # An incomplete or malformed host snapshot cannot prove a successful write.
-    if any(not isinstance(key, dict) or type(key.get("at")) is not int or
-           not 0 <= key["at"] <= 2_147_483_647 for key in keyframes):
-        return False
-    # A snapshot with duplicate frames or malformed unrelated values is not a
-    # trustworthy read-back of the host curve, even when the target matches.
-    seen_frames = set()
-    for key in keyframes:
-        at = key["at"]
-        value = key.get("value")
-        if at in seen_frames or isinstance(value, bool) or not isinstance(value, (int, float)):
-            return False
-        try:
-            if finite_number(value, "keyframe.value") <= 0:
-                return False
-        except (ValueError, OverflowError):
-            return False
-        seen_frames.add(at)
-    matches = [key for key in keyframes if key["at"] == point["at"]]
-    # Host echoes must preserve JSON number types; numeric strings are not proof
-    # that the requested keyframe was actually stored as a numeric value.
-    if len(matches) == 1 and (isinstance(matches[0].get("value"), bool) or
-                              not isinstance(matches[0].get("value"), (int, float))):
-        return False
-    if len(matches) != 1:
-        return False
+def _volume_matches(observed: float, requested: float) -> bool:
+    if math.isclose(observed, requested, rel_tol=1e-9, abs_tol=0.0):
+        return True
+    # A YMM4 animation may store System.Single, which the plugin reads as a
+    # round-trippable decimal. Accept the same Single value without widening
+    # the tolerance enough to accept a neighboring Single value.
     try:
-        actual = finite_number(matches[0].get("value"), "keyframe.value")
-        expected = finite_number(point["value"], "keyframe.value")
-    except (ValueError, OverflowError, KeyError):
+        encoded = struct.pack("!f", requested)
+        return encoded != b"\x00\x00\x00\x00" and struct.pack("!f", observed) == encoded
+    except OverflowError:
         return False
-    return actual > 0 and expected > 0 and math.isclose(
-        actual, expected, rel_tol=1e-9, abs_tol=0.0)
 
 
 def verify_keyframes(report: dict, revision: str, points: list[dict], base_volume: float,
                      *, expected_item_id: str | None = None,
-                     expected_start_frame: int | None = None) -> bool:
-    """Verify the complete curve and, when provided, the host item identity."""
+                     expected_start_frame: int | None = None,
+                     expected_timeline_id: str | None = None) -> bool:
+    """Verify the complete curve and any supplied item and timeline identities."""
     if (expected_item_id is not None and
             (not valid_identifier(expected_item_id) or
              not isinstance(report, dict) or report.get("item_id") != expected_item_id)):
@@ -139,6 +120,8 @@ def verify_keyframes(report: dict, revision: str, points: list[dict], base_volum
     if (not valid_identifier(revision, max_length=256) or
             not isinstance(report, dict) or report.get("success") is not True or
             "error" in report or "error_code" in report or
+            report.get("outcome_unknown", False) is not False or
+            (expected_timeline_id is not None and report.get("timeline_id") != expected_timeline_id) or
             report.get("revision") != revision or not isinstance(report.get("animations"), list) or
             len(report["animations"]) > 256):
         return False
@@ -245,8 +228,10 @@ def verify_keyframes(report: dict, revision: str, points: list[dict], base_volum
             value = finite_number(key["value"], "keyframe.value")
         except (ValueError, OverflowError):
             return False
-        if (at in seen or at not in expected or value <= 0 or
-                not math.isclose(value, expected[at], rel_tol=1e-9, abs_tol=0.0)):
+        if at in seen or at not in expected or value <= 0:
+            return False
+        requested = expected[at]
+        if (requested < base_volume <= value or not _volume_matches(value, requested)):
             return False
         if "absolute_frame" in key:
             absolute_frame_count += 1
