@@ -472,6 +472,29 @@ class RealFfmpegExportQaTests(unittest.TestCase):
         self.assertEqual([issue["duration_seconds"] for issue in strict["issues"]
                           if issue["code"] == "EXPORT_FREEZE_DURATION_EXCEEDED"], [3.0, 3.0])
 
+    def test_fractional_frame_grid_does_not_extend_blackout_when_merging_scans(self):
+        video = Path(self.directory.name) / "ntsc-blackout.mp4"
+        subprocess.run([
+            "ffmpeg", "-hide_banner", "-loglevel", "error", "-nostdin", "-y",
+            "-f", "lavfi", "-i", "color=c=white:s=64x64:r=30000/1001",
+            "-vf", "drawbox=c=black:t=fill:enable='between(n,450,479)'", "-frames:v", "903",
+            "-c:v", "mpeg4", "-q:v", "5", "-video_track_timescale", "30000", str(video),
+        ], check=True, capture_output=True, timeout=30)
+
+        # The 30-frame blackout lasts exactly 1.001 seconds. The fractional
+        # middle sample seek must agree with the full pass on both boundaries.
+        options = dict(require_audio=False, sample_seconds=10, max_black_seconds=1.001,
+                       full_decode=True, full_signal_scan=True)
+        report = qa.inspect(str(video), **options)
+        self.assertTrue(report["passed"], report)
+        self.assertEqual(report["signal_scope"], "full")
+        self.assertEqual([(event["video_start_seconds"], event["video_end_seconds"])
+                          for event in report["black_frames"]], [(15.015, 16.016)])
+
+        strict = qa.inspect(str(video), **{**options, "max_black_seconds": 1})
+        self.assertFalse(strict["passed"], strict)
+        self.assertIn("EXPORT_BLACK_DURATION_EXCEEDED", {issue["code"] for issue in strict["issues"]})
+
     def test_fractional_frame_grid_keeps_freezes_separated_at_the_cut(self):
         video = Path(self.directory.name) / "ntsc-adjacent-still-scenes.mp4"
         subprocess.run([

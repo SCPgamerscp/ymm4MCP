@@ -1763,6 +1763,13 @@ def inspect(path, *, require_audio=True, sample_seconds=8, full_decode=False,
                                        "severity": "warning", **peak_event})
             # Black/silent stretches can be intentional (e.g. a fade). Report
             # them as warnings, not as proof of an invalid export.
+            # Both video filters report timestamps from the seek rounded to
+            # the stream time base. Use the same origin before merging with
+            # full-scan intervals to avoid inventing extra signal duration.
+            signal_offset = (_sample_seek_offset(seek_seconds, container_start, stream.get("time_base"))
+                             if kind == "video" else start)
+            filter_window_end = start + signal_window_length - signal_offset
+            filter_window_start = start + signal_active_start - signal_offset
             start_name, end_name = (("black_start", "black_end") if kind == "video"
                                     else ("silence_start", "silence_end"))
             if _invalid_signal_labels(decoded.stderr or "", start_name, end_name):
@@ -1772,7 +1779,7 @@ def inspect(path, *, require_audio=True, sample_seconds=8, full_decode=False,
                     "stream_ordinal": ordinal,
                     "sample_start_seconds": round(start, 6)})
             if _invalid_signal_timestamps(decoded.stderr or "", start_name, end_name,
-                                          signal_window_length):
+                                          filter_window_end):
                 issues.append({
                     "code": "EXPORT_SAMPLE_SIGNAL_TIMESTAMP_INVALID",
                     "severity": "error", "stream_type": kind,
@@ -1798,18 +1805,18 @@ def inspect(path, *, require_audio=True, sample_seconds=8, full_decode=False,
                     "stream_ordinal": ordinal,
                     "sample_start_seconds": round(start, 6)})
             for signal_start, signal_end in _signal_ranges(
-                    decoded.stderr or "", start_name, end_name, signal_window_length,
+                    decoded.stderr or "", start_name, end_name, filter_window_end,
                     black_tail_start=getattr(decoded, "black_tail_start", None),
                     black_tail_minimum=sample_black_tail_minimum):
-                signal_start = max(signal_start, signal_active_start)
+                signal_start = max(signal_start, filter_window_start)
                 if signal_start >= signal_end:
                     continue
                 event = {"sample_start_seconds": round(start, 6),
                          "stream_ordinal": ordinal,
                          "filter_start_seconds": round(signal_start, 3),
                          "filter_end_seconds": round(signal_end, 3),
-                          "video_start_seconds": round(start + signal_start, 6),
-                          "video_end_seconds": round(start + signal_end, 6),
+                         "video_start_seconds": round(signal_offset + signal_start, 6),
+                         "video_end_seconds": round(signal_offset + signal_end, 6),
                          "duration_seconds": round(signal_end - signal_start, 6)}
                 if kind == "video":
                     if not record_signal("video", event, "EXPORT_SAMPLE_BLACK_FRAMES",
@@ -1822,10 +1829,6 @@ def inspect(path, *, require_audio=True, sample_seconds=8, full_decode=False,
                         return failure("EXPORT_SIGNAL_LIMIT",
                                        "無音検出イベント数が上限を超えました")
             if kind == "video":
-                freeze_offset = _sample_seek_offset(
-                    seek_seconds, container_start, stream.get("time_base"))
-                freeze_window_end = start + signal_window_length - freeze_offset
-                freeze_window_start = start + signal_active_start - freeze_offset
                 if _invalid_signal_labels(
                         decoded.stderr or "", "freeze_start", "freeze_end"):
                     issues.append({
@@ -1835,7 +1838,7 @@ def inspect(path, *, require_audio=True, sample_seconds=8, full_decode=False,
                         "sample_start_seconds": round(start, 6)})
                 if _invalid_signal_timestamps(
                         decoded.stderr or "", "freeze_start", "freeze_end",
-                        freeze_window_end):
+                        filter_window_end):
                     issues.append({
                         "code": "EXPORT_SAMPLE_SIGNAL_TIMESTAMP_INVALID",
                         "severity": "error", "stream_type": kind,
@@ -1864,16 +1867,16 @@ def inspect(path, *, require_audio=True, sample_seconds=8, full_decode=False,
                         "sample_start_seconds": round(start, 6)})
                 for freeze_start, freeze_end in _signal_ranges(
                         decoded.stderr or "", "freeze_start", "freeze_end",
-                        freeze_window_end):
-                    freeze_start = max(freeze_start, freeze_window_start)
+                        filter_window_end):
+                    freeze_start = max(freeze_start, filter_window_start)
                     if freeze_start >= freeze_end:
                         continue
                     event = {"sample_start_seconds": round(start, 6),
                              "stream_ordinal": ordinal,
                              "filter_start_seconds": round(freeze_start, 3),
                              "filter_end_seconds": round(freeze_end, 3),
-                             "video_start_seconds": round(freeze_offset + freeze_start, 6),
-                             "video_end_seconds": round(freeze_offset + freeze_end, 6),
+                             "video_start_seconds": round(signal_offset + freeze_start, 6),
+                             "video_end_seconds": round(signal_offset + freeze_end, 6),
                              "duration_seconds": round(freeze_end - freeze_start, 6)}
                     if not record_signal("freeze", event, "EXPORT_SAMPLE_FROZEN_FRAMES",
                                          frozen_frames):
