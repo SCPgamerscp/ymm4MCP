@@ -37,7 +37,8 @@ static byte[] Wave(short[] samples, int channels = 2, int rate = 8000)
     return bytes;
 }
 
-static byte[] FloatWave(float[] samples, bool extensible = false, int channels = 2, int rate = 8000)
+static byte[] FloatWave(float[] samples, bool extensible = false, int channels = 2, int rate = 8000,
+    uint speakerMask = 0)
 {
     int fmtSize = extensible ? 40 : 16;
     int offset = 20 + fmtSize;
@@ -56,6 +57,7 @@ static byte[] FloatWave(float[] samples, bool extensible = false, int channels =
     {
         BinaryPrimitives.WriteUInt16LittleEndian(bytes.AsSpan(36, 2), 22);
         BinaryPrimitives.WriteUInt16LittleEndian(bytes.AsSpan(38, 2), 32);
+        BinaryPrimitives.WriteUInt32LittleEndian(bytes.AsSpan(40, 4), speakerMask);
         new Guid("00000003-0000-0010-8000-00aa00389b71").TryWriteBytes(bytes.AsSpan(44, 16));
     }
     Encoding.ASCII.GetBytes("data").CopyTo(bytes, offset);
@@ -204,10 +206,36 @@ try
     var phaseQa = WavAudioInspector.Inspect(path);
     Check(phaseQa.Passed && phaseQa.Issues.Any(i => i.Code == "CHANNEL_PHASE_INVERSION"),
         "opposite-phase stereo should be flagged as a warning");
+    var oppositeWithImbalance = new float[] { 0.5f, -0.0625f, -0.5f, 0.0625f };
+    foreach (uint mask in new uint[] { 0, 0x3, 0xC })
+    {
+        File.WriteAllBytes(path, FloatWave(oppositeWithImbalance, extensible: true, speakerMask: mask));
+        var layoutQa = WavAudioInspector.Inspect(path);
+        Check(layoutQa.Passed && layoutQa.ChannelLevels.Length == 2 &&
+            layoutQa.ChannelLevels[0].Peak == 0.5 && layoutQa.ChannelLevels[1].Peak == 0.0625,
+            "all supported channel layouts must retain per-channel measurements");
+        Check(layoutQa.Issues.Any(i => i.Code == "CHANNEL_IMBALANCE") == (mask != 0xC) &&
+            layoutQa.Issues.Any(i => i.Code == "CHANNEL_PHASE_INVERSION") == (mask != 0xC),
+            "front-center and LFE must not be reported as an imbalanced or inverted stereo pair");
+    }
     Array.Fill(inverted, (short)12000);
     File.WriteAllBytes(path, Wave(inverted));
     Check(WavAudioInspector.Inspect(path).Issues.Any(i => i.Code == "DC_OFFSET"),
         "large DC offset should be flagged");
+
+    const int silenceRate = 48000;
+    const int silenceFrames = 6720;
+    const double silenceThreshold = 0.14;
+    var boundarySilence = new short[silenceFrames + 1];
+    boundarySilence[^1] = 4096;
+    File.WriteAllBytes(path, Wave(boundarySilence, channels: 1, rate: silenceRate));
+    var exactSilence = WavAudioInspector.Inspect(path, silenceThreshold);
+    Check(exactSilence.Success && !exactSilence.Passed && exactSilence.Issues.Any(i =>
+        i.Code == "LONG_SILENCE" && i.StartSeconds == 0 && i.EndSeconds == silenceThreshold),
+        "exactly 140 ms of PCM silence at 48 kHz must reach the inclusive threshold");
+    Check(WavAudioInspector.Inspect(path, Math.BitIncrement(silenceThreshold)).Passed,
+        "silence shorter than the configured threshold must pass");
+
     File.WriteAllBytes(path, Wave(clean)[..20]);
     Check(WavAudioInspector.Inspect(path).ErrorCode == "AUDIO_FILE_INVALID", "truncated WAV accepted");
     var unsupported = Wave(clean);

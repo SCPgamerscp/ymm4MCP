@@ -18,6 +18,7 @@ namespace YMM4McpPlugin
     {
         private const double MinContinuousClipSeconds = 0.005;
         private const double NearFullScale = 32760.0 / 32768;
+        private const uint FrontLeftAndRight = 0x3;
 
         public static AudioQaReport Inspect(string path, double minSilenceSeconds = 2)
         {
@@ -35,7 +36,7 @@ namespace YMM4McpPlugin
                 long end = 8L + U32(riff, 4);
                 if (end > file.Length || end < 44) return Fail("AUDIO_FILE_INVALID", "WAV のサイズが不正です");
                 int rate = 0, channels = 0, align = 0, bits = 0, validBits = 0, format = 0;
-                uint byteRate = 0;
+                uint byteRate = 0, channelMask = 0;
                 bool fmtSeen = false;
                 long dataStart = -1, dataSize = 0;
                 int chunks = 0;
@@ -69,6 +70,7 @@ namespace YMM4McpPlugin
                         if (format == 0xfffe)
                         {
                             int precision = U16(fmt, 18);
+                            channelMask = U32(fmt, 20);
                             if (precision > 0 && precision <= bits)
                             {
                                 var subtype = new Guid(fmt.AsSpan(24, 16));
@@ -108,8 +110,10 @@ namespace YMM4McpPlugin
                 if (dataStart < 0 || dataSize == 0 || dataSize % align != 0)
                     return Fail("AUDIO_FILE_INVALID", "PCM データが不完全です");
 
+                // WAVs without speaker positions keep the conventional stereo interpretation.
+                bool hasStereoPair = channels == 2 &&
+                    (channelMask == 0 || (channelMask & FrontLeftAndRight) == FrontLeftAndRight);
                 long frames = dataSize / align;
-                long minSilenceFrames = (long)Math.Ceiling(minSilenceSeconds * rate);
                 long minClipFrames = (long)Math.Ceiling(MinContinuousClipSeconds * rate);
                 // WAVE_FORMAT_EXTENSIBLE stores valid PCM bits at the high end
                 // of each sample container. Padding must not affect measurements.
@@ -187,18 +191,18 @@ namespace YMM4McpPlugin
                             sumSquares[ch] += normalized * normalized;
                             sumSamples[ch] += normalized;
                             if (ch == 0) firstChannel = normalized;
-                            else crossSamples += firstChannel * normalized;
+                            else if (hasStereoPair) crossSamples += firstChannel * normalized;
                         }
                         if (silent && silentStart < 0) silentStart = frame;
                         if (!silent && silentStart >= 0)
                         {
-                            AddSilence(issues, silentStart, frame, minSilenceFrames, rate);
+                            AddSilence(issues, silentStart, frame, minSilenceSeconds, rate);
                             silentStart = -1;
                         }
                     }
                     current += count;
                 }
-                if (silentStart >= 0) AddSilence(issues, silentStart, frames, minSilenceFrames, rate);
+                if (silentStart >= 0) AddSilence(issues, silentStart, frames, minSilenceSeconds, rate);
                 // A completely silent short clip must not pass merely because it
                 // is shorter than the configured minimum silence interval.
                 if (peak <= 104.0 / 32768 && !issues.Any(i => i.Code == "LONG_SILENCE"))
@@ -229,10 +233,10 @@ namespace YMM4McpPlugin
                     if (Math.Abs(means[ch]) > 0.1 && Math.Abs(means[ch]) > rmsByChannel[ch] * 0.5)
                         issues.Add(new("DC_OFFSET", "warning", null, null,
                             $"チャンネル {ch + 1} の直流成分が大きい可能性があります"));
-                if (channels == 2 && rmsByChannel.Max() > 0.01 &&
+                if (hasStereoPair && rmsByChannel.Max() > 0.01 &&
                     rmsByChannel.Min() * 4 < rmsByChannel.Max())
                     issues.Add(new("CHANNEL_IMBALANCE", "warning", null, null, "左右チャンネルの RMS に大きな差があります"));
-                if (channels == 2)
+                if (hasStereoPair)
                 {
                     double varianceLeft = sumSquares[0] / frames - means[0] * means[0];
                     double varianceRight = sumSquares[1] / frames - means[1] * means[1];
@@ -254,9 +258,11 @@ namespace YMM4McpPlugin
             }
         }
 
-        private static void AddSilence(List<AudioQaIssue> issues, long start, long end, long minimum, int rate)
+        private static void AddSilence(List<AudioQaIssue> issues, long start, long end, double minimumSeconds, int rate)
         {
-            if (end - start >= minimum && issues.Count < 100)
+            // Multiplying the limit by the sample rate and rounding up can
+            // move an exact boundary to the next frame (e.g. 0.14 at 48 kHz).
+            if (issues.Count < 100 && (double)(end - start) / rate >= minimumSeconds)
                 issues.Add(new("LONG_SILENCE", "error", (double)start / rate, (double)end / rate,
                     "指定秒数以上の無音があります"));
         }
