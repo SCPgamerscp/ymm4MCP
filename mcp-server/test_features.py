@@ -205,7 +205,7 @@ class PlanningTests(unittest.TestCase):
         self.assertEqual(mismatch["item_ids"], ["voice:1", "caption:wrong"])
         self.assertEqual(mismatch["actual_texts"], ["別の字幕"])
         self.assertEqual(result["issues"][1]["frame_range"], [50, 100])
-        self.assertEqual(result["summary"], {"errors": 2, "warnings": 1})
+        self.assertEqual(result["summary"], {"errors": 3, "warnings": 0})
         self.assertFalse(result["passed"])
         self.assertTrue(editing.validate_timeline(items, include_gaps=False)["passed"])
 
@@ -273,9 +273,10 @@ class FeatureTests(unittest.IsolatedAsyncioTestCase):
         lines = [{"character": "A", "text": "one"}, {"character": "A", "text": "two"}]
         added = [{"success": True, "item_id": "native:one", "revision": "r1", "frame": 10, "layer": 0, "length": 95},
                  {"success": True, "item_id": "native:two", "revision": "r2", "frame": 110, "layer": 0, "length": 10}]
-        snapshot = {"items": [{k: v for k, v in result.items() if k != "success"} for result in added]}
+        snapshot = {"items": [{**receipt, "type": "VoiceItem", "text": line["text"]}
+                              for receipt, line in zip(added, lines, strict=True)]}
         with patch.object(server, "ymm4_get", AsyncMock(side_effect=[
-            {"characters": [{"name": "A"}]}, snapshot,
+            {"characters": [{"name": "A"}]}, {"items": []}, snapshot,
         ])) as get, patch.object(server, "ymm4_post", AsyncMock(side_effect=added)) as post:
             result = await server.add_script({"start_frame": 10, "gap": 5, "lines": lines})
             self.assertEqual(post.await_args_list[1].args[1]["frame"], 110)
@@ -293,11 +294,11 @@ class FeatureTests(unittest.IsolatedAsyncioTestCase):
                  "frame": 0, "layer": 0, "length": 30}
         cases = [
             ({"items": []}, "ITEM_NOT_UNIQUE"),
-            ({"items": [{**added, "length": 40}]}, "STATE_MISMATCH"),
+            ({"items": [{**added, "length": 40, "type": "VoiceItem", "text": "one"}]}, "STATE_MISMATCH"),
         ]
         for snapshot, reason in cases:
             with self.subTest(reason=reason), patch.object(server, "ymm4_get", AsyncMock(side_effect=[
-                {"characters": [{"name": "A"}]}, snapshot,
+                {"characters": [{"name": "A"}]}, {"items": []}, snapshot,
             ])), patch.object(server, "ymm4_post", AsyncMock(return_value=added)) as post:
                 result = await server.add_script({"lines": [{"character": "A", "text": "one"}]})
                 self.assertEqual(result["error_code"], "SCRIPT_VERIFY_FAILED")
@@ -310,7 +311,9 @@ class FeatureTests(unittest.IsolatedAsyncioTestCase):
                          {"item_id": "id", "revision": "r", "frame": 0, "layer": 2, "length": 30},
                          {"frame": 0, "layer": 0, "length": 30}):
             with self.subTest(response=response), \
-                 patch.object(server, "ymm4_get", AsyncMock(return_value={"characters": [{"name": "A"}]})), \
+                 patch.object(server, "ymm4_get", AsyncMock(side_effect=[
+                     {"characters": [{"name": "A"}]}, {"items": []},
+                 ])), \
                  patch.object(server, "ymm4_post", AsyncMock(return_value={"success": True, **response})) as post:
                 result = await server.add_script({"lines": [{"character": "A", "text": "one"}] * 2})
             self.assertEqual(result["error_code"], "VOICE_PLACEMENT_UNVERIFIED")
@@ -324,10 +327,11 @@ class FeatureTests(unittest.IsolatedAsyncioTestCase):
                 {"characters": [{"name": "A"}]},
                 {"items": [{"frame": 10, "layer": 0, "length": 40},
                            {"frame": 100, "layer": 2, "length": 40}]},
-                {"items": [added]}])), \
+                {"items": [{**added, "type": "VoiceItem", "text": "one"}]}])), \
              patch.object(server, "ymm4_post", AsyncMock(return_value=added)) as post:
             result = await server.add_script({"lines": [{"character": "A", "text": "one"}],
                                               "append_after_existing": True, "gap": 5})
+        self.assertTrue(result["verified"])
         self.assertEqual(result["start_frame_used"], 55)
         self.assertEqual(post.await_args.args[1]["frame"], 55)
 
@@ -364,22 +368,39 @@ class FeatureTests(unittest.IsolatedAsyncioTestCase):
         post.assert_not_awaited()
 
     async def test_script_verification_unavailable_does_not_retry_voice(self):
-        with patch.object(server, "ymm4_get", AsyncMock(side_effect=[
-            {"characters": [{"name": "A"}]}, httpx.ReadTimeout(""),
-        ])), patch.object(server, "ymm4_post", AsyncMock(return_value={
-            "success": True, "item_id": "native:one", "revision": "r1",
-            "frame": 0, "layer": 0, "length": 30,
-        })) as post:
-            result = await server.add_script({"lines": [{"character": "A", "text": "one"}]})
-            self.assertEqual(result["error_code"], "SCRIPT_VERIFY_FAILED")
-            self.assertTrue(result["outcome_unknown"])
-            post.assert_awaited_once()
+        added = {"success": True, "item_id": "native:one", "revision": "r1",
+                 "frame": 0, "layer": 0, "length": 30}
+        responses = [
+            httpx.ReadTimeout(""),
+            json.JSONDecodeError("invalid inventory", "{", 1),
+            UnicodeDecodeError("utf-8", b"\xff", 0, 1, "invalid byte"),
+            {"success": True, "count": 2, "items": [added]},
+            {"success": True, "count": True, "items": [added]},
+            {"success": None, "count": 1, "items": [added]},
+            {"success": True, "error_code": "ITEMS_UNAVAILABLE", "items": [added]},
+        ]
+        for response in responses:
+            with self.subTest(response=response), patch.object(server, "ymm4_get", AsyncMock(side_effect=[
+                {"characters": [{"name": "A"}]}, {"items": []}, response,
+            ])), patch.object(server, "ymm4_post", AsyncMock(return_value=added)) as post:
+                result = await server.add_script({"lines": [{"character": "A", "text": "one"}]})
+                self.assertEqual(result["error_code"], "SCRIPT_VERIFY_FAILED")
+                self.assertTrue(result["outcome_unknown"])
+                self.assertEqual(result["added"], 1)
+                post.assert_awaited_once()
 
     async def test_partial_failure_and_unknown_length_stop(self):
         for failure in ({"success": False, "error": "failed"}, {"success": True, "frame": 10, "length": -1}, httpx.ReadTimeout("")):
-            with self.subTest(failure=failure), patch.object(server, "ymm4_get", AsyncMock(return_value={"characters": [{"name": "A"}]})), patch.object(server, "ymm4_post", AsyncMock(side_effect=[
-                {"success": True, "item_id": "native:first", "revision": "r1", "frame": 0, "layer": 0, "length": 10}, failure,
-            ])) as post:
+            with (
+                self.subTest(failure=failure),
+                patch.object(server, "ymm4_get", AsyncMock(side_effect=[
+                    {"characters": [{"name": "A"}]}, {"items": []},
+                ])),
+                patch.object(server, "ymm4_post", AsyncMock(side_effect=[
+                    {"success": True, "item_id": "native:first", "revision": "r1", "frame": 0, "layer": 0, "length": 10},
+                    failure,
+                ])) as post,
+            ):
                 result = await server.add_script({"lines": [{"character": "A", "text": "x"}] * 3})
                 self.assertFalse(result["success"])
                 self.assertEqual(result["failed_line"], 1)
@@ -596,6 +617,48 @@ class FeatureTests(unittest.IsolatedAsyncioTestCase):
             self.assertTrue((await server.dispatch({"action": "validate", "subtitle_layers": [9]}))["passed"])
             result = await server.dispatch({"action": "validate", "subtitle_layers": [8]})
             self.assertEqual(result["issues"][0]["code"], "SUBTITLE_MISSING")
+
+    async def test_qa_gate_requires_readable_speech_when_subtitle_check_is_requested(self):
+        voice = {"item_id": "voice:1", "type": "VoiceItem", "frame": 6, "layer": 7, "length": 30}
+        caption = {"item_id": "caption:1", "type": "TextItem", "text": "はい",
+                   "frame": 6, "layer": 9, "length": 30}
+        for unreadable in ({}, {"text": None}, {"text": " \n "}, {"text": 42}):
+            with self.subTest(unreadable=unreadable), patch.object(
+                server, "ymm4_get", AsyncMock(return_value={"items": [{**voice, **unreadable}, caption]}),
+            ):
+                result = await server.dispatch({"action": "qa_gate", "subtitle_layers": [9]})
+                self.assertFalse(result["qa"]["passed"])
+                self.assertEqual(result["decision"], "repair")
+                issue, = result["qa"]["issues"]
+                self.assertEqual(issue["code"], "SUBTITLE_CHECK_SKIPPED")
+                self.assertEqual(issue["severity"], "error")
+                self.assertEqual(issue["item_ids"], ["voice:1"])
+                self.assertEqual(issue["frame_range"], [6, 36])
+                self.assertNotIn("suggested_fix", issue)
+                optional = await server.dispatch({"action": "qa_gate"})
+                if unreadable.get("text") == 42:
+                    self.assertFalse(optional["passed"])
+                    self.assertEqual(optional["error_code"], "QA_SNAPSHOT_VERIFY_UNKNOWN")
+                else:
+                    self.assertEqual(optional["decision"], "pass")
+
+    async def test_structural_qa_checks_reported_end_frame(self):
+        item = {"item_id": "native:a", "frame": 2, "layer": 0, "length": 8}
+        for metadata, passed in (({}, True), ({"endFrame": 10}, True),
+                                 ({"endFrame": 11}, False), ({"endFrame": 10.0}, False),
+                                 ({"endFrame": None}, False)):
+            with self.subTest(metadata=metadata), patch.object(
+                server, "ymm4_get", AsyncMock(return_value={"items": [{**item, **metadata}]}),
+            ):
+                validation = await server.dispatch({"action": "validate"})
+                result = await server.dispatch({"action": "qa_gate"})
+                self.assertEqual(validation["passed"], passed)
+                self.assertEqual(result["decision"], "pass" if passed else "repair")
+                if not passed:
+                    issue, = result["qa"]["issues"]
+                    self.assertEqual(issue["code"], "INVALID_ITEM")
+                    self.assertEqual(issue["item_ids"], ["native:a"])
+                    self.assertIn("endFrame", issue["message"])
 
     async def test_skills_are_allowlisted_and_roles_consistent(self):
         for name in mcp_skills.SKILLS:

@@ -37,6 +37,7 @@ from ripple_planning import plan_ripple_delete
 from ripple_verification import verify_ripple_result
 from ripple_evidence import RippleEvidenceStore, project_identity
 from jobs import job_id_ok, is_absolute_media_path, validate_export_request, validate_project_path
+import editing
 import editplan
 import ducking
 import scenes
@@ -478,6 +479,29 @@ def require_edit_target(args: dict, *, item_id_allowed: bool = True, partial: bo
         raise ValueError("frame and layer are required when item_id is not specified")
 
 
+async def _seek_visual_qa_frame(frame: int, timeline_id: str | None) -> dict | None:
+    payload = {"frame": frame, "verify_frame": True}
+    if timeline_id is not None:
+        payload["expected_preview_timeline_id"] = timeline_id
+    try:
+        capture = await ymm4_post("/preview/seek", payload, timeout=PREVIEW_OVERHEAD_SECONDS)
+        if not editing.qa_result_confirmed(capture):
+            return None
+        if timeline_id is not None and (capture.get("preview_timeline_id") != timeline_id
+                                        or "currentFrame" not in capture):
+            return None
+        position = capture
+        if "currentFrame" not in capture:
+            # Older plugins return the image without a frame acknowledgement.
+            position = await ymm4_get("/preview/position")
+        if (editing.qa_result_confirmed(position) and
+                type(position.get("currentFrame")) is int and position["currentFrame"] == frame):
+            return capture
+    except (httpx.HTTPError, ValueError):
+        return None
+    return None
+
+
 async def run_visual_qa(args: dict) -> dict:
     scene_id = args.get("scene_id")
     if scene_id is not None:
@@ -507,11 +531,18 @@ async def run_visual_qa(args: dict) -> dict:
     frames = list(range(start, end + 1, step))
     if frames[-1] != end:
         frames.append(end)
-    position = await ymm4_get("/preview/position")
-    if position.get("success") is False or "error" in position:
+    try:
+        position = await ymm4_get("/preview/position")
+    except (httpx.HTTPError, ValueError) as exc:
+        return {"success": False, "passed": False, "error": "プレビュー位置を取得できません", "details": str(exc)}
+    if not editing.qa_result_confirmed(position):
         return {"success": False, "passed": False, "error": "プレビュー位置を取得できません", "details": position}
     original = position.get("currentFrame")
     total = position.get("totalFrames")
+    timeline_id = position.get("preview_timeline_id")
+    if ("preview_timeline_id" in position and
+            (not isinstance(timeline_id, str) or re.fullmatch(r"[0-9a-f]{32}", timeline_id) is None)):
+        return {"success": False, "passed": False, "error": "プレビューのタイムラインを確認できません"}
     if not isinstance(original, int) or isinstance(original, bool) or original < 0:
         return {"success": False, "passed": False, "error": "元のプレビュー位置が不明です"}
     if isinstance(total, int) and not isinstance(total, bool) and total > 0 and end >= total:
@@ -521,9 +552,9 @@ async def run_visual_qa(args: dict) -> dict:
     restoration = None
     try:
         for frame in frames:
-            data = await ymm4_post("/preview/seek", {"frame": frame}, timeout=PREVIEW_OVERHEAD_SECONDS)
-            if data.get("success") is False or "error" in data:
-                failure = f"frame {frame}: プレビューを取得できません"
+            data = await _seek_visual_qa_frame(frame, timeline_id)
+            if data is None:
+                failure = f"frame {frame}: 指定位置のプレビューを確認できません"
                 break
             try:
                 samples.append((frame, visual_qa.thumbnail(data.get("image"))))
@@ -532,8 +563,7 @@ async def run_visual_qa(args: dict) -> dict:
                 break
     finally:
         try:
-            restored = await ymm4_post("/preview/seek", {"frame": original}, timeout=PREVIEW_OVERHEAD_SECONDS)
-            restoration = restored.get("success") is not False and "error" not in restored
+            restoration = await _seek_visual_qa_frame(original, timeline_id) is not None
         except Exception:
             restoration = False
     if failure or not restoration:
@@ -1527,13 +1557,42 @@ async def dispatch(args: dict) -> Any:
 
         case "validate" | "qa_gate":
             snapshot = await ymm4_get("/items")
-            if snapshot.get("success") is False or "error" in snapshot:
-                return snapshot
+            inventory_error = quality_guard.timeline_inventory_error(snapshot)
+            if inventory_error is not None:
+                if isinstance(snapshot, dict) and snapshot.get("success") is False:
+                    return {**snapshot, "passed": False}
+                return {**inventory_error, "passed": False}
+            if snapshot.get("outcome_unknown", False) is not False:
+                return {"success": False, "passed": False,
+                        "error_code": "ITEMS_UNAVAILABLE", "details": snapshot}
+            timeline_id = snapshot.get("timeline_id")
+            if "timeline_id" in snapshot and not editing.valid_live_timeline_id(timeline_id):
+                return {"success": False, "passed": False,
+                        "error_code": "QA_TIMELINE_ID_UNAVAILABLE" if action == "qa_gate"
+                                      else "TIMELINE_ID_UNAVAILABLE",
+                        "error": "検査対象のタイムラインを確認できません"}
             qa = validate_timeline(snapshot.get("items"), args.get("expected"), args.get("duration"),
                                    args.get("include_gaps", True), args.get("subtitle_layers"),
                                    args.get("subtitle_timing_tolerance_frames", 0))
+            if timeline_id is not None:
+                qa["timeline_id"] = timeline_id
             if action == "validate":
                 return qa
+            # Validate the snapshot before it can support a pass or be sent
+            # to supplemental checks. Preserve standalone structural failures
+            # with their diagnostics even when a reported item is malformed.
+            has_supplemental_checks = any(option in args for option in (
+                "scene_check", "visual_check", "audio_check", "export_check",
+                "assets_check", "decoded_export_check"))
+            try:
+                if qa["passed"] or has_supplemental_checks:
+                    snapshot_hash = quality_guard.validated_snapshot_hash(snapshot["items"])
+                else:
+                    snapshot_hash = editplan.snapshot_hash(snapshot["items"])
+            except (ValueError, RecursionError) as exc:
+                return {"success": False, "passed": False,
+                        "error_code": "QA_SNAPSHOT_VERIFY_UNKNOWN",
+                        "error": str(exc), "details": qa}
             checks, criteria = {}, {}
             if "scene_check" in args:
                 checks["scene"] = scene_qa.inspect(snapshot["items"], args["scene_check"])
@@ -1557,7 +1616,7 @@ async def dispatch(args: dict) -> Any:
                 criteria[name] = config
                 report = await (run_visual_qa(config) if name == "visual" else
                                 dispatch({"action": "get_info", "sub_action": task, **config}))
-                if report.get("success") is not True:
+                if not editing.qa_result_confirmed(report):
                     return {"success": False, "passed": False, "error_code": "QA_CHECK_FAILED",
                             "check": name, "details": report}
                 if name == "assets":
@@ -1583,17 +1642,18 @@ async def dispatch(args: dict) -> Any:
                     raise ValueError("decoded_export_check requires path and supported options")
                 criteria["decoded_export"] = config
                 report = await dispatch({"action": "get_info", "sub_action": "decoded_export_qa", **config})
-                if report.get("success") is not True:
+                if not editing.qa_result_confirmed(report):
                     return {"success": False, "passed": False, "error_code": "QA_CHECK_FAILED",
                             "check": "decoded_export", "details": report}
                 checks["decoded_export"] = report
             if checks:
-                conflict = await quality_guard.verify_snapshot(ymm4_get, snapshot["items"])
+                conflict = await quality_guard.verify_snapshot(ymm4_get, snapshot["items"],
+                                                               initial_inventory=snapshot)
                 if conflict is not None:
                     return {**conflict, "passed": False,
                             "error_code": "QA_" + conflict["error_code"]}
                 qa = combine_qa_reports(qa, checks, criteria)
-            qa["snapshot_hash"] = editplan.snapshot_hash(snapshot["items"])
+            qa["snapshot_hash"] = snapshot_hash
             return evaluate_qa_gate(
                 qa, args.get("qa_history"), max_repairs=args.get("max_repairs", 3),
                 repeat_limit=args.get("repeat_limit", 2), elapsed_seconds=args.get("elapsed_seconds", 0),
@@ -1620,28 +1680,25 @@ async def dispatch(args: dict) -> Any:
             raise ValueError(f"Unknown action: {action}")
 
 
-async def _script_append_start(plan: dict, args: dict) -> int | dict:
-    snapshot = await ymm4_get("/items")
-    if not isinstance(snapshot, dict) or snapshot.get("success") is False or \
-            not isinstance(snapshot.get("items"), list):
-        return {"success": False, "error_code": "ITEMS_UNAVAILABLE", "details": snapshot}
+def _script_append_start(plan: dict, args: dict, items: list) -> int | dict:
     frame = args.get("start_frame", 0)
     gap = args.get("gap", 0)
     layers = {line["layer"] for line in plan["details"]}
     try:
-        for item in snapshot["items"]:
+        for item in items:
             if not isinstance(item, dict):
                 raise ValueError("invalid item")
-            if item.get("layer") in layers:
+            if integer(item.get("layer"), "item layer") in layers:
                 end = integer(integer(item.get("frame"), "item frame") +
                               integer(item.get("length"), "item length", 1), "item end")
                 frame = max(frame, end + gap)
         return integer(frame, "append frame")
-    except ValueError:
-        return {"success": False, "error_code": "ITEMS_UNAVAILABLE", "details": snapshot}
+    except ValueError as exc:
+        return {"success": False, "error_code": "ITEMS_UNAVAILABLE", "error": str(exc)}
 
 
-async def add_script(args: dict, *, expected_snapshot: str | None = None) -> dict:
+async def add_script(args: dict, *, expected_snapshot: str | None = None,
+                     expected_timeline_id: str | None = None) -> dict:
     """Validate the entire script first; never continue after failed/unknown synthesis."""
     if "dry_run" in args and not isinstance(args["dry_run"], bool):
         raise ValueError("dry_run must be boolean")
@@ -1653,10 +1710,24 @@ async def add_script(args: dict, *, expected_snapshot: str | None = None) -> dic
     if use_project_fps:
         plan_script({**args, "dry_run": True})  # Validate before accessing the host.
         project = await ymm4_get("/project")
-        fps = project.get("fps") if isinstance(project, dict) and project.get("success") is True else None
-        if isinstance(fps, bool) or not isinstance(fps, int) or not 1 <= fps <= 240:
+        if (not isinstance(project, dict) or project.get("success") is not True or
+                "error" in project or "error_code" in project or
+                project.get("outcome_unknown", False) is not False):
+            fps = None
+        else:
+            fps = project.get("fps")
+        if type(fps) is not int or not 1 <= fps <= 240:
             return {"success": False, "error_code": "PROJECT_FPS_UNAVAILABLE",
                     "error": "プロジェクトのFPSを確認できません。編集前に設定を確認してください", "details": project}
+        if "timeline_id" in project:
+            fps_timeline_id = project["timeline_id"]
+            if not editing.valid_live_timeline_id(fps_timeline_id):
+                return {"success": False, "error_code": "TIMELINE_ID_UNAVAILABLE",
+                        "error": "FPSを取得したタイムラインを確認できません", "added": 0}
+            if expected_timeline_id is not None and fps_timeline_id != expected_timeline_id:
+                return {"success": False, "error_code": "TIMELINE_CHANGED",
+                        "error": "確認したタイムラインとFPSの取得先が一致しないため停止しました", "added": 0}
+            expected_timeline_id = fps_timeline_id
         plan = plan_script({**args, "fps": fps, "dry_run": True})
         plan["fps_used"] = fps
     else:
@@ -1668,7 +1739,11 @@ async def add_script(args: dict, *, expected_snapshot: str | None = None) -> dic
     if not isinstance(append, bool):
         raise ValueError("append_after_existing must be boolean")
     if append and args.get("dry_run", False):
-        start = await _script_append_start(plan, args)
+        snapshot, failure = await script_guard.read_snapshot(
+            ymm4_get, expected_snapshot, expected_timeline_id=expected_timeline_id)
+        if failure is not None:
+            return failure
+        start = _script_append_start(plan, args, snapshot["items"])
         if isinstance(start, dict):
             return start
         planning_args = {**args, "start_frame": start}
@@ -1678,12 +1753,23 @@ async def add_script(args: dict, *, expected_snapshot: str | None = None) -> dic
         if args.get("use_project_fps"):
             plan["fps_used"] = planning_args["fps"]
         plan["start_frame_used"] = start
+        if snapshot.get("timeline_id") is not None:
+            plan["snapshot_hash"] = snapshot["snapshot_hash"]
     if args.get("dry_run", False) and not check_characters:
         return plan
     characters = await ymm4_get("/characters")
-    if characters.get("success") is False or "error" in characters:
+    if isinstance(characters, dict) and characters.get("success") is False:
         return characters
-    names = [c["name"] for c in characters.get("characters", [])]
+    entries = characters.get("characters") if isinstance(characters, dict) else None
+    if (not isinstance(entries, list)
+            or ("success" in characters and characters["success"] is not True)
+            or "error" in characters or "error_code" in characters
+            or characters.get("outcome_unknown", False) is not False
+            or any(not isinstance(entry, dict) or "name" not in entry
+                   or (entry["name"] is not None and not isinstance(entry["name"], str)) for entry in entries)):
+        return {"success": False, "error_code": "CHARACTERS_UNAVAILABLE",
+                "error": "キャラ一覧を確認できません。音声追加を開始していません", "added": 0}
+    names = [entry["name"] for entry in entries]
     unknown = sorted({line["character"] for line in plan["details"] if names.count(line["character"]) != 1})
     if args.get("dry_run", False):
         return {**plan, "character_check": {"passed": not unknown, "unknown": unknown,
@@ -1692,42 +1778,45 @@ async def add_script(args: dict, *, expected_snapshot: str | None = None) -> dic
         raise ValueError(f"キャラ名は一覧から一意の完全一致名を指定してください: {unknown[0]}")
     frame = args.get("start_frame", 0)
     gap = args.get("gap", 0)
+    snapshot, failure = await script_guard.read_snapshot(
+        ymm4_get, expected_snapshot, expected_timeline_id=expected_timeline_id)
+    if failure is not None:
+        return failure
+    timeline_id = snapshot.get("timeline_id")
+    items = snapshot["items"]
+    seen_item_ids = {item["item_id"] for item in items
+                     if isinstance(item, dict) and isinstance(item.get("item_id"), str)}
     if append:
-        start = await _script_append_start(plan, args)
+        start = _script_append_start(plan, args, items)
         if isinstance(start, dict):
             return start
         frame = start
     start_frame_used = frame
-    if expected_snapshot is not None and not args.get("dry_run", False):
-        try:
-            snapshot = await ymm4_get("/items")
-        except httpx.HTTPError as exc:
-            snapshot = {"error": str(exc)}
-        if not isinstance(snapshot, dict) or snapshot.get("success") is False or \
-                not isinstance(snapshot.get("items"), list):
-            return {"success": False, "error_code": "ITEMS_UNAVAILABLE", "details": snapshot}
-        actual = editplan.snapshot_hash(snapshot["items"])
-        if actual != expected_snapshot:
-            return {"success": False, "error_code": "SNAPSHOT_CONFLICT",
-                    "expected_snapshot_hash": expected_snapshot, "actual_snapshot_hash": actual,
-                    "added": 0}
     results = []
     for index, line in enumerate(plan["details"]):
         requested_frame = frame
+        payload = {"text": line["text"], "character": line["character"], "frame": frame, "layer": line["layer"]}
+        if timeline_id is not None:
+            payload["expected_timeline_id"] = timeline_id
         try:
-            res = await ymm4_post("/items/voice", {
-                "text": line["text"], "character": line["character"],
-                "frame": frame, "layer": line["layer"],
-            }, timeout=120.0)
-        except httpx.HTTPError:
+            res = await ymm4_post("/items/voice", payload, timeout=120.0)
+        except (httpx.HTTPError, ValueError):
             return {"success": False, "error_code": "SCRIPT_REQUEST_FAILED",
                     "error": "通信失敗。追加された可能性があるためitemsで確認してください。自動再試行なし。",
                     "outcome_unknown": True, "added": len(results), "failed_line": index,
                     "details": results, "rolled_back": False}
-        if not isinstance(res, dict) or res.get("success") is not True:
+        item_id = res.get("item_id") if isinstance(res, dict) else None
+        reused_id = isinstance(item_id, str) and item_id in seen_item_ids
+        if (not isinstance(res, dict) or res.get("success") is not True or
+                "error" in res or "error_code" in res or
+                res.get("outcome_unknown", False) is not False or
+                res.get("verified", True) is not True or reused_id):
+            outcome_unknown = (not isinstance(res, dict) or res.get("success") is not False or
+                               res.get("outcome_unknown", False) is not False)
             return {"success": False, "error_code": "SCRIPT_PARTIAL_FAILURE",
                     "error": "セリフ追加に失敗したため停止しました", "failed_line": index,
-                    "added": len(results), "details": results, "failure": res, "rolled_back": False}
+                    "added": len(results), "details": results, "failure": res,
+                    "rolled_back": False, "outcome_unknown": outcome_unknown}
         results.append(res)
         try:
             length = integer(res.get("length"), "actual voice length", 1)
@@ -1741,25 +1830,25 @@ async def add_script(args: dict, *, expected_snapshot: str | None = None) -> dic
                     "rolled_back": False}
         if actual_frame != requested_frame or \
                 actual_layer != line["layer"] or \
-                not isinstance(res.get("item_id"), str) or not res["item_id"] or \
+                not isinstance(item_id, str) or not item_id or \
                 not isinstance(res.get("revision"), str) or not res["revision"]:
             return {"success": False, "error_code": "VOICE_PLACEMENT_UNVERIFIED",
                     "error": "追加結果の位置またはIDを確認できません。itemsを確認してください",
                     "added": len(results), "failed_line": index, "details": results,
                     "outcome_unknown": True, "rolled_back": False}
+        seen_item_ids.add(item_id)
     try:
         snapshot = await ymm4_get("/items")
-    except httpx.HTTPError as exc:
+    except (httpx.HTTPError, json.JSONDecodeError, UnicodeDecodeError) as exc:
         snapshot = {"error": str(exc)}
-    if (not isinstance(snapshot, dict) or snapshot.get("success") is False
-            or "error" in snapshot or not isinstance(snapshot.get("items"), list)):
+    if (quality_guard.timeline_inventory_error(snapshot) is not None or
+            snapshot.get("outcome_unknown", False) is not False or
+            (timeline_id is not None and snapshot.get("timeline_id") != timeline_id)):
         return {"success": False, "error_code": "SCRIPT_VERIFY_FAILED",
                 "error": "追加後のタイムラインを確認できません。itemsを確認してから再実行してください",
                 "added": len(results), "details": results, "verification": snapshot,
                 "outcome_unknown": True, "rolled_back": False}
-    details = [{"id": str(index), "op": "add", "item_id": res.get("item_id"), "result": res}
-               for index, res in enumerate(results)]
-    failures = editplan.verify_applied_items(details, snapshot["items"])
+    failures = script_guard.verify_added_lines(results, plan["details"], snapshot["items"])
     if failures:
         return {"success": False, "error_code": "SCRIPT_VERIFY_FAILED",
                 "error": "追加結果と現在のタイムラインが一致しません。itemsを確認してください",
