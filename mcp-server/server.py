@@ -1578,6 +1578,14 @@ async def dispatch(args: dict) -> Any:
                 qa["timeline_id"] = timeline_id
             if action == "validate":
                 return qa
+            # Supplemental checks must all refer to an identifiable initial
+            # snapshot. Keep structural diagnostics when it cannot be hashed.
+            try:
+                snapshot_hash = editplan.snapshot_hash(snapshot["items"])
+            except (ValueError, RecursionError) as exc:
+                return {"success": False, "passed": False,
+                        "error_code": "QA_SNAPSHOT_VERIFY_UNKNOWN",
+                        "error": str(exc), "details": qa}
             checks, criteria = {}, {}
             if "scene_check" in args:
                 checks["scene"] = scene_qa.inspect(snapshot["items"], args["scene_check"])
@@ -1638,7 +1646,7 @@ async def dispatch(args: dict) -> Any:
                     return {**conflict, "passed": False,
                             "error_code": "QA_" + conflict["error_code"]}
                 qa = combine_qa_reports(qa, checks, criteria)
-            qa["snapshot_hash"] = editplan.snapshot_hash(snapshot["items"])
+            qa["snapshot_hash"] = snapshot_hash
             return evaluate_qa_gate(
                 qa, args.get("qa_history"), max_repairs=args.get("max_repairs", 3),
                 repeat_limit=args.get("repeat_limit", 2), elapsed_seconds=args.get("elapsed_seconds", 0),

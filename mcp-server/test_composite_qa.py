@@ -17,6 +17,25 @@ class CompositeQaTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(result["error_code"], "ITEMS_INVENTORY_INCOMPLETE")
                 self.assertNotIn("qa", result)
 
+    async def test_unverifiable_initial_inventory_stops_before_supplemental_checks(self):
+        item = {"item_id": "voice:1", "frame": 0, "layer": 1, "length": 30}
+        for items, expected_issue in (
+                ([item, {**item, "frame": 30}], "DUPLICATE_ITEM_ID"),
+                ([{**item, "item_id": ""}], "INVALID_ITEM_ID"),
+                ([{**item, "revision": float("nan")}], None)):
+            snapshot = {"items": items, "count": len(items)}
+            for extra in ({}, {"export_check": {"path": "C:/done.mp4"}}):
+                with (self.subTest(items=items, extra=extra),
+                      patch.object(server, "ymm4_get", AsyncMock(return_value=snapshot)) as get):
+                    result = await server.dispatch({"action": "qa_gate", **extra})
+                    self.assertEqual(result.get("error_code"), "QA_SNAPSHOT_VERIFY_UNKNOWN")
+                    self.assertFalse(result["success"])
+                    self.assertFalse(result["passed"])
+                    self.assertNotIn("decision", result)
+                    if expected_issue is not None:
+                        self.assertIn(expected_issue, {issue["code"] for issue in result["details"]["issues"]})
+                    get.assert_awaited_once_with("/items")
+
     async def test_composite_qa_rejects_incomplete_readback(self):
         replies = [{"items": [], "count": 0}, {"success": True, "passed": True, "issues": []},
                    {"items": [], "count": 1}]
