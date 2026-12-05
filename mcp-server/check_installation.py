@@ -152,12 +152,15 @@ def inspect_installation(local_appdata: Path, appdata: Path, *,
     if expected_port is not None and (type(expected_port) is not int or not 1024 <= expected_port <= 65535):
         raise InstallationError("Expected YMM4 port must be an integer in 1024..65535")
     root = local_appdata / "YMM4MCP" / "mcp-server"
-    python = root / ".venv" / "Scripts" / "python.exe"
+    venv = root / ".venv"
+    python = venv / "Scripts" / "python.exe"
     server = root / "server.py"
+    server_config = root / "config.json"
     installed_sources = _installed_python_sources(root)
     installed_files = {path: _installation_file_signature(path)
-                       for path in (python, server, root / "requirements.txt",
+                       for path in (python, venv / "pyvenv.cfg", server, root / "requirements.txt",
                                     *sorted(installed_sources - {server}))}
+    installed_files[server_config] = _installation_file_signature(server_config, missing_ok=True)
     configs = _initialized_config_paths(local_appdata, appdata)
     if not configs:
         raise InstallationError("No initialized Claude Desktop configuration was found")
@@ -294,7 +297,7 @@ def inspect_installation(local_appdata: Path, appdata: Path, *,
         raise InstallationError("Claude Desktop profiles changed during acceptance check")
     for path, original in installed_files.items():
         try:
-            current = _installation_file_signature(path)
+            current = _installation_file_signature(path, missing_ok=path == server_config)
         except InstallationError as exc:
             raise InstallationError(f"Installation files changed during acceptance check: {path.name}") from exc
         if current != original:

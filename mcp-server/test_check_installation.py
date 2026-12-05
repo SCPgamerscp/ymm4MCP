@@ -18,7 +18,8 @@ class InstallationAcceptanceTests(unittest.TestCase):
         self.appdata = self.root / "Roaming"
         self.server = self.local / "YMM4MCP" / "mcp-server"
         self.python = self.server / ".venv" / "Scripts" / "python.exe"
-        for file in (self.python, self.server / "server.py", self.server / "requirements.txt"):
+        self.venv_config = self.server / ".venv" / "pyvenv.cfg"
+        for file in (self.python, self.venv_config, self.server / "server.py", self.server / "requirements.txt"):
             file.parent.mkdir(parents=True, exist_ok=True)
             file.write_text("test")
         self.classic = self.appdata / "Claude" / "claude_desktop_config.json"
@@ -133,6 +134,41 @@ class InstallationAcceptanceTests(unittest.TestCase):
         self.mcp.side_effect = probe
         with self.assertRaisesRegex(InstallationError, "Installation files changed"):
             self.inspect()
+
+    def test_missing_venv_configuration_blocks_acceptance_before_probing(self):
+        self.venv_config.unlink()
+        with self.assertRaisesRegex(InstallationError, r"Missing persistent.*pyvenv\.cfg"):
+            self.inspect()
+        self.status.assert_not_called()
+        self.mcp.assert_not_called()
+
+    def test_venv_configuration_change_during_probe_blocks_acceptance(self):
+        def probe(_python, _server, *, env, expected_port):
+            self.venv_config.write_text("home = another-python", encoding="utf-8")
+            return {"tool_count": 4, "status_port": expected_port}
+
+        self.mcp.side_effect = probe
+        with self.assertRaisesRegex(InstallationError, r"Installation files changed.*pyvenv\.cfg"):
+            self.inspect()
+
+    def test_server_configuration_change_during_probe_blocks_acceptance(self):
+        config = self.server / "config.json"
+        for before, after in ((None, "{}"), ("{}", '{"model": "new"}'), ("{}", None)):
+            with self.subTest(before=before, after=after):
+                config.unlink(missing_ok=True)
+                if before is not None:
+                    config.write_text(before, encoding="utf-8")
+
+                def probe(_python, _server, *, env, expected_port):
+                    if after is None:
+                        config.unlink()
+                    else:
+                        config.write_text(after, encoding="utf-8")
+                    return {"tool_count": 4, "status_port": expected_port}
+
+                self.mcp.side_effect = probe
+                with self.assertRaisesRegex(InstallationError, r"Installation files changed.*config\.json"):
+                    self.inspect()
 
     def test_imported_source_change_during_stdio_probe_invalidates_acceptance(self):
         module = self.server / "ymm4_connection.py"
