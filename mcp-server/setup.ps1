@@ -84,9 +84,35 @@ $entry = @{ command = $venvPython; args = @((Join-Path $serverDir 'server.py')) 
 if ($null -ne $Port) {
     $entry.env = @{ YMM4_API_BASE = "http://127.0.0.1:$Port/api" }
 }
-# Validate connectivity before changing Claude Desktop settings. A failed
-# -CheckConnection must not leave a broken mcpServers.ymm4 entry behind.
-if ($CheckConnection) {
+# With Claude setup, use the settings that the profile will actually launch.
+function Test-Ymm4ConnectionForProfile($profileEnv) {
+    $connectionKeys = @('YMM4_API_BASE', 'YMM4_API_TOKEN', 'YMM4_CONNECTION_FILE', 'LOCALAPPDATA')
+    $original = @{}
+    foreach ($key in $connectionKeys) {
+        $original[$key] = [Environment]::GetEnvironmentVariable($key, 'Process')
+    }
+    try {
+        foreach ($key in $connectionKeys) {
+            $property = $profileEnv.PSObject.Properties[$key]
+            if ($null -ne $property) {
+                if ($property.Value -isnot [string] -or [string]::IsNullOrEmpty($property.Value)) {
+                    throw "Claude Desktop の接続設定が不正です: $key"
+                }
+                [Environment]::SetEnvironmentVariable($key, $property.Value, 'Process')
+            } elseif ($key -ne 'LOCALAPPDATA') {
+                [Environment]::SetEnvironmentVariable($key, $null, 'Process')
+            }
+        }
+        & $venvPython (Join-Path $serverDir 'check_connection.py')
+        if ($LASTEXITCODE -ne 0) { throw 'Claude Desktop プロファイルのYMM4接続確認に失敗しました。' }
+    } finally {
+        foreach ($key in $connectionKeys) {
+            [Environment]::SetEnvironmentVariable($key, $original[$key], 'Process')
+        }
+    }
+}
+
+if ($CheckConnection -and -not $ConfigureClaudeDesktop) {
     $oldBase = $env:YMM4_API_BASE
     try {
         if ($null -ne $Port) { $env:YMM4_API_BASE = $entry.env.YMM4_API_BASE }
@@ -166,6 +192,9 @@ if ($ConfigureClaudeDesktop) {
             }
             if (@($desiredEnv.PSObject.Properties).Count -gt 0) {
                 $desiredEntry | Add-Member -NotePropertyName env -NotePropertyValue $desiredEnv
+            }
+            if ($CheckConnection) {
+                Test-Ymm4ConnectionForProfile $desiredEnv
             }
             $sameEntry = $null -ne $current -and
                          $current.command -ceq $entry.command -and
