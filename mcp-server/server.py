@@ -1904,7 +1904,7 @@ async def _edit_plan_project_problem(expected: dict) -> dict | None:
             "message": "EditPlanのFPS・解像度とYMM4の現在の設定が一致しないか、確認できません"}
 
 
-_active_edit_plan_keys: set[str] = set()
+_active_edit_plans: dict[str, asyncio.Task[dict]] = {}
 
 
 async def run_edit_plan(args: dict, dry_run: bool) -> dict:
@@ -1915,18 +1915,36 @@ async def run_edit_plan(args: dict, dry_run: bool) -> dict:
         return await _run_edit_plan(args, plan, dry_run)
     # No await between checking and reserving the key. Hold it across the
     # initial snapshot, native writes, verification and binding persistence.
-    if key in _active_edit_plan_keys:
+    if key in _active_edit_plans:
         return {"success": False, "error_code": "EDIT_PLAN_IN_PROGRESS", "idempotency_key": key,
                 "error": "同じキーのEditPlanを適用中です。先に開始した処理の結果を確認してください",
                 "added": 0, "rolled_back": False}
-    _active_edit_plan_keys.add(key)
+
+    write_phase = asyncio.Event()
+    worker = asyncio.create_task(_run_edit_plan(args, plan, dry_run, write_phase=write_phase))
+    _active_edit_plans[key] = worker
+
+    def release_key(finished: asyncio.Task[dict]) -> None:
+        del _active_edit_plans[key]
+        # A cancelled caller may no longer be around to collect the exception.
+        if not finished.cancelled():
+            finished.exception()
+
+    worker.add_done_callback(release_key)
     try:
-        return await _run_edit_plan(args, plan, dry_run)
-    finally:
-        _active_edit_plan_keys.remove(key)
+        return await asyncio.shield(worker)
+    except asyncio.CancelledError:
+        if not write_phase.is_set():
+            worker.cancel()
+            await asyncio.gather(worker, return_exceptions=True)
+        # Once a write might have reached YMM4, let the worker verify the
+        # timeline and save bindings before another apply can start.
+        raise
 
 
-async def _run_edit_plan(args: dict, plan: dict, dry_run: bool) -> dict:
+async def _run_edit_plan(
+    args: dict, plan: dict, dry_run: bool, *, write_phase: asyncio.Event | None = None
+) -> dict:
     """Replay an applied plan or add the items that are still missing."""
     expected_hash = args.get("expected_plan_hash")
     if expected_hash is not None:
@@ -2047,6 +2065,8 @@ async def _run_edit_plan(args: dict, plan: dict, dry_run: bool) -> dict:
     op_index = -1
     previous_scene_id = None
     planned_starts = {scene["id"]: scene["start_frame"] for scene in plan["scenes"]}
+    if write_phase is not None:
+        write_phase.set()
     for scene in editplan.group_ops_by_scene(preview["ops"]):
         scene_id = scene["id"]
         if previous_scene_id is not None and cursor[previous_scene_id] > planned_starts[scene_id]:

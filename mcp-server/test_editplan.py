@@ -308,7 +308,66 @@ class EditPlanDispatchTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(replay["replayed"], replay)
         self.assertEqual(len(additions), 1)
 
-    async def test_cancelled_edit_releases_the_key(self):
+    async def test_cancelled_edit_keeps_the_key_while_yymm4_adds_an_item(self):
+        add_started = asyncio.Event()
+        finish_add = asyncio.Event()
+        native_items = []
+        saved_bindings = []
+        additions = []
+
+        async def get(path):
+            if path == "/characters":
+                return {"success": True, "characters": []}
+            if path == "/items":
+                return {"success": True, "items": list(native_items)}
+            if path == "/edits/state":
+                return {"success": True, "bindings": list(saved_bindings)}
+            raise AssertionError(path)
+
+        async def native_add(body):
+            additions.append(body)
+            add_started.set()
+            await finish_add.wait()
+            item = {"item_id": f"native:{len(additions)}", "revision": "r1", "type": "TextItem",
+                    **{field: body[field] for field in ("text", "frame", "layer", "length")}}
+            native_items.append(item)
+            return {"success": True, **item}
+
+        async def post(path, body, **options):
+            if path == "/items/text":
+                if add_started.is_set():
+                    raise AssertionError("YMM4 got a second add before the first settled")
+                return await asyncio.shield(native_add(body))
+            if path == "/edits/bindings":
+                saved_bindings[:] = [body]
+                return {"success": True}
+            raise AssertionError(path)
+
+        request = one_text_plan()
+        reconcile = {"action": "reconcile_edit", **request}
+        with (patch.object(server, "ymm4_get", AsyncMock(side_effect=get)),
+              patch.object(server, "ymm4_post", AsyncMock(side_effect=post))):
+            pending = asyncio.create_task(server.dispatch({"action": "apply_edit", **request}))
+            try:
+                await asyncio.wait_for(add_started.wait(), timeout=5)
+                pending.cancel()
+                with self.assertRaises(asyncio.CancelledError):
+                    await pending
+                # Await a retry while the host add is blocked. On the old
+                # implementation it reaches YMM4 and starts another add.
+                concurrent = await asyncio.wait_for(server.dispatch(reconcile), timeout=5)
+                self.assertEqual(concurrent.get("error_code"), "EDIT_PLAN_IN_PROGRESS", concurrent)
+                worker = server._active_edit_plans["edit-1"]
+            finally:
+                finish_add.set()
+            applied = await asyncio.wait_for(worker, timeout=5)
+            replay = await server.dispatch(reconcile)
+
+        self.assertTrue(applied["success"], applied)
+        self.assertTrue(replay["replayed"], replay)
+        self.assertEqual(len(additions), 1)
+
+    async def test_cancelled_edit_before_the_first_write_releases_the_key(self):
         host_started = asyncio.Event()
 
         async def get(_path):
