@@ -157,10 +157,11 @@ captured timeline. Legacy hosts may omit the field from all three responses.
 The surrounding project reads must also agree on the reported `fps`, `width`,
 and `height`. Capture records available values in
 `project_video_settings_captured`. Verification compares those values again
-and reports the checked fields in `project_video_settings_checked`. Settings
-that change or disappear fail with `RIPPLE_PROJECT_SETTINGS_CHANGED` even if
-all item positions match. Invalid values fail with
-`RIPPLE_PROJECT_SETTINGS_UNAVAILABLE`.
+and reports the checked fields in `project_video_settings_checked`. A field
+that changes, disappears, or appears only after capture fails with
+`RIPPLE_PROJECT_SETTINGS_CHANGED`. Invalid values fail with
+`RIPPLE_PROJECT_SETTINGS_UNAVAILABLE`. If the first project response already
+shows either problem, verification stops before requesting the item inventory.
 
 This is **not** a project-instance lock. Reopening the same path, switching
 away and back between individual reads, or changing the underlying file

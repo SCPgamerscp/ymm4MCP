@@ -73,6 +73,7 @@ class RippleEvidenceDispatchTests(unittest.IsolatedAsyncioTestCase):
         project = {**PROJECT, **settings}
         for other, mismatches in ((project, []),
                                   ({**project, "fps": 30}, ["fps"]),
+                                  ({**project, "height": 720}, ["height"]),
                                   ({**project, "width": None, "height": 720}, ["width", "height"])):
             with (self.subTest(other=other),
                   patch.object(server, "ymm4_get", AsyncMock(side_effect=[
@@ -277,6 +278,29 @@ class RippleEvidenceDispatchTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(result["error_code"], expected)
                 self.assertFalse(result["passed"])
                 self.assertEqual(get.await_count, 4)
+
+    async def test_inconsistent_video_settings_stop_verification_before_inventory(self):
+        project = {**PROJECT, "fps": 60, "width": 1920}
+        for observed, expected, fields in (
+            ({**project, "fps": 30}, "RIPPLE_PROJECT_SETTINGS_CHANGED", ["fps"]),
+            ({**project, "width": None}, "RIPPLE_PROJECT_SETTINGS_CHANGED", ["width"]),
+            ({**project, "height": 1080}, "RIPPLE_PROJECT_SETTINGS_CHANGED", ["height"]),
+            ({**project, "fps": 60.0}, "RIPPLE_PROJECT_SETTINGS_UNAVAILABLE", None),
+        ):
+            with (self.subTest(observed=observed),
+                  patch.object(server, "ymm4_get", AsyncMock(side_effect=[
+                      project, BEFORE, project, observed,
+                      httpx.ReadTimeout("timeline inventory is unavailable")])) as get,
+                  patch.object(server, "ymm4_post", new_callable=AsyncMock) as post):
+                plan = await server.dispatch(self.plan_args())
+                self.assertTrue(plan["success"])
+                result = await server.dispatch(
+                    {"action": "verify_ripple_delete", "plan_id": plan["plan_id"]})
+                self.assertEqual(result["error_code"], expected)
+                self.assertEqual(result.get("mismatched_fields"), fields)
+                self.assertFalse(result["passed"])
+                self.assertEqual(get.await_count, 4)
+                post.assert_not_awaited()
 
     async def test_posix_case_only_project_switch_is_detected_by_dispatch(self):
         original = {"success": True, "projectPath": "/home/editor/Movie.ymmp"}

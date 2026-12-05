@@ -81,6 +81,23 @@ def _project_video_settings(project):
     return settings
 
 
+def check_captured_video_settings(project, captured_settings):
+    """Reject any change in the values or availability of reported video settings."""
+    try:
+        observed = _project_video_settings(project)
+    except ValueError:
+        return {"success": False, "passed": False,
+                "error_code": "RIPPLE_PROJECT_SETTINGS_UNAVAILABLE"}
+    expected = dict(captured_settings)
+    fields = dict.fromkeys((*expected, *observed))
+    changed = [field for field in fields if expected.get(field) != observed.get(field)]
+    if changed:
+        return {"success": False, "passed": False,
+                "error_code": "RIPPLE_PROJECT_SETTINGS_CHANGED",
+                "mismatched_fields": changed}
+    return None
+
+
 def snapshot_project_error(project_before, snapshot, project_after):
     """Compare the project observations surrounding the inventory read."""
     try:
@@ -177,17 +194,9 @@ class RippleEvidenceStore:
         if identity != record.project_path:
             return {"success": False, "passed": False,
                     "error_code": "RIPPLE_PROJECT_CHANGED"}
-        try:
-            observed_settings = _project_video_settings(project_info)
-        except ValueError:
-            return {"success": False, "passed": False,
-                    "error_code": "RIPPLE_PROJECT_SETTINGS_UNAVAILABLE"}
-        changed_settings = [field for field, expected in record.video_settings
-                            if observed_settings.get(field) != expected]
-        if changed_settings:
-            return {"success": False, "passed": False,
-                    "error_code": "RIPPLE_PROJECT_SETTINGS_CHANGED",
-                    "mismatched_fields": changed_settings}
+        settings_error = check_captured_video_settings(project_info, record.video_settings)
+        if settings_error is not None:
+            return settings_error
         before = json.loads(record.before_json)
         params = json.loads(record.parameters_json)
         result = verify_ripple_result(before, after, **params)

@@ -35,7 +35,8 @@ from editing import MAX_FRAME, integer, plan_script, validate_timeline, evaluate
 from item_verification import validate_expected_items, verify_items
 from ripple_planning import plan_ripple_delete
 from ripple_verification import snapshot_timeline_id, verify_ripple_result
-from ripple_evidence import RippleEvidenceStore, project_identity, snapshot_project_error
+from ripple_evidence import (RippleEvidenceStore, check_captured_video_settings,
+                             project_identity, snapshot_project_error)
 from jobs import job_id_ok, is_absolute_media_path, validate_export_request, validate_project_path
 import editplan
 import ducking
@@ -1119,6 +1120,9 @@ async def dispatch(args: dict) -> Any:
                             "error_code": ("RIPPLE_TIMELINE_UNAVAILABLE"
                                            if None in (active_timeline, record.timeline_id)
                                            else "RIPPLE_TIMELINE_CHANGED")}
+                settings_error = check_captured_video_settings(project_before, record.video_settings)
+                if settings_error is not None:
+                    return settings_error
                 after = await _read_ripple_host_state("/items")
                 if after is None:
                     return {"success": False, "passed": False,
