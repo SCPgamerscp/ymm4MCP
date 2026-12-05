@@ -636,7 +636,11 @@ class FeatureTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(issue["frame_range"], [6, 36])
                 self.assertNotIn("suggested_fix", issue)
                 optional = await server.dispatch({"action": "qa_gate"})
-                self.assertEqual(optional["decision"], "pass")
+                if unreadable.get("text") == 42:
+                    self.assertFalse(optional["passed"])
+                    self.assertEqual(optional["error_code"], "QA_SNAPSHOT_VERIFY_UNKNOWN")
+                else:
+                    self.assertEqual(optional["decision"], "pass")
 
     async def test_structural_qa_checks_reported_end_frame(self):
         item = {"item_id": "native:a", "frame": 2, "layer": 0, "length": 8}

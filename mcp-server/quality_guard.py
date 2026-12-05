@@ -126,3 +126,9 @@ async def verify_snapshot(get, items, *, initial_inventory=None):
         return {"success": False, "error_code": "SNAPSHOT_CONFLICT",
                 "expected_snapshot_hash": expected, "actual_snapshot_hash": actual}
     return None
+
+
+def validated_snapshot_hash(items):
+    """Validate observable metadata before using a snapshot as QA evidence."""
+    _validate_observable_fields(items)
+    return editplan.snapshot_hash(items)

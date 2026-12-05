@@ -22,6 +22,10 @@ class CompositeQaTests(unittest.IsolatedAsyncioTestCase):
         for items, expected_issue in (
                 ([item, {**item, "frame": 30}], "DUPLICATE_ITEM_ID"),
                 ([{**item, "item_id": ""}], "INVALID_ITEM_ID"),
+                ([{**item, "revision": 1}], None),
+                ([{**item, "type": {"kind": "VoiceItem"}}], None),
+                ([{**item, "text": {"value": "voice"}}], None),
+                ([{**item, "source_path": "C:/media\u202e/clip.mp4"}], None),
                 ([{**item, "revision": float("nan")}], None)):
             snapshot = {"items": items, "count": len(items)}
             for extra in ({}, {"export_check": {"path": "C:/done.mp4"}}):

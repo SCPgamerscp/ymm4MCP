@@ -1578,10 +1578,17 @@ async def dispatch(args: dict) -> Any:
                 qa["timeline_id"] = timeline_id
             if action == "validate":
                 return qa
-            # Supplemental checks must all refer to an identifiable initial
-            # snapshot. Keep structural diagnostics when it cannot be hashed.
+            # Validate the snapshot before it can support a pass or be sent
+            # to supplemental checks. Preserve standalone structural failures
+            # with their diagnostics even when a reported item is malformed.
+            has_supplemental_checks = any(option in args for option in (
+                "scene_check", "visual_check", "audio_check", "export_check",
+                "assets_check", "decoded_export_check"))
             try:
-                snapshot_hash = editplan.snapshot_hash(snapshot["items"])
+                if qa["passed"] or has_supplemental_checks:
+                    snapshot_hash = quality_guard.validated_snapshot_hash(snapshot["items"])
+                else:
+                    snapshot_hash = editplan.snapshot_hash(snapshot["items"])
             except (ValueError, RecursionError) as exc:
                 return {"success": False, "passed": False,
                         "error_code": "QA_SNAPSHOT_VERIFY_UNKNOWN",
