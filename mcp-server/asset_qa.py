@@ -4,6 +4,12 @@ import ntpath
 import posixpath
 import re
 import unicodedata
+from urllib.parse import quote
+
+import httpx
+
+import scene_media
+from jobs import is_absolute_media_path
 
 MAX_ITEM_ID_LENGTH = 256
 MAX_POSIX_PATH_LENGTH = 4096
@@ -51,9 +57,6 @@ def _invalid_windows_component(part: str) -> bool:
             or _unsafe_controls(part) or ":" in part)
 
 
-from jobs import is_absolute_media_path
-
-
 def _valid_item_id(value: object) -> bool:
     # Whitespace-padded IDs are ambiguous aliases, not distinct timeline items.
     return (isinstance(value, str) and 0 < len(value) <= MAX_ITEM_ID_LENGTH
@@ -96,6 +99,90 @@ def _ambiguous_posix_path(path: str) -> bool:
     return any(part in ("", ".", "..") for part in parts[1:])
 
 
+def _valid_source_path(path: object) -> bool:
+    return (isinstance(path, str) and is_absolute_media_path(path) and path.strip() == path
+            and not _unsafe_controls(path) and not _path_too_long(path)
+            and not _oversized_path_component(path) and not path.endswith("/")
+            and not (ntpath.splitdrive(path)[0] and path.endswith("\\"))
+            and not (_ambiguous_windows_path(path) or _ambiguous_posix_path(path)))
+
+
+def source_path_key(path: str) -> str:
+    """Match Windows path aliases without folding distinct POSIX paths."""
+    if ntpath.splitdrive(path)[0]:
+        return ntpath.normcase(ntpath.normpath(path))
+    return posixpath.normpath(path)
+
+
+def inventory_error(snapshot: object, *, require_receipt: bool = False) -> dict | None:
+    if (not isinstance(snapshot, dict) or
+            ("success" in snapshot and snapshot["success"] is not True) or
+            (require_receipt and "success" not in snapshot and "count" not in snapshot) or
+            "error" in snapshot or "error_code" in snapshot or
+            snapshot.get("outcome_unknown", False) is not False or
+            not isinstance(snapshot.get("items"), list)):
+        return {"success": False, "error_code": "ITEMS_UNAVAILABLE", "details": snapshot}
+    items = snapshot["items"]
+    if "count" in snapshot:
+        count = snapshot["count"]
+        if type(count) is not int or count != len(items):
+            return {"success": False, "error_code": "ITEMS_INVENTORY_INCOMPLETE",
+                    "reported_count": count, "observed_count": len(items)}
+    seen_ids = set()
+    for item in items:
+        if not isinstance(item, dict):
+            return {"success": False, "error_code": "ITEMS_UNAVAILABLE"}
+        item_id = item.get("item_id")
+        if _valid_item_id(item_id):
+            if item_id in seen_ids:
+                return {"success": False, "error_code": "ITEM_ID_AMBIGUOUS", "item_id": item_id}
+            seen_ids.add(item_id)
+    return None
+
+
+async def inspect_timeline_assets(snapshot: object, get) -> dict:
+    problem = inventory_error(snapshot, require_receipt=True)
+    if problem is not None:
+        return problem
+    sources = {}
+    unknown = []
+    for index, item in enumerate(snapshot["items"]):
+        if not scene_media.is_known_item_type(item.get("type"), ("videoitem", "audioitem", "imageitem")):
+            continue
+        item_id = item.get("item_id")
+        if not _valid_item_id(item_id):
+            return {"success": False, "error_code": "ASSET_ITEM_ID_UNAVAILABLE", "index": index}
+        path = item.get("source_path")
+        if not _valid_source_path(path):
+            unknown.append(item_id)
+            continue
+        sources.setdefault(source_path_key(path),
+                           {"path": path, "item_ids": []})["item_ids"].append(item_id)
+    if len(sources) > 100:
+        return {"success": False, "error_code": "ASSET_CHECK_LIMIT_EXCEEDED", "count": len(sources)}
+    missing = []
+    unchecked = []
+    for source_key, source in sources.items():
+        path = source["path"]
+        try:
+            info = await get(f"/media/info?path={quote(path, safe='')}")
+        except (httpx.HTTPError, ValueError):
+            info = None
+        reported_path = info.get("path") if isinstance(info, dict) else None
+        if (not isinstance(info, dict) or info.get("success") is not True or
+                "error" in info or "error_code" in info or
+                info.get("outcome_unknown", False) is not False or
+                type(info.get("exists")) is not bool or
+                not _valid_source_path(reported_path) or
+                source_path_key(reported_path) != source_key):
+            unchecked.append(source)
+        elif not info["exists"]:
+            missing.append(source)
+    return {"success": True, "complete": not unknown and not unchecked,
+            "checked_count": len(sources) - len(unchecked), "missing": missing,
+            "unknown_source_item_ids": unknown, "unchecked": unchecked}
+
+
 def report(availability: dict) -> dict:
     if (not isinstance(availability, dict) or availability.get("success") is not True or
             "error" in availability or "error_code" in availability):
@@ -127,26 +214,12 @@ def report(availability: dict) -> dict:
         seen_item_ids.add(item_id)
 
     for source in [*missing, *unchecked]:
-        if (not isinstance(source, dict) or not isinstance(source.get("path"), str) or
-                source["path"].strip() != source["path"] or
-                _unsafe_controls(source["path"]) or
-                _path_too_long(source["path"]) or
-                _oversized_path_component(source["path"]) or
-                (source["path"].endswith("/") or
-                 (ntpath.splitdrive(source["path"])[0] and
-                  source["path"].endswith("\\"))) or
-                not is_absolute_media_path(source["path"]) or
-                (_ambiguous_windows_path(source["path"]) or
-                 _ambiguous_posix_path(source["path"]))):
+        if not isinstance(source, dict) or not _valid_source_path(source.get("path")):
             raise ValueError("asset source entries require a valid path")
         item_ids = source.get("item_ids")
         if not isinstance(item_ids, list) or not item_ids:
             raise ValueError("asset source entries require item IDs")
-        # POSIX paths are case-sensitive and backslash is a literal character.
-        # ntpath would incorrectly merge distinct source files.
-        path = source["path"]
-        canonical_path = (ntpath.normcase(ntpath.normpath(path))
-                          if ntpath.splitdrive(path)[0] else posixpath.normpath(path))
+        canonical_path = source_path_key(source["path"])
         if canonical_path in seen_paths:
             raise ValueError("asset source path appears in multiple states")
         seen_paths.add(canonical_path)

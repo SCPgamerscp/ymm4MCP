@@ -1122,39 +1122,7 @@ async def dispatch(args: dict) -> Any:
                 case "project": return await ymm4_get("/project")
                 case "items": return await ymm4_get("/items")
                 case "missing_assets":
-                    snapshot = await ymm4_get("/items")
-                    if not isinstance(snapshot, dict) or snapshot.get("success") is not True or \
-                            "error" in snapshot or "error_code" in snapshot or \
-                            not isinstance(snapshot.get("items"), list):
-                        return {"success": False, "error_code": "ITEMS_UNAVAILABLE", "details": snapshot}
-                    sources = {}
-                    unknown = []
-                    for item in snapshot["items"]:
-                        if not isinstance(item, dict):
-                            return {"success": False, "error_code": "ITEMS_UNAVAILABLE"}
-                        if not scene_media.is_known_item_type(item.get("type"), ("videoitem", "audioitem", "imageitem")):
-                            continue
-                        path = item.get("source_path")
-                        if not is_absolute_media_path(path):
-                            unknown.append(item.get("item_id"))
-                            continue
-                        sources.setdefault(ntpath.normcase(ntpath.normpath(path.replace("/", "\\"))),
-                                           {"path": path, "item_ids": []})["item_ids"].append(item.get("item_id"))
-                    if len(sources) > 100:
-                        return {"success": False, "error_code": "ASSET_CHECK_LIMIT_EXCEEDED", "count": len(sources)}
-                    missing = []
-                    unchecked = []
-                    for source in sources.values():
-                        info = await ymm4_get(f"/media/info?path={quote(source['path'], safe='')}")
-                        if not isinstance(info, dict) or info.get("success") is not True or \
-                                "error" in info or "error_code" in info or \
-                                not isinstance(info.get("exists"), bool):
-                            unchecked.append(source)
-                        elif not info["exists"]:
-                            missing.append(source)
-                    return {"success": True, "complete": not unknown and not unchecked,
-                            "checked_count": len(sources) - len(unchecked), "missing": missing,
-                            "unknown_source_item_ids": unknown, "unchecked": unchecked}
+                    return await asset_qa.inspect_timeline_assets(await ymm4_get("/items"), ymm4_get)
                 case "scenes":
                     ranges = args.get("scene_ranges")
                     # Validate before reading the host snapshot.
@@ -1208,27 +1176,28 @@ async def dispatch(args: dict) -> Any:
                     result = await ymm4_get("/media/assets?" + "&".join(params))
                     if not include_usage or not isinstance(result, dict) or result.get("success") is not True:
                         return result
+                    if ("error" in result or "error_code" in result or
+                            result.get("outcome_unknown", False) is not False):
+                        return {"success": False, "error_code": "ASSETS_UNAVAILABLE", "details": result}
                     snapshot = await ymm4_get("/items")
-                    if not isinstance(snapshot, dict) or snapshot.get("success") is False or \
-                            not isinstance(snapshot.get("items"), list):
-                        return {"success": False, "error_code": "ITEMS_UNAVAILABLE", "details": snapshot}
-                    def key(path):
-                        return ntpath.normcase(ntpath.normpath(path.replace("/", "\\")))
+                    problem = asset_qa.inventory_error(snapshot)
+                    if problem is not None:
+                        return problem
                     used = {}
                     unknown_media = False
                     for item in snapshot["items"]:
-                        if isinstance(item, dict) and isinstance(item.get("source_path"), str) and item["source_path"]:
-                            used.setdefault(key(item["source_path"]), []).append(item.get("item_id"))
-                        elif isinstance(item, dict) and str(item.get("type", "")).lower().endswith(
-                                ("videoitem", "audioitem", "imageitem")):
+                        path = item.get("source_path")
+                        if is_absolute_media_path(path):
+                            used.setdefault(asset_qa.source_path_key(path), []).append(item.get("item_id"))
+                        elif scene_media.is_known_item_type(item.get("type"), ("videoitem", "audioitem", "imageitem")):
                             unknown_media = True
                     assets = result.get("assets")
                     if not isinstance(assets, list):
                         return {"success": False, "error_code": "ASSETS_UNAVAILABLE", "details": result}
                     for asset in assets:
-                        if not isinstance(asset, dict) or not isinstance(asset.get("path"), str):
+                        if not isinstance(asset, dict) or not is_absolute_media_path(asset.get("path")):
                             return {"success": False, "error_code": "ASSETS_UNAVAILABLE", "details": result}
-                        asset["used_by_item_ids"] = used.get(key(asset["path"]), [])
+                        asset["used_by_item_ids"] = used.get(asset_qa.source_path_key(asset["path"]), [])
                         asset["in_use"] = True if asset["used_by_item_ids"] else None if unknown_media else False
                     result["usage_complete"] = not unknown_media
                     if unused_only:
@@ -1541,7 +1510,7 @@ async def dispatch(args: dict) -> Any:
             for name, option, task in (("visual", "visual_check", "visual_qa"),
                                        ("audio", "audio_check", "audio_qa"),
                                        ("export", "export_check", "export_qa"),
-                                       ("assets", "assets_check", "missing_assets")):
+                                       ("assets", "assets_check", None)):
                 if option not in args:
                     continue
                 config = args[option]
@@ -1555,7 +1524,8 @@ async def dispatch(args: dict) -> Any:
                          else "path" not in config if name in {"audio", "export"} else bool(config)):
                     raise ValueError(f"{option} requires a valid configuration")
                 criteria[name] = config
-                report = await (run_visual_qa(config) if name == "visual" else
+                report = await (asset_qa.inspect_timeline_assets(snapshot, ymm4_get) if name == "assets" else
+                                run_visual_qa(config) if name == "visual" else
                                 dispatch({"action": "get_info", "sub_action": task, **config}))
                 if report.get("success") is not True:
                     return {"success": False, "passed": False, "error_code": "QA_CHECK_FAILED",
