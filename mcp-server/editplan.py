@@ -398,6 +398,19 @@ def pick_binding(bindings, key):
     return None
 
 
+def text_item_mismatches(kind, expected_text, observed):
+    """Check the native kind and visible text, allowing Windows line endings."""
+    if expected_text is None:
+        return []
+    fields = []
+    if kind not in ("text", "voice") or not is_known_item_type(observed.get("type"), (kind + "item",)):
+        fields.append("type")
+    actual = observed.get("text")
+    if not isinstance(actual, str) or actual.replace("\r\n", "\n") != expected_text.replace("\r\n", "\n"):
+        fields.append("text")
+    return fields
+
+
 def binding_conflict(plan, current_items, record):
     """Reject key reuse or edits to items already claimed by this plan."""
     if not isinstance(record, dict):
@@ -446,6 +459,9 @@ def binding_conflict(plan, current_items, record):
                     reason = "MEDIA_TIMING_UNVERIFIED"
             if reason is not None:
                 changed.append({"id": item["id"], "item_id": bound["item_id"], "reason": reason})
+        elif fields := text_item_mismatches(item["kind"], item.get("text"), current):
+            changed.append({"id": item["id"], "item_id": bound["item_id"],
+                            "reason": "TEXT_CONTENT_UNVERIFIED", "fields": fields})
     if changed:
         return {
             "success": False, "error_code": "EDIT_STATE_CONFLICT",
@@ -508,6 +524,7 @@ def verify_applied_items(details, current_items):
                 mismatches.append("type")
             if not _matches_media_source(current, source):
                 mismatches.append("source_path")
+        mismatches.extend(text_item_mismatches(detail.get("kind"), detail.get("requested_text"), current))
         if mismatches:
             failures.append({"id": detail["id"], "item_id": item_id,
                              "reason": "STATE_MISMATCH", "fields": mismatches})

@@ -1046,6 +1046,61 @@ class EditPlanDispatchTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual({key: payload[key] for key in ("frame", "layer", "length", "text")},
                                  {"frame": 0, "layer": 1, "length": 10, "text": "hello"})
 
+    async def test_text_readback_must_match_plan_before_saving_a_binding(self):
+        args = one_text_plan("first\nsecond")
+        native = {"item_id": "native:caption", "revision": "r1", "type": "TextItem",
+                  "frame": 0, "layer": 1, "length": 10}
+        for changed, field in (({"text": "wrong line"}, "text"), ({}, "text"),
+                               ({"text": "first\nsecond", "type": "VoiceItem"}, "type"),
+                               ({"text": "first\r\nsecond"}, None)):
+            with self.subTest(changed=changed):
+                items = []
+
+                async def post(path, body, **options):
+                    if path == "/items/text":
+                        items.append({**native, **changed})
+                        return {"success": True, **native, "text": body["text"]}
+                    self.assertEqual(path, "/edits/bindings")
+                    return {"success": True}
+
+                get, post_mock = self._patches(items, [], post)
+                with get, post_mock as posted:
+                    result = await server.dispatch({"action": "apply_edit", **args})
+                if field is None:
+                    self.assertTrue(result["success"], result)
+                    self.assertEqual(posted.await_count, 2)
+                else:
+                    self.assertEqual(result["error_code"], "EDIT_VERIFY_FAILED")
+                    self.assertEqual(result["verification_failures"][0]["fields"], [field])
+                    posted.assert_awaited_once()
+
+    async def test_reconcile_rejects_a_saved_binding_with_different_text(self):
+        args = one_text_plan()
+        item = {"item_id": "native:caption", "revision": "r1", "type": "TextItem",
+                "frame": 0, "layer": 1, "length": 10, "text": "wrong line"}
+        with (patch.object(server, "ymm4_get", AsyncMock(side_effect=[
+                {"characters": []}, {"items": [item]}, {"bindings": [one_text_record()]}])),
+              patch.object(server, "ymm4_post", new_callable=AsyncMock) as post):
+            result = await server.dispatch({"action": "reconcile_edit", **args})
+        self.assertEqual(result["error_code"], "EDIT_STATE_CONFLICT")
+        self.assertEqual(result["conflicts"][0]["fields"], ["text"])
+        post.assert_not_awaited()
+
+    async def test_wrong_voice_receipt_stops_before_adding_the_following_subtitle(self):
+        request = sample_plan(scenes=[{"id": "scene", "items": [
+            {"id": "voice", "type": "dialogue", "character": "ゆっくり霊夢", "text": "こんにちは", "layer": 1},
+            {"id": "caption", "type": "subtitle", "text": "こんにちは", "length": 10, "layer": 2},
+        ]}])
+        reply = {"success": True, "verified": True, "item_id": "native:voice", "revision": "r1",
+                 "type": "VoiceItem", "text": "別のセリフ", "frame": 0, "layer": 1, "length": 20}
+        get, post = self._patches([], [{"name": "ゆっくり霊夢"}], reply)
+        with get, post as posted:
+            result = await server.dispatch({"action": "apply_edit", **request})
+        self.assertEqual(result["error_code"], "EDIT_ADD_CONTENT_UNVERIFIED")
+        self.assertEqual(result["content"]["fields"], ["text"])
+        posted.assert_awaited_once()
+        self.assertEqual(posted.await_args.args[0], "/items/voice")
+
     async def test_media_receipt_accepts_the_same_windows_path(self):
         with patch.object(server, "ymm4_get", AsyncMock(side_effect=[
             {"characters": []}, {"items": []},
@@ -1261,7 +1316,8 @@ class EditPlanDispatchTests(unittest.IsolatedAsyncioTestCase):
             if path == "/items":
                 items_calls += 1
                 return {"items": [] if items_calls == 1 else [
-                    {"item_id": "native:caption", "revision": "r1", "frame": 5, "layer": 1, "length": 10}]}
+                    {"item_id": "native:caption", "revision": "r1", "frame": 5, "layer": 1, "length": 10,
+                     "type": "TextItem", "text": "hello"}]}
             raise AssertionError(path)
 
         async def post(path, body=None, timeout=10.0):

@@ -2041,6 +2041,9 @@ async def run_edit_plan(args: dict, dry_run: bool) -> dict:
                     row["requested_source_path"] = op["source"]
                     row["kind"] = op["kind"]
                     row.update({field: current.get(field) for field in ("frame", "layer", "length")})
+                if "text" in op:
+                    row["requested_text"] = op["text"]
+                    row["kind"] = op["kind"]
                 scene_bindings.append({"id": op["id"], "item_id": op.get("item_id"), "revision": op.get("revision")})
                 scene_details.append(row)
                 scene_kept += 1
@@ -2085,19 +2088,25 @@ async def run_edit_plan(args: dict, dry_run: bool) -> dict:
                     mismatches.append("timing")
             if res.get("verified", True) is not True:
                 mismatches.append("verified")
+            content_mismatches = editplan.text_item_mismatches(
+                op["kind"], op.get("text"), res) if "verified" in res else []
+            if content_mismatches:
+                mismatches.extend(content_mismatches)
             if mismatches:
                 # A new item may exist, but this response cannot confirm that
                 # it fulfills the plan. Leave the current scene for inspection.
                 return {
-                    "success": False, "error_code": "EDIT_ADD_PLACEMENT_UNVERIFIED",
-                    "error": "追加結果の配置を確認できません。後続の編集やバインディング保存をせず停止しました",
+                    "success": False,
+                    "error_code": ("EDIT_ADD_CONTENT_UNVERIFIED" if content_mismatches
+                                   else "EDIT_ADD_PLACEMENT_UNVERIFIED"),
+                    "error": "追加結果を確認できません。後続の編集やバインディング保存をせず停止しました",
                     "failed_id": op["id"], "failed_index": op_index, "failed_scene": scene_id,
                     "added": added, "details": details + scene_details,
                     "committed_scenes": committed, "rolled_back": False,
                     "outcome_unknown": True, "atomic_scenes": atomic,
                     "scenes": [*scene_reports, {"id": scene_id, "status": "partial",
                                                "added": scene_added, "failed_id": op["id"]}],
-                    "placement": {"fields": mismatches, "requested": {
+                    ("content" if content_mismatches else "placement"): {"fields": mismatches, "requested": {
                         field: payload[field] for field in mismatches if field in payload},
                         "observed": {field: res.get(field) for field in mismatches}},
                 }
@@ -2116,6 +2125,8 @@ async def run_edit_plan(args: dict, dry_run: bool) -> dict:
             cursor[scene_id] = max(cursor[scene_id], next_frame)
             if op["id"] in media:
                 scene_details[-1]["requested_source_path"] = media[op["id"]]
+            if "text" in op:
+                scene_details[-1]["requested_text"] = op["text"]
         bindings.extend(scene_bindings)
         details.extend(scene_details)
         committed.append(scene_id)
