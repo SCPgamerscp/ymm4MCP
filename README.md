@@ -259,9 +259,13 @@ action="control", sub_action="save_as", path="C:/proj/b.ymmp", overwrite=True
 
 LLMが数百回の低レベルAPIを直接組み立てる代わりに、完成状態を渡して差分だけ適用します。同じ `idempotency_key` の再送は、同じ計画の対象アイテムが変更されずに残っていれば二重追加しません。削除されたアイテムは `reconcile_edit` で補えます。既存の計画外アイテムは削除しません。
 
-`apply_edit` / `reconcile_edit` に `expected_plan_hash` を指定すると、事前に確認した `plan_edit` の SHA-256 と一致しない計画はホストへの通信前に拒否します。`plan_edit` が返す `snapshot_hash` を `expected_snapshot_hash` として渡すと、その後タイムラインの状態が変わっていた場合も編集前に停止します。
+素材を再利用する際は、YMM4が返した素材パスを優先します。Windowsのパスでは大文字小文字と区切り文字の違いを吸収します。同一レイヤーに同じ内容の候補が複数あり、明示したフレームや長さでも特定できない場合は差分の適用を停止します。
+
+`apply_edit` / `reconcile_edit` に `expected_plan_hash` を指定すると、事前に確認した `plan_edit` の SHA-256 と一致しない計画はホストへの通信前に拒否します。`plan_edit` が返す `snapshot_hash` を `expected_snapshot_hash` として渡すと、素材やプロジェクト設定の確認後にもタイムラインを読み直し、変更を検出した場合は最初の追加前に停止します。ホストがライブタイムラインIDを返す場合はハッシュに含めるため、同じアイテム一覧を持つ別のタイムラインに切り替えた場合も再プレビューが必要です。
 
 `plan_edit` は常にプレビューのみで、`reconcile_edit` は適用します。`reconcile_edit` に `dry_run=true`、`plan_edit` に `dry_run=false` を指定すると入力エラーにして、意図と異なる処理を防ぎます。
+
+既存のボイスと計画のレイヤー・セリフが一致し、既存ボイスのキャラ名を確認できない場合は、`EDIT_STATE_CONFLICT` で追加前に停止します。特定の別フレームに同じセリフを配置する場合は、計画でそのフレームを明示できます。
 
 `apply_edit` はシーンをtransactionにします。あるシーンの追加が失敗すると、**そのシーンで追加したアイテムだけ削除**し、先に完了したシーンは残します。`atomic_scenes=false` で旧来どおり部分追加を残すこともできます。通信失敗（追加できたか不明）では自動削除しません。
 Voice の実際の長さが計画より伸びて次のシーンの開始位置を越えた場合は、`SCENE_BOUNDARY_CONFLICT` で次のシーンを追加せず停止します。先に完了したシーンの `details` と実終端を返すので、計画の区間を調整してから再適用してください。
@@ -291,6 +295,12 @@ action="get_info", sub_action="edit_state"
 
 対応タイプ: `video` / `audio` / `bgm` / `se` / `image` / `text` / `subtitle` / `dialogue` / `voice` / `tachie` / `face`。
 追加予定のメディア素材は `plan_edit` 時に YMM4 側の `/api/media/info` で存在を確認します。存在しなければ `SOURCE_MISSING` で計画を不合格とし、`apply_edit` は編集前に停止します。YMM4 側で確認できない場合は `SOURCE_CHECK_UNAVAILABLE` を返し、適用は安全のため停止します。
+
+字幕・立ち絵などを再利用して編集を続ける場合も、YMM4が返す開始位置と実尺を使います。既存アイテムの開始位置や実尺を確認できない場合、後続の書き込みを停止します。
+
+尺を省略した動画・音声を再利用または追加するときは、YMM4が返す開始位置と実尺で後続の配置を計算します。実尺が不明な既存素材は `MEDIA_TIMING_UNVERIFIED` として報告します。追加した素材の実尺を確認できなければ `EDIT_ADD_PLACEMENT_UNVERIFIED` を返し、後続のアイテム追加やバインディング保存を中止します。
+
+字幕・テキスト・セリフは、YMM4のタイムライン上のアイテム種別と本文を計画と照合します。追加応答が本文の不一致を示す場合は後続の編集を中止し、読み戻しで不一致が見つかった場合は再適用情報を保存しません。
 映像・音声QAと修正回数制限はこのスライスの対象外です。
 
 #### キーフレーム
