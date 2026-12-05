@@ -49,6 +49,17 @@ class AssetQaTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(issue["path"], "C:/clip.mp4")
         self.assertEqual(issue["item_ids"], ["v"])
 
+    async def test_gate_reports_an_unverifiable_source_without_probing_it(self):
+        items = {"count": 1, "items": [
+            {"item_id": "v", "type": "VideoItem", "source_path": "C:/media/./clip.mp4",
+             "frame": 0, "length": 10, "layer": 1}
+        ]}
+        with patch.object(server, "ymm4_get", AsyncMock(return_value=items)) as host:
+            result = await server.dispatch({"action": "qa_gate", "assets_check": {}})
+        self.assertEqual(result["decision"], "repair")
+        self.assertEqual(result["qa"]["issues"][0]["code"], "ASSET_SOURCE_UNKNOWN")
+        self.assertEqual([call.args[0] for call in host.await_args_list], ["/items", "/items"])
+
     async def test_gate_checks_assets_from_the_same_snapshot_as_timeline_structure(self):
         original = {"count": 1, "items": [{"item_id": "v", "type": "VideoItem",
                                            "source_path": "C:/missing.mp4", "frame": 0,

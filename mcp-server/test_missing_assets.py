@@ -84,6 +84,43 @@ class MissingAssetTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result["item_id"], "duplicate")
         get.assert_awaited_once_with("/items")
 
+    async def test_asset_inventory_requires_a_valid_id_for_each_media_item(self):
+        good = {"item_id": "good", "type": "VideoItem", "source_path": "/media/ok.mp4"}
+        for item_id in (None, " padded ", 42):
+            invalid = {**good, "item_id": item_id}
+            snapshot = {"count": 2, "items": [good, invalid]}
+
+            async def get(path):
+                if path == "/items":
+                    return snapshot
+                requested = parse_qs(urlsplit(path).query)["path"][0]
+                return {"success": True, "exists": True, "path": requested}
+
+            with self.subTest(item_id=item_id), patch.object(
+                    server, "ymm4_get", AsyncMock(side_effect=get)) as host:
+                result = await server.dispatch({"action": "get_info", "sub_action": "missing_assets"})
+                self.assertFalse(result["success"])
+                self.assertEqual(result["error_code"], "ASSET_ITEM_ID_UNAVAILABLE")
+                self.assertEqual(result["index"], 1)
+                host.assert_awaited_once_with("/items")
+
+    async def test_ambiguous_path_is_unknown_even_if_the_host_could_open_it(self):
+        source = "/media/old/../clip.mp4"
+        snapshot = {"count": 1, "items": [
+            {"item_id": "video", "type": "VideoItem", "source_path": source}]}
+
+        async def get(path):
+            if path == "/items":
+                return snapshot
+            return {"success": True, "exists": True, "path": "/media/clip.mp4"}
+
+        with patch.object(server, "ymm4_get", AsyncMock(side_effect=get)) as host:
+            result = await server.dispatch({"action": "get_info", "sub_action": "missing_assets"})
+        self.assertFalse(result["complete"])
+        self.assertEqual(result["checked_count"], 0)
+        self.assertEqual(result["unknown_source_item_ids"], ["video"])
+        host.assert_awaited_once_with("/items")
+
     async def test_deduplicates_paths_and_reports_unknown_sources(self):
         items = {"success": True, "items": [
             {"item_id": "a", "type": "VideoItem", "source_path": "C:/Media/x.mp4"},

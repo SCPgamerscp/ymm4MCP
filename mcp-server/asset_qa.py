@@ -99,6 +99,14 @@ def _ambiguous_posix_path(path: str) -> bool:
     return any(part in ("", ".", "..") for part in parts[1:])
 
 
+def _valid_source_path(path: object) -> bool:
+    return (isinstance(path, str) and is_absolute_media_path(path) and path.strip() == path
+            and not _unsafe_controls(path) and not _path_too_long(path)
+            and not _oversized_path_component(path) and not path.endswith("/")
+            and not (ntpath.splitdrive(path)[0] and path.endswith("\\"))
+            and not (_ambiguous_windows_path(path) or _ambiguous_posix_path(path)))
+
+
 def source_path_key(path: str) -> str:
     """Match Windows path aliases without folding distinct POSIX paths."""
     if ntpath.splitdrive(path)[0]:
@@ -138,15 +146,18 @@ async def inspect_timeline_assets(snapshot: object, get) -> dict:
         return problem
     sources = {}
     unknown = []
-    for item in snapshot["items"]:
+    for index, item in enumerate(snapshot["items"]):
         if not scene_media.is_known_item_type(item.get("type"), ("videoitem", "audioitem", "imageitem")):
             continue
+        item_id = item.get("item_id")
+        if not _valid_item_id(item_id):
+            return {"success": False, "error_code": "ASSET_ITEM_ID_UNAVAILABLE", "index": index}
         path = item.get("source_path")
-        if not is_absolute_media_path(path):
-            unknown.append(item.get("item_id"))
+        if not _valid_source_path(path):
+            unknown.append(item_id)
             continue
         sources.setdefault(source_path_key(path),
-                           {"path": path, "item_ids": []})["item_ids"].append(item.get("item_id"))
+                           {"path": path, "item_ids": []})["item_ids"].append(item_id)
     if len(sources) > 100:
         return {"success": False, "error_code": "ASSET_CHECK_LIMIT_EXCEEDED", "count": len(sources)}
     missing = []
@@ -162,7 +173,7 @@ async def inspect_timeline_assets(snapshot: object, get) -> dict:
                 "error" in info or "error_code" in info or
                 info.get("outcome_unknown", False) is not False or
                 type(info.get("exists")) is not bool or
-                not is_absolute_media_path(reported_path) or
+                not _valid_source_path(reported_path) or
                 source_path_key(reported_path) != source_key):
             unchecked.append(source)
         elif not info["exists"]:
@@ -203,17 +214,7 @@ def report(availability: dict) -> dict:
         seen_item_ids.add(item_id)
 
     for source in [*missing, *unchecked]:
-        if (not isinstance(source, dict) or not isinstance(source.get("path"), str) or
-                source["path"].strip() != source["path"] or
-                _unsafe_controls(source["path"]) or
-                _path_too_long(source["path"]) or
-                _oversized_path_component(source["path"]) or
-                (source["path"].endswith("/") or
-                 (ntpath.splitdrive(source["path"])[0] and
-                  source["path"].endswith("\\"))) or
-                not is_absolute_media_path(source["path"]) or
-                (_ambiguous_windows_path(source["path"]) or
-                 _ambiguous_posix_path(source["path"]))):
+        if not isinstance(source, dict) or not _valid_source_path(source.get("path")):
             raise ValueError("asset source entries require a valid path")
         item_ids = source.get("item_ids")
         if not isinstance(item_ids, list) or not item_ids:
