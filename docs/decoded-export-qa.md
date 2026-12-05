@@ -36,13 +36,17 @@ MCPの `get_info/decoded_export_qa` は、Python MCPサーバーが動いてい�
 
 `expected_video_codec` / `expected_audio_codec` を指定すると、全ての映像/音声トラックのFFprobe `codec_name` を照合します。例: `h264`, `hevc`, `aac`, `opus`。未取得なら `EXPORT_VIDEO_CODEC_UNKNOWN` / `EXPORT_AUDIO_CODEC_UNKNOWN`、不一致なら `EXPORT_VIDEO_CODEC_MISMATCH` / `EXPORT_AUDIO_CODEC_MISMATCH`（いずれもerror）です。指定する名前は小文字英数字・アンダースコアのみ（1〜32文字）です。音声コーデックを指定すると音声トラックは必須になります。
 
-`max_black_seconds` / `max_silence_seconds` / `max_freeze_seconds` を指定すると、**実際に観測した**各黒画面・無音・静止区間が閾値を超えた場合、`EXPORT_BLACK_DURATION_EXCEEDED` / `EXPORT_SILENCE_DURATION_EXCEEDED` / `EXPORT_FREEZE_DURATION_EXCEEDED`（error）として不合格にします。閾値は0〜900秒です。未指定時は従来どおり警告のみです。複数のサンプル窓で重複観測した同一区間は結合後に判定します。**サンプル検証だけでは未観測区間の品質を保証できません**。全尺の品質条件を検証したい場合は `full_decode:true` と `full_signal_scan:true` を併用してください。
+`max_black_seconds` / `max_silence_seconds` / `max_freeze_seconds` を指定すると、**実際に観測した**各黒画面・無音・静止区間が閾値を超えた場合、`EXPORT_BLACK_DURATION_EXCEEDED` / `EXPORT_SILENCE_DURATION_EXCEEDED` / `EXPORT_FREEZE_DURATION_EXCEEDED`（error）として不合格にします。閾値は0〜900秒です。未指定時は従来どおり警告のみです。複数のサンプル窓で重複観測した同一区間は結合後に判定します。 `max_black_seconds` 指定時は、黒画面のまま終了した映像について、最後のフレームの表示時間も判定に含めます。 黒画面・無音の閾値を指定すると、隣り合うサンプルにまたがる黒画面や無音は、各断片が閾値より短くても、連続区間として結合してから判定します。**サンプル検証だけでは未観測区間の品質を保証できません**。全尺の品質条件を検証したい場合は `full_decode:true` と `full_signal_scan:true` を併用してください。
 
-さらに `expected_video_frames`（1〜1,000,000,000）を指定すると、全映像トラックのFFprobe `nb_frames` と照合します。フレーム数不明なら `EXPORT_VIDEO_FRAME_COUNT_UNKNOWN`、不一致なら `EXPORT_VIDEO_FRAME_COUNT_MISMATCH`（error）です。VFRやコンテナによっては `nb_frames` が得られないため、必須の場合のみ指定してください。
+`max_silence_seconds` に1ミリ秒未満の上限を指定した場合も、デコードした音声で観測できる無音を検出します。動画上の区間座標と `duration_seconds` は秒単位で、小数点以下最大6桁まで報告します。
+
+`max_freeze_seconds` を指定してサンプル検証を行う場合、隣り合うサンプルの重なりが短い箇所では、境界をまたぐサンプルを追加します。境界をまたいで同じ静止画が続くことを観測できた場合は1区間として判定し、画面が切り替わる場合は別々に測定します。
+
+さらに `expected_video_frames`（1〜1,000,000,000）を指定すると、全映像トラックのフレーム数を照合します。サンプル検証ではFFprobeの `nb_frames`（`reported_frames`）を使います。`full_decode:true` では、フレームを複製・間引きせずにデコードして得た実測値（`decoded_frames`）を使います。コンテナに `nb_frames` がない可変フレームレート動画でも、全尺デコードの実測値が一致すれば検証できます。フレーム数不明なら `EXPORT_VIDEO_FRAME_COUNT_UNKNOWN`、不一致なら `EXPORT_VIDEO_FRAME_COUNT_MISMATCH`（error）です。
 
 `min_audio_peak_dbfs` / `max_audio_peak_dbfs`（各 -120〜12dBFS）を指定すると、**各サンプル**の最大サンプルピークが下限未満・上限超過の場合に `EXPORT_SAMPLE_AUDIO_PEAK_TOO_LOW` / `EXPORT_SAMPLE_AUDIO_PEAK_TOO_HIGH`（error）にします。ピークが測定不能な場合は `EXPORT_SAMPLE_AUDIO_PEAK_UNVERIFIABLE`（error）で、完全無音の `-inf` は下限を下回るものとして扱います。ピーク値はLUFS/True Peakではなく、音量感や歪みの確定診断ではありません。
 
-`max_stereo_imbalance_db`（0〜120dB）は、ステレオ音声の左右サンプルピーク差が上限を超えた場合に `EXPORT_SAMPLE_STEREO_IMBALANCE_EXCEEDED`（error）にします。左右の測定値が揃わない場合は `EXPORT_SAMPLE_STEREO_METRICS_UNAVAILABLE`（error）です。チャンネル数が不明・ステレオ以外の場合は `EXPORT_SAMPLE_STEREO_CHANNELS_UNVERIFIABLE`（error）です。音声品質ゲートを指定すると `require_audio:false` でも音声ストリームが必須になります。片側が完全無音で他方に音がある場合も不合格になります。
+`max_stereo_imbalance_db`（0〜120dB）は、ステレオ音声の左右サンプルピーク差が上限を超えた場合に `EXPORT_SAMPLE_STEREO_IMBALANCE_EXCEEDED`（error）にします。左右の測定値が揃わない場合や、デコード時に左右以外のチャンネルも報告された場合は `EXPORT_SAMPLE_STEREO_METRICS_UNAVAILABLE`（error）です。チャンネル数が不明・ステレオ以外の場合は `EXPORT_SAMPLE_STEREO_CHANNELS_UNVERIFIABLE`（error）です。音声品質ゲートを指定すると `require_audio:false` でも音声ストリームが必須になります。片側が完全無音で他方に音がある場合も不合格になります。
 
 `require_audio_peak_metrics:true` は、デコードに成功した音声サンプルでもFFmpeg `astats` の有効なピーク測定が存在しない場合に `EXPORT_SAMPLE_AUDIO_METRICS_UNAVAILABLE`（error）を返します。完全無音を示す `-inf` は有効な測定値です。既定は `false` で互換性を維持します。すべて `qa_gate.decoded_export_check` でも指定できます。
 
@@ -70,7 +74,7 @@ MCPの `get_info/decoded_export_qa` は、Python MCPサーバーが動いてい�
 {"action":"qa_gate","decoded_export_check":{"path":"C:/Videos/final.mp4","full_decode":true,"min_integrated_lufs":-24,"max_integrated_lufs":-12,"max_true_peak_dbtp":-1}}
 ```
 
-`true_peaks` に `[{"stream_ordinal":0,"true_peak_dbtp":-2.1}]` を返します。上限超過は `EXPORT_TRUE_PEAK_EXCEEDED`（error）です。測定失敗や時間切れはLUFSと同じエラーで不合格です。LUFSとTrue Peakの両方を指定しても、同一トラックのFFmpeg全尺測定は**1回**だけ実行します。`full_decode:true` が必須で、無指定時の追加測定はありません。これは**出力音声を変更・正規化する機能ではなく、完成ファイルの検品**です。トラック別のピークであり、複数トラックを再生時にミックスした合成ピークの保証ではありません。
+`true_peaks` に `[{"stream_ordinal":0,"true_peak_dbtp":-2.1}]` を返します。上限超過は `EXPORT_TRUE_PEAK_EXCEEDED`（error）です。 短い音声などでLUFSが測れなくても、有効なTrue Peakは判定に使います。完全無音は `true_peak_dbtp: null` と `silent: true` を返します。LUFSの閾値を指定した場合は、LUFSの測定不能もエラーとして報告します。測定失敗や時間切れはLUFSと同じエラーで不合格です。LUFSとTrue Peakの両方を指定しても、同一トラックのFFmpeg全尺測定は**1回**だけ実行します。`full_decode:true` が必須で、無指定時の追加測定はありません。これは**出力音声を変更・正規化する機能ではなく、完成ファイルの検品**です。トラック別のピークであり、複数トラックを再生時にミックスした合成ピークの保証ではありません。
 
 ## オプション：全トラックの末尾までの継続確認
 
@@ -108,9 +112,15 @@ MCPの `get_info/decoded_export_qa` は、Python MCPサーバーが動いてい�
 {"action":"get_info","sub_action":"decoded_export_qa","path":"C:/Videos/final.mp4","full_decode":true,"full_signal_scan":true}
 ```
 
-`qa_gate.decoded_export_check` にも同じ2フラグを指定できます。成功時は `signal_scope:"full"` となり、`black_frames` / `frozen_frames` / `long_silences` に動画全尺の検出候補を返します。これらは演出として意図的な場合があるため**警告**であり、自動的に不合格にはしません。ストリームの開始時刻がずれる場合も動画時刻へ補正します。サンプル由来の重複検出区間は統合します。
+`qa_gate.decoded_export_check` にも同じ2フラグを指定できます。成功時は `signal_scope:"full"` となり、`black_frames` / `frozen_frames` / `long_silences` に動画全尺の検出候補を返します。これらは演出として意図的な場合があるため**警告**であり、自動的に不合格にはしません。ストリームの開始時刻がずれる場合も動画時刻へ補正します。黒画面と無音はサンプルとの重複を統合し、静止区間は全尺走査で観測した境界を使用します。
 
-全尺信号走査も15分の全尺デコード予算を共有し、フィルタ失敗・タイムアウト・不正な診断は `EXPORT_FULL_SIGNAL_FAILED` / `EXPORT_FULL_SIGNAL_TIMEOUT` / `EXPORT_FULL_SIGNAL_TIMESTAMP_INVALID` で不合格になります。`full_signal_scan` 単独指定は拒否します。処理時間とCPU負荷が増えるため、既定値は `false` です。音量ピーク・左右チャンネルの `astats` は引き続きサンプル区間のみです。
+全尺信号走査も15分の全尺デコード予算を共有し、フィルタ失敗・タイムアウト・不正な診断は `EXPORT_FULL_SIGNAL_FAILED` / `EXPORT_FULL_SIGNAL_TIMEOUT` / `EXPORT_FULL_SIGNAL_TIMESTAMP_INVALID` で不合格になります。`full_signal_scan` 単独指定は拒否します。処理時間とCPU負荷が増えるため、既定値は `false` です。
+
+`max_silence_seconds` を指定した場合、サンプル検査と全尺走査の両方で、音声のタイムスタンプが約1ミリ秒以上飛んだ区間を無音として測定します。音量のピーク値は、補正前にデコードしたサンプルを使います。
+
+`max_audio_peak_dbfs` も指定すると、全尺走査で各音声トラックの全チャンネルを計測し、最大サンプルピークを `full_audio_peaks` に返します。完全無音の値は `null` です。上限を超えたトラックは `EXPORT_FULL_AUDIO_PEAK_TOO_HIGH`、全チャンネルの値を確認できない場合は `EXPORT_FULL_AUDIO_PEAK_UNVERIFIABLE` で不合格にします。`min_audio_peak_dbfs` と `audio_peak_db` はサンプル区間を対象とします。
+
+`max_stereo_imbalance_db` を指定した全尺走査は、各トラックの全尺で得た左右それぞれの最大サンプルピークとその差を `full_stereo_peaks` に返します。差が上限を超えた場合は `EXPORT_FULL_STEREO_IMBALANCE_EXCEEDED`、左右両方の値を確認できない場合は `EXPORT_FULL_STEREO_METRICS_UNAVAILABLE` で不合格にします。完全無音のチャンネルのピークは `null` で、両側が無音なら差は0、片側だけが無音なら差は `null` となり不合格です。全尺の最大値が左右で同等でも、任意の短い区間に限った左右差はサンプル窓内でのみ判定します。
 
 **重要な制約:** 通常の `full_decode:true` だけでは黒画面・無音・フリーズの検出はサンプル範囲のみ（`signal_scope:"sampled_only"`）です。全尺信号走査を指定しても、字幕の見切れ・意図的な演出かどうか・True Peak / LUFS・主観的品質は判定できません。YMM4実機での再生確認と併用してください。
 

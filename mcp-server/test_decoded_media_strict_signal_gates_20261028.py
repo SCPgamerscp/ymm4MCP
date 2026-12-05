@@ -22,7 +22,7 @@ class StrictSignalGateTests(unittest.TestCase):
                     "duration": "4"}]
         if include_audio:
             streams.append({"codec_type": "audio", "start_time": "0",
-                            "duration": "4", "channels": 2})
+                            "duration": "4", "channels": 2, "sample_rate": "48000"})
         metadata = {"format": {"duration": "4", "start_time": "0"},
                     "streams": streams}
         commands = []
@@ -76,14 +76,14 @@ class StrictSignalGateTests(unittest.TestCase):
         self.assertIn("silencedetect=noise=-50dB:d=0.250000",
                       self.filters(commands, "-af")[0])
 
-    def test_zero_tolerance_uses_bounded_one_millisecond_minimum(self):
+    def test_zero_tolerance_uses_one_audio_sample_and_bounded_video_minima(self):
         report, commands = self.inspect_with_commands(
             max_black_seconds=0, max_freeze_seconds=0, max_silence_seconds=0)
         self.assertTrue(report["passed"], report)
         self.assertIn("blackdetect=d=0.001000", self.filters(commands, "-vf")[0])
         self.assertIn("freezedetect=n=-60dB:d=0.001000",
                       self.filters(commands, "-vf")[0])
-        self.assertIn("silencedetect=noise=-50dB:d=0.001000",
+        self.assertIn("silencedetect=noise=-50dB:d=0.000021",
                       self.filters(commands, "-af")[0])
 
     def test_default_thresholds_preserve_legacy_detection_minima(self):

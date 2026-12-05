@@ -42,13 +42,29 @@ try {
     $global:mode = ''
     $global:callCount = 0
 
+    function Invoke-RestMethod {
+        [CmdletBinding()]
+        param([string]$Uri, [int]$TimeoutSec)
+        if ($Uri -cne 'https://api.github.com/repos/manju-summoner/YukkuriMovieMaker4/releases/tags/v4.57.0.1' -or
+            $TimeoutSec -ne 30) {
+            throw 'Downloader must resolve a pinned official YMM4 release with a timeout'
+        }
+        return @{
+            tag_name = 'v4.57.0.1'
+            assets = @(
+                @{ name = 'YukkuriMovieMaker_v4.57.0.1.zip' }
+                @{ name = 'YukkuriMovieMaker_v4.57.0.1_Lite.zip' }
+            )
+        }
+    }
+
     # Function shadowing deliberately replaces the HTTP transport only. The
     # actual helper's retry, ZIP verification and extraction run unchanged.
     function Invoke-WebRequest {
         [CmdletBinding()]
         param([string]$Uri, [string]$OutFile, [int]$TimeoutSec, [switch]$Resume)
-        if ($Uri -ne 'https://files.manjubox.net/YukkuriMovieMaker_v4_Lite.zip') {
-            throw 'Downloader changed its official source'
+        if ($Uri -cne 'https://github.com/manju-summoner/YukkuriMovieMaker4/releases/download/v4.57.0.1/YukkuriMovieMaker_v4.57.0.1_Lite.zip') {
+            throw 'Downloader must use the Lite archive from the pinned official release'
         }
         if (-not $Resume -or $TimeoutSec -ne 300) {
             throw 'Downloader must use bounded resumable requests'
