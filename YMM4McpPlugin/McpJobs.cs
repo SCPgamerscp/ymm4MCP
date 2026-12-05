@@ -12,6 +12,8 @@ namespace YMM4McpPlugin
 {
     public partial class McpHttpServer
     {
+        private const int PersistedJobHistoryLimit = 30;
+        private const int RecentJobListLimit = 50;
         private static readonly Regex JobIdPattern = new("^job_[A-Za-z0-9]{8,64}$", RegexOptions.Compiled);
         private static readonly JsonSerializerOptions JobJson = new()
         {
@@ -59,12 +61,16 @@ namespace YMM4McpPlugin
         {
             lock (_jobsLock)
             {
+                var recovery = _jobs.Values.Where(NeedsRecoverySnapshot).ToArray();
+                int historySlots = Math.Max(0, RecentJobListLimit - recovery.Length);
+                var history = _jobs.Values.Where(job => !NeedsRecoverySnapshot(job))
+                    .OrderByDescending(job => job.UpdatedAt, StringComparer.Ordinal)
+                    .Take(historySlots);
                 return new
                 {
                     success = true,
-                    jobs = _jobs.Values
-                        .OrderByDescending(j => j.UpdatedAt)
-                        .Take(50)
+                    jobs = recovery.Concat(history)
+                        .OrderByDescending(job => job.UpdatedAt, StringComparer.Ordinal)
                         .Select(DescribeJob)
                         .ToArray()
                 };
@@ -88,13 +94,21 @@ namespace YMM4McpPlugin
             {
                 if (!_jobs.TryGetValue(id, out job))
                     return Failure("JOB_NOT_FOUND", "ジョブが見つかりません: " + id);
-                if (job.Status is "completed" or "cancelled")
+                if (!IsActiveJob(job) || job.CancelRequested)
                     return DescribeJob(job);
                 job.CancelRequested = true;
+                if (job.Status == "queued")
+                {
+                    job.Status = "cancelled";
+                    job.Phase = "cancelled";
+                }
+                job.Message = "キャンセル要求を受け付けました";
+                job.UpdatedAt = DateTime.UtcNow.ToString("o");
             }
             try { job.Cts.Cancel(); } catch { }
-            UpdateJob(job, job.Status == "queued" ? "cancelled" : job.Status, message: "キャンセル要求を受け付けました");
-            return DescribeJob(job);
+            PersistJobs();
+            lock (_jobsLock)
+                return DescribeJob(job);
         }
 
         private object ResumeJob(string id)
@@ -123,7 +137,7 @@ namespace YMM4McpPlugin
                 if (snapshots == null) return;
                 lock (_jobsLock)
                 {
-                    foreach (var snap in snapshots.TakeLast(30))
+                    foreach (var snap in snapshots)
                     {
                         // A corrupt entry must not prevent restoring valid jobs.
                         if (snap == null || !JobSnapshotSafety.IsRestorable(
@@ -159,12 +173,20 @@ namespace YMM4McpPlugin
             List<McpJob> running;
             lock (_jobsLock)
             {
-                running = _jobs.Values.Where(j => j.Status is "queued" or "running").ToList();
+                running = _jobs.Values.Where(IsActiveJob).ToList();
+                // Record the shutdown before cancellation wakes old workers.
+                foreach (var job in running)
+                {
+                    job.Status = "interrupted";
+                    job.Phase = "interrupted";
+                    job.Message = "サーバー停止により中断";
+                    job.ErrorCode = "JOB_INTERRUPTED";
+                    job.UpdatedAt = DateTime.UtcNow.ToString("o");
+                }
             }
             foreach (var job in running)
             {
                 try { job.Cts.Cancel(); } catch { }
-                UpdateJob(job, "interrupted", phase: "interrupted", message: "サーバー停止により中断", errorCode: "JOB_INTERRUPTED");
             }
             PersistJobs();
         }
@@ -175,19 +197,38 @@ namespace YMM4McpPlugin
             // concurrent progress updates can publish older state after newer state.
             lock (_persistJobsLock)
             {
-                try
+                lock (_jobsLock)
                 {
-                    McpSettings.PrepareDirectory();
-                    JobSnapshot[] snapshots;
-                    lock (_jobsLock)
-                    {
-                        snapshots = _jobs.Values.OrderByDescending(j => j.UpdatedAt).Take(30).Select(JobSnapshot.From).ToArray();
-                    }
-                    JobSnapshotSafety.WriteAtomic(JobsFilePath, JsonSerializer.Serialize(snapshots, JobJson));
+                    TryWriteJobsSnapshot(_jobs.Values);
                 }
-                catch (Exception ex) { Log("ジョブ保存に失敗: " + ex.Message); }
             }
         }
+
+        private bool TryWriteJobsSnapshot(IEnumerable<McpJob> jobs, McpJob? resumedFrom = null,
+            string? resumedJobId = null)
+        {
+            try
+            {
+                McpSettings.PrepareDirectory();
+                // Retention for finished history must not evict recoverable work.
+                var ordered = jobs.OrderByDescending(job => job.UpdatedAt, StringComparer.Ordinal).ToArray();
+                var snapshots = ordered.Where(NeedsRecoverySnapshot)
+                    .Concat(ordered.Where(job => !NeedsRecoverySnapshot(job)).Take(PersistedJobHistoryLimit))
+                    .Select(job => JobSnapshot.From(job,
+                        ReferenceEquals(job, resumedFrom) ? resumedJobId : job.ResumedJobId))
+                    .ToArray();
+                JobSnapshotSafety.WriteAtomic(JobsFilePath, JsonSerializer.Serialize(snapshots, JobJson));
+                return true;
+            }
+            catch (Exception ex)
+            {
+                Log("ジョブ保存に失敗: " + ex.Message);
+                return false;
+            }
+        }
+
+        private static bool NeedsRecoverySnapshot(McpJob job)
+            => job.Status is "queued" or "running" or "interrupted";
 
         private McpJob? FindIdempotentJob(string? key)
         {
@@ -200,16 +241,51 @@ namespace YMM4McpPlugin
             return null;
         }
 
-        private McpJob CreateJob(string kind, Dictionary<string, object?> request, string? idempotencyKey,
-            out bool created, out bool conflict)
+        private McpJob? CreateJob(string kind, Dictionary<string, object?> request, string? idempotencyKey,
+            ExportProjectIdentity source,
+            out bool created, out string? errorCode, McpJob? resumedFrom = null)
         {
+            lock (_persistJobsLock)
             lock (_jobsLock)
             {
+                created = false;
+                errorCode = null;
+                if (resumedFrom != null)
+                {
+                    if (!_jobs.TryGetValue(resumedFrom.Id, out var previous) || !ReferenceEquals(previous, resumedFrom))
+                    {
+                        errorCode = "JOB_NOT_FOUND";
+                        return null;
+                    }
+                    if (resumedFrom.ResumedJobId is string successorId)
+                    {
+                        if (_jobs.TryGetValue(successorId, out var successor)
+                            && successor.IdempotencyKey == idempotencyKey
+                            && SameJobRequest(successor, kind, request, source))
+                            return successor;
+                        errorCode = "JOB_RESUME_HISTORY_EXPIRED";
+                        return null;
+                    }
+                }
                 if (!string.IsNullOrEmpty(idempotencyKey) && _jobKeys.TryGetValue(idempotencyKey, out var existingId)
                     && _jobs.TryGetValue(existingId, out var existing))
                 {
-                    created = false;
-                    conflict = !SameJobRequest(existing, kind, request);
+                    if (!SameJobRequest(existing, kind, request, source))
+                    {
+                        errorCode = "IDEMPOTENCY_KEY_CONFLICT";
+                        return null;
+                    }
+                    // An older snapshot can still have a retained successor
+                    // indexed by the original synthetic resume key.
+                    if (resumedFrom != null)
+                    {
+                        if (!TryWriteJobsSnapshot(_jobs.Values, resumedFrom, existing.Id))
+                        {
+                            errorCode = "JOB_PERSIST_FAILED";
+                            return null;
+                        }
+                        resumedFrom.ResumedJobId = existing.Id;
+                    }
                     return existing;
                 }
                 var job = new McpJob
@@ -221,14 +297,24 @@ namespace YMM4McpPlugin
                     CreatedAt = DateTime.UtcNow.ToString("o"),
                     UpdatedAt = DateTime.UtcNow.ToString("o"),
                     IdempotencyKey = idempotencyKey,
+                    ExportSource = source,
                     Request = request
                 };
+                // Publish only after saving. An idempotent retry may otherwise
+                // return this job before the worker has recorded it on disk.
+                if (!TryWriteJobsSnapshot(_jobs.Values.Prepend(job), resumedFrom, job.Id))
+                {
+                    job.Cts.Dispose();
+                    errorCode = "JOB_PERSIST_FAILED";
+                    return null;
+                }
+                if (resumedFrom != null)
+                    resumedFrom.ResumedJobId = job.Id;
                 _jobs[job.Id] = job;
                 if (!string.IsNullOrEmpty(idempotencyKey))
                     _jobKeys[idempotencyKey] = job.Id;
                 PruneJobsLocked();
                 created = true;
-                conflict = false;
                 return job;
             }
         }
@@ -236,8 +322,9 @@ namespace YMM4McpPlugin
         private void PruneJobsLocked()
         {
             if (_jobs.Count <= 80) return;
-            foreach (var old in _jobs.Values.Where(j => j.Status is "completed" or "failed" or "cancelled" or "interrupted")
-                         .OrderBy(j => j.UpdatedAt).Take(_jobs.Count - 50).ToArray())
+            var history = _jobs.Values.Where(job => !NeedsRecoverySnapshot(job)).ToArray();
+            if (history.Length <= 80) return;
+            foreach (var old in history.OrderBy(job => job.UpdatedAt, StringComparer.Ordinal).Take(history.Length - 50))
             {
                 _jobs.Remove(old.Id);
                 if (!string.IsNullOrEmpty(old.IdempotencyKey))
@@ -246,11 +333,14 @@ namespace YMM4McpPlugin
             }
         }
 
-        private void UpdateJob(McpJob job, string? status = null, string? phase = null, int? progress = null,
+        private static bool IsActiveJob(McpJob job) => job.Status is "queued" or "running";
+
+        private bool UpdateJob(McpJob job, string? status = null, string? phase = null, int? progress = null,
             string? message = null, string? error = null, string? errorCode = null, object? result = null, object? checkpoint = null)
         {
             lock (_jobsLock)
             {
+                if (!IsActiveJob(job)) return false;
                 if (status != null) job.Status = status;
                 if (phase != null) job.Phase = phase;
                 if (progress != null) job.Progress = Math.Clamp(progress.Value, 0, 100);
@@ -262,19 +352,25 @@ namespace YMM4McpPlugin
                 job.UpdatedAt = DateTime.UtcNow.ToString("o");
             }
             PersistJobs();
+            return true;
         }
 
-        private void RunJob(McpJob job, Func<McpJob, CancellationToken, Task> work)
+        private Task RunJob(McpJob job, Func<McpJob, CancellationToken, Task> work)
         {
-            _ = Task.Run(async () =>
+            return Task.Run(async () =>
             {
                 try
                 {
-                    UpdateJob(job, "running", phase: "waiting_for_edit_lock", progress: 1, message: "編集ロック待ち");
+                    if (!UpdateJob(job, "running", phase: "waiting_for_edit_lock", progress: 1, message: "編集ロック待ち"))
+                        return;
                     await _editGate.WaitAsync(job.Cts.Token);
                     try
                     {
-                        if (job.CancelRequested) throw new OperationCanceledException();
+                        lock (_jobsLock)
+                        {
+                            if (!IsActiveJob(job)) return;
+                            if (job.CancelRequested) throw new OperationCanceledException(job.Cts.Token);
+                        }
                         await work(job, job.Cts.Token);
                     }
                     finally
@@ -310,6 +406,8 @@ namespace YMM4McpPlugin
             created_at = job.CreatedAt,
             updated_at = job.UpdatedAt,
             idempotency_key = job.IdempotencyKey,
+            resumed_job_id = job.ResumedJobId,
+            source_project_path = job.ExportSource?.ProjectPath,
             request = job.Request,
             checkpoint = job.Checkpoint,
             result = job.Result,
@@ -329,6 +427,8 @@ namespace YMM4McpPlugin
             public string CreatedAt { get; init; } = "";
             public string UpdatedAt { get; set; } = "";
             public string? IdempotencyKey { get; init; }
+            public string? ResumedJobId { get; set; }
+            public ExportProjectIdentity? ExportSource { get; init; }
             public Dictionary<string, object?> Request { get; init; } = new();
             public object? Result { get; set; }
             public object? Checkpoint { get; set; }
@@ -349,11 +449,14 @@ namespace YMM4McpPlugin
             public string CreatedAt { get; set; } = "";
             public string UpdatedAt { get; set; } = "";
             public string? IdempotencyKey { get; set; }
+            public string? ResumedJobId { get; set; }
+            public JsonElement? ExportSource { get; set; }
             public Dictionary<string, JsonElement>? Request { get; set; }
             public JsonElement? Result { get; set; }
             public JsonElement? Checkpoint { get; set; }
+            public bool CancelRequested { get; set; }
 
-            public static JobSnapshot From(McpJob job) => new()
+            public static JobSnapshot From(McpJob job, string? resumedJobId) => new()
             {
                 Id = job.Id,
                 Kind = job.Kind,
@@ -366,9 +469,12 @@ namespace YMM4McpPlugin
                 CreatedAt = job.CreatedAt,
                 UpdatedAt = job.UpdatedAt,
                 IdempotencyKey = job.IdempotencyKey,
+                ResumedJobId = resumedJobId,
+                ExportSource = job.ExportSource == null ? null : JsonSerializer.SerializeToElement(job.ExportSource, JobJson),
                 Request = JsonSerializer.SerializeToElement(job.Request).Deserialize<Dictionary<string, JsonElement>>(),
                 Result = job.Result == null ? null : JsonSerializer.SerializeToElement(job.Result),
-                Checkpoint = job.Checkpoint == null ? null : JsonSerializer.SerializeToElement(job.Checkpoint)
+                Checkpoint = job.Checkpoint == null ? null : JsonSerializer.SerializeToElement(job.Checkpoint),
+                CancelRequested = job.CancelRequested
             };
 
             public McpJob ToJob()
@@ -392,9 +498,12 @@ namespace YMM4McpPlugin
                     CreatedAt = CreatedAt,
                     UpdatedAt = UpdatedAt,
                     IdempotencyKey = IdempotencyKey,
+                    ResumedJobId = ResumedJobId,
+                    ExportSource = ExportProjectIdentity.ReadSnapshot(ExportSource, JobJson),
                     Request = request,
                     Result = Result is JsonElement r && r.ValueKind is not JsonValueKind.Undefined and not JsonValueKind.Null ? r : null,
-                    Checkpoint = Checkpoint is JsonElement c && c.ValueKind is not JsonValueKind.Undefined and not JsonValueKind.Null ? c : null
+                    Checkpoint = Checkpoint is JsonElement c && c.ValueKind is not JsonValueKind.Undefined and not JsonValueKind.Null ? c : null,
+                    CancelRequested = CancelRequested
                 };
             }
         }

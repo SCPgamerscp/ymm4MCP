@@ -4,6 +4,7 @@ using System.IO;
 using System.Linq;
 using System.Net;
 using System.Reflection;
+using System.Runtime.CompilerServices;
 using System.Text.Json;
 using System.Threading;
 using System.Threading.Tasks;
@@ -24,11 +25,51 @@ namespace YMM4McpPlugin
             { "OpenProject", "Open", "LoadProject", "Load", "OpenFile" };
         private static readonly string[] SaveAsMethodHints =
             { "SaveAsProject", "SaveProjectAs", "SaveAs", "SaveProject" };
+        private static readonly Guid ExportSessionId = Guid.NewGuid();
+        // The HTTP listener can restart while a native export is still alive.
+        private static readonly NativeExportTaskTracker NativeExports = new();
+        private static readonly ConditionalWeakTable<object, ExportTimelineToken> ExportTimelines = new();
+
+        private sealed class ExportTimelineToken
+        {
+            public Guid Id { get; } = Guid.NewGuid();
+        }
+
+        private static Guid? ReadNativeExportTimelineId(object timeline)
+        {
+            // The Timeline.ID GUID is stored in the .ymmp file.
+            var value = GetPropObj(timeline, "ID");
+            if (value is Guid id && id != Guid.Empty) return id;
+            if (value is string text && Guid.TryParse(text, out Guid parsed) && parsed != Guid.Empty)
+                return parsed;
+            return null;
+        }
+
+        private ExportProjectIdentity? CaptureExportProject()
+        {
+            var vm = GetMainViewModel();
+            if (vm == null) return null;
+            var timelineViewModel = GetPropObj(vm, "ActiveTimelineViewModel");
+            var timeline = timelineViewModel == null ? null : GetPropObj(timelineViewModel, "timeline");
+            if (timeline == null) return null;
+            var model = GetMainModel(vm);
+            string? path = GetPropValue(vm, "ProjectFilePath")?.ToString() ??
+                (model == null ? null : GetPropObj(model, "ProjectFilePath")?.ToString());
+            var saved = GetPropValue(vm, "IsSaved") ?? (model == null ? null : GetPropValue(model, "IsSaved"));
+            var identity = new ExportProjectIdentity(ExportSessionId,
+                ExportTimelines.GetValue(timeline, static _ => new ExportTimelineToken()).Id,
+                string.IsNullOrWhiteSpace(path) ? null : path, saved is true,
+                ReadNativeExportTimelineId(timeline));
+            return identity.IsKnown ? identity : null;
+        }
 
         private async Task<object> EnqueueExport(HttpListenerRequest req)
         {
             var body = await ReadBody(req);
             var parsed = ParseExportRequest(body);
+            var source = Application.Current.Dispatcher.Invoke(CaptureExportProject);
+            if (source == null)
+                return Failure("EXPORT_PROJECT_UNAVAILABLE", "書き出し元のタイムラインを確認できません");
             var request = new Dictionary<string, object?>
             {
                 ["output_path"] = parsed.path,
@@ -38,7 +79,7 @@ namespace YMM4McpPlugin
             };
             var existing = FindIdempotentJob(parsed.key);
             if (existing != null)
-                return SameJobRequest(existing, "export", request)
+                return SameJobRequest(existing, "export", request, source)
                     ? DescribeJob(existing)
                     : Failure("IDEMPOTENCY_KEY_CONFLICT", "idempotency_key は別の書き出し要求に使用されています");
             if (File.Exists(parsed.path) && !parsed.overwrite)
@@ -47,16 +88,23 @@ namespace YMM4McpPlugin
             if (string.IsNullOrEmpty(parent) || !Directory.Exists(parent))
                 return Failure("DIRECTORY_NOT_FOUND", "出力先フォルダがありません: " + parent);
 
-            var job = CreateJob("export", request, parsed.key, out bool created, out bool conflict);
-            if (conflict)
+            var job = CreateJob("export", request, parsed.key, source, out bool created, out string? errorCode);
+            if (errorCode == "IDEMPOTENCY_KEY_CONFLICT")
                 return Failure("IDEMPOTENCY_KEY_CONFLICT", "idempotency_key は別の書き出し要求に使用されています");
+            if (job == null)
+                return Failure("JOB_PERSIST_FAILED", "書き出しジョブを保存できなかったため、開始しませんでした");
             if (created)
-                RunJob(job, (running, token) => ExecuteExportJob(running, parsed.path, parsed.format, parsed.timeout, token));
+                _ = RunJob(job, (running, token) => ExecuteExportJob(running, parsed.path, parsed.format, parsed.timeout, token));
             return DescribeJob(job);
         }
 
         private object RestartExport(McpJob previous)
         {
+            var source = previous.ExportSource;
+            if (source == null || !source.IsKnown)
+                return Failure("EXPORT_PROJECT_UNVERIFIED", "書き出し元の記録がないため、新しいジョブとして投入してください");
+            if (source.SessionId != ExportSessionId && !source.CanResumeAfterRestart)
+                return Failure("EXPORT_PROJECT_UNVERIFIED", "再起動前のタイムラインを特定できないため、新しいジョブとして投入してください");
             string path = RequestString(previous.Request, "output_path");
             string format = RequestString(previous.Request, "format");
             if (string.IsNullOrEmpty(format)) format = "mp4";
@@ -66,49 +114,128 @@ namespace YMM4McpPlugin
             var request = new Dictionary<string, object?>(previous.Request);
             // The predecessor ID makes repeated resume calls idempotent even when the
             // original request had no key. A failed successor can itself be resumed.
-            var job = CreateJob("export", request, previous.Id + ":resume",
-                out bool created, out bool conflict);
-            if (conflict)
-                return Failure("IDEMPOTENCY_KEY_CONFLICT", "再開キーは別の書き出し要求に使用されています");
+            var job = CreateJob("export", request, previous.Id + ":resume", source,
+                out bool created, out string? errorCode, resumedFrom: previous);
+            if (errorCode == "JOB_RESUME_HISTORY_EXPIRED")
+                return Failure(errorCode, "再開先の履歴が保持期間を過ぎました。同じジョブを再投入しません");
+            if (errorCode == "JOB_NOT_FOUND")
+                return Failure(errorCode, "元のジョブの履歴が見つかりません: " + previous.Id);
+            if (errorCode == "IDEMPOTENCY_KEY_CONFLICT")
+                return Failure(errorCode, "再開キーは別の書き出し要求に使用されています");
+            if (job == null)
+                return Failure("JOB_PERSIST_FAILED", "再開ジョブを保存できなかったため、開始しませんでした");
             if (created)
-                RunJob(job, (running, token) => ExecuteExportJob(running, path, format, timeout, token));
+                _ = RunJob(job, (running, token) => ExecuteExportJob(running, path, format, timeout, token));
             return DescribeJob(job);
         }
 
         private async Task ExecuteExportJob(McpJob job, string outputPath, string format, int timeoutSeconds, CancellationToken token)
         {
-            UpdateJob(job, "running", phase: "prepare", progress: 5, message: "出力パイプラインを探索中",
-                checkpoint: new { output_path = outputPath, format });
+            var finished = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            try { await RunExportAndVerify(job, outputPath, format, timeoutSeconds, finished.Task, token); }
+            finally { finished.SetResult(); }
+        }
+
+        private async Task RunExportAndVerify(McpJob job, string outputPath, string format, int timeoutSeconds,
+            Task finished, CancellationToken token)
+        {
+            if (!UpdateJob(job, "running", phase: "prepare", progress: 5, message: "出力パイプラインを探索中",
+                checkpoint: new { output_path = outputPath, format }))
+                return;
             // The timeout covers native invocation AND file verification, not just
             // the period after a native asynchronous export has returned.
             var deadline = DateTime.UtcNow.AddSeconds(timeoutSeconds);
             // overwrite=true may leave the previous export at this path until the new encode starts.
             // A stable old file must never be reported as this job's completed output.
             (long length, DateTime lastWriteUtc)? previousOutput = null;
-            if (File.Exists(outputPath))
+            bool overwrite = RequestBool(job.Request, "overwrite");
+            ExportDiscovery? discovery = null;
+            string? startErrorCode = null;
+            bool completionUnavailable = false;
+            var start = Application.Current.Dispatcher.Invoke<(bool invoked, string method, string target, Task? task)?>(() =>
             {
-                var oldFile = new FileInfo(outputPath);
-                previousOutput = (oldFile.Length, oldFile.LastWriteTimeUtc);
+                token.ThrowIfCancellationRequested();
+                discovery = DiscoverExportSurface();
+                if (job.ExportSource?.Matches(CaptureExportProject()) != true)
+                {
+                    startErrorCode = "EXPORT_PROJECT_CHANGED";
+                    return null;
+                }
+                // A queued or resumed job may have missed the enqueue-time
+                // check. Read the path before invoking the native exporter.
+                if (!ExportInvocationPolicy.TryCaptureOutputBaseline(outputPath, overwrite, out previousOutput))
+                {
+                    startErrorCode = "FILE_EXISTS";
+                    return null;
+                }
+                if (DateTime.UtcNow >= deadline)
+                {
+                    startErrorCode = "EXPORT_TIMEOUT";
+                    return null;
+                }
+                var invocation = NativeExports.TryStart(() =>
+                    StartNativeExport(discovery, outputPath, format, token, out completionUnavailable),
+                    finished, token);
+                if (invocation is null)
+                    startErrorCode = NativeExports.CompletionUnknown
+                        ? "EXPORT_COMPLETION_UNAVAILABLE" : "EXPORT_NATIVE_BUSY";
+                return invocation;
+            });
+            if (start is null)
+            {
+                string message = startErrorCode switch
+                {
+                    "EXPORT_PROJECT_CHANGED" => "書き出し元のプロジェクトを確認できないため開始しませんでした",
+                    "EXPORT_NATIVE_BUSY" => "前回のYMM4書き出しまたは出力検証が進行中です。完了後に再開してください",
+                    "EXPORT_COMPLETION_UNAVAILABLE" => "前回のYMM4書き出しの終了を確認できません",
+                    "EXPORT_TIMEOUT" => "制限時間内に書き出しを開始できませんでした",
+                    _ => "出力先が既に存在するため書き出しを開始しませんでした"
+                };
+                UpdateJob(job, "failed", phase: startErrorCode == "EXPORT_TIMEOUT" ? "timeout" : "failed",
+                    progress: 0, message: message, error: message,
+                    errorCode: startErrorCode, result: new { output_path = outputPath, format });
+                return;
             }
-            var discovery = Application.Current.Dispatcher.Invoke(() => DiscoverExportSurface());
-            var started = Application.Current.Dispatcher.Invoke(() => StartNativeExport(discovery, outputPath, format));
+            var started = start.Value;
             if (!started.invoked)
             {
                 bool dialogRequired = ExportInvocationPolicy.HasDialogOnlyMethod(
-                    discovery.Methods.Select(m => m.method), format);
-                UpdateJob(job, "failed", phase: "failed", progress: 0,
-                    message: dialogRequired ? "保存先を指定できる書き出し方法がありません" : "プログラムからの書き出し方法が見つかりません",
-                    error: dialogRequired ? "YMM4の出力ダイアログはMCPから自動入力できません" : "YMM4の出力コマンド/メソッドを実行できませんでした",
-                    errorCode: dialogRequired ? "EXPORT_DIALOG_REQUIRED" : "EXPORT_METHOD_UNAVAILABLE",
+                    discovery!.Methods.Select(m => m.method), format);
+                string code = completionUnavailable ? "EXPORT_COMPLETION_UNAVAILABLE" :
+                    dialogRequired ? "EXPORT_DIALOG_REQUIRED" : "EXPORT_METHOD_UNAVAILABLE";
+                string message = code switch
+                {
+                    "EXPORT_COMPLETION_UNAVAILABLE" => "このYMM4では完了を確認できる書き出し方法がありません",
+                    "EXPORT_DIALOG_REQUIRED" => "保存先を指定できる書き出し方法がありません",
+                    _ => "プログラムからの書き出し方法が見つかりません"
+                };
+                UpdateJob(job, "failed", phase: "failed", progress: 0, message: message, error: message,
+                    errorCode: code,
                     result: new { discovered = discovery.Describe(), output_path = outputPath, format });
+                return;
+            }
+            if (started.task == null)
+            {
+                const string message = "YMM4の書き出しを呼びましたが、完了を確認するタスクが返りませんでした";
+                UpdateJob(job, "failed", phase: "failed", progress: 0, message: message, error: message,
+                    errorCode: "EXPORT_COMPLETION_UNAVAILABLE",
+                    result: new { output_path = outputPath, invoked = started.method, outcome_unknown = true });
                 return;
             }
             UpdateJob(job, "running", phase: "render", progress: 15,
                 message: "書き出しを開始しました: " + started.method,
                 checkpoint: new { output_path = outputPath, method = started.method, target = started.target });
 
-            if (started.task != null &&
-                !await ExportTaskDeadline.WaitForCompletion(started.task, deadline, token))
+            var outcome = await ExportTaskDeadline.WaitForCompletion(started.task, deadline, token);
+            if (outcome == ExportTaskOutcome.Failed)
+            {
+                const string message = "YMM4が書き出しの失敗を返しました";
+                UpdateJob(job, "failed", phase: "failed", message: message, error: message,
+                    errorCode: "EXPORT_NATIVE_FAILED",
+                    result: new { output_path = outputPath, invoked = started.method });
+                return;
+            }
+            if (outcome == ExportTaskOutcome.TimedOut)
             {
                 UpdateJob(job, "failed", phase: "timeout",
                     message: "書き出し処理が制限時間内に完了しませんでした",
@@ -117,46 +244,53 @@ namespace YMM4McpPlugin
                 return;
             }
 
-            long lastSize = -1;
-            int stable = 0;
+            var stability = new ExportOutputStability();
             bool outputWasRemoved = false;
             while (DateTime.UtcNow < deadline)
             {
                 token.ThrowIfCancellationRequested();
-                var outputInfo = File.Exists(outputPath) ? new FileInfo(outputPath) : null;
-                if (outputInfo == null) outputWasRemoved = true;
-                if (outputInfo != null && (previousOutput == null || outputWasRemoved ||
-                    outputInfo.Length != previousOutput.Value.length ||
-                    outputInfo.LastWriteTimeUtc != previousOutput.Value.lastWriteUtc))
+                var observed = ExportInvocationPolicy.ReadOutputSnapshot(outputPath);
+                if (observed == null) outputWasRemoved = true;
+                var candidate = outputWasRemoved || observed != previousOutput ? observed : null;
+                bool stable = stability.Observe(candidate);
+                if (candidate is { } output)
                 {
-                    long size = outputInfo.Length;
-                    if (size > 0 && size == lastSize) stable++;
-                    else stable = 0;
-                    lastSize = size;
+                    long size = output.length;
                     int progress = (int)Math.Clamp(20 + (DateTime.UtcNow - (deadline - TimeSpan.FromSeconds(timeoutSeconds))).TotalSeconds / timeoutSeconds * 70, 20, 90);
                     UpdateJob(job, "running", phase: "render", progress: progress,
                         message: "出力ファイルを検出: " + size + " bytes",
                         checkpoint: new { output_path = outputPath, bytes = size });
-                    if (stable >= 3 && size >= 32)
+                    if (stable)
                     {
-                        var verify = VerifyMediaFile(outputPath, format);
-                        if (!verify.ok)
+                        // Discard verification if the file changed while it was inspected.
+                        if (!ExportTaskDeadline.TryInspectOutput(
+                                () => (VerifyMediaFile(outputPath, format),
+                                    ExportInvocationPolicy.ReadOutputSnapshot(outputPath)),
+                                deadline, token, out var inspection))
+                            break;
+                        var (verify, afterVerification) = inspection;
+                        if (afterVerification != candidate)
+                        {
+                            if (afterVerification == null) outputWasRemoved = true;
+                            stability.Observe(null);
+                        }
+                        else if (!verify.ok)
                         {
                             UpdateJob(job, "failed", phase: "verify", progress: 95,
                                 message: verify.error, error: verify.error, errorCode: verify.errorCode, result: verify.payload);
                             return;
                         }
-                        UpdateJob(job, "completed", phase: "verify", progress: 100,
-                            message: "書き出し完了", result: verify.payload);
-                        return;
+                        else
+                        {
+                            UpdateJob(job, "completed", phase: "verify", progress: 100,
+                                message: "書き出し完了", result: verify.payload);
+                            return;
+                        }
                     }
                 }
-                else
-                {
-                    stable = 0;
-                    lastSize = -1;
-                }
-                await Task.Delay(1000, token);
+                var remaining = deadline - DateTime.UtcNow;
+                if (remaining <= TimeSpan.Zero) break;
+                await Task.Delay(remaining < TimeSpan.FromSeconds(1) ? remaining : TimeSpan.FromSeconds(1), token);
             }
             UpdateJob(job, "failed", phase: "timeout",
                 message: "書き出しが制限時間内に完了しませんでした",
@@ -187,7 +321,8 @@ namespace YMM4McpPlugin
                 var invoked = InvokeNamed(OpenMethodHints, path);
                 if (!invoked.ok)
                     return Failure("OPEN_METHOD_UNAVAILABLE", "プロジェクトをパス指定で開く方法が見つかりません");
-                if (invoked.task != null) await invoked.task;
+                if (!await ExportInvocationPolicy.WaitForProjectOperation(invoked.task))
+                    return Failure("OPEN_PROJECT_FAILED", "YMM4がプロジェクトの読み込み失敗を返しました", true);
                 return (object)new { success = true, action = "open", path, method = invoked.method, target = invoked.target };
             });
         }
@@ -214,7 +349,10 @@ namespace YMM4McpPlugin
                     return (object)new { success = false, error_code = "SAVE_AS_METHOD_UNAVAILABLE",
                         error = "別名保存のパス指定メソッドが見つかりません", retryable = false,
                         outcome_unknown = false, backup_path = backupPath };
-                if (invoked.task != null) await invoked.task;
+                if (!await ExportInvocationPolicy.WaitForProjectOperation(invoked.task))
+                    return (object)new { success = false, error_code = "SAVE_AS_FAILED",
+                        error = "YMM4が別名保存の失敗を返しました", retryable = false,
+                        outcome_unknown = true, backup_path = backupPath };
                 return (object)new { success = true, action = "save-as", path, method = invoked.method,
                     target = invoked.target, backup_path = backupPath };
             });
@@ -429,8 +567,10 @@ namespace YMM4McpPlugin
             return raw is JsonElement element && element.ValueKind == JsonValueKind.True;
         }
 
-        private static bool SameJobRequest(McpJob existing, string kind, Dictionary<string, object?> request)
+        private static bool SameJobRequest(McpJob existing, string kind, Dictionary<string, object?> request,
+            ExportProjectIdentity source)
             => existing.Kind == kind
+               && existing.ExportSource?.Matches(source) == true
                && StringComparer.OrdinalIgnoreCase.Equals(RequestString(existing.Request, "output_path"), RequestString(request, "output_path"))
                && StringComparer.OrdinalIgnoreCase.Equals(RequestString(existing.Request, "format"), RequestString(request, "format"))
                && RequestBool(existing.Request, "overwrite") == RequestBool(request, "overwrite")
@@ -498,38 +638,49 @@ namespace YMM4McpPlugin
         }
 
         private static (bool invoked, string method, string target, Task? task) StartNativeExport(
-            ExportDiscovery discovery, string outputPath, string format)
+            ExportDiscovery discovery, string outputPath, string format, CancellationToken token,
+            out bool completionUnavailable)
         {
+            completionUnavailable = false;
             foreach (var (target, method, obj) in discovery.Methods)
             {
                 if (!ExportInvocationPolicy.AcceptsPath(method, format)) continue;
-                var parameters = method.GetParameters();
-                object?[] args;
-                if (parameters.Length == 1)
-                    args = new object?[] { outputPath };
-                else if (parameters.Length == 2)
-                    args = new object?[] { outputPath, format };
-                else continue;
-                try
+                if (!ExportInvocationPolicy.ReturnsCompletionTask(method))
                 {
-                    var result = method.Invoke(obj, args);
-                    Task? task = result as Task;
-                    return (true, method.Name, target, task);
+                    completionUnavailable = true;
+                    continue;
                 }
-                catch { }
+                object[] args = method.GetParameters().Length == 1
+                    ? new object[] { outputPath } : new object[] { outputPath, format };
+                // A thrown host call may have already started work. Do not
+                // also invoke a fallback exporter for this job.
+                token.ThrowIfCancellationRequested();
+                var result = method.Invoke(obj, args);
+                return (true, method.Name, target, ExportInvocationPolicy.GetCompletionTask(result));
             }
 
             foreach (var (target, name, obj) in discovery.Commands)
             {
+                if (!ExportInvocationPolicy.MatchesFormat(name, format)
+                    || GetPropObj(obj, name) is not ICommand command)
+                    continue;
+                var execute = ExportInvocationPolicy.FindAwaitableCommand(command);
+                if (execute == null)
+                {
+                    completionUnavailable = true;
+                    continue;
+                }
                 try
                 {
-                    var prop = obj.GetType().GetProperty(name, BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance);
-                    if (prop?.GetValue(obj) is not ICommand cmd) continue;
-                    if (!ExportInvocationPolicy.MatchesFormat(name, format) || !cmd.CanExecute(outputPath)) continue;
-                    cmd.Execute(outputPath);
-                    return (true, name, target, null);
+                    if (!command.CanExecute(outputPath)) continue;
                 }
-                catch { }
+                catch (Exception ex) when (ex is ArgumentException or InvalidCastException)
+                {
+                    continue;
+                }
+                token.ThrowIfCancellationRequested();
+                var result = execute.Invoke(command, new object[] { outputPath });
+                return (true, name, target, ExportInvocationPolicy.GetCompletionTask(result));
             }
             return (false, "", "", null);
         }
@@ -551,8 +702,8 @@ namespace YMM4McpPlugin
                                 && m.GetParameters().Length == 1
                                 && m.GetParameters()[0].ParameterType == typeof(string));
                         if (method == null) continue;
-                        var result = method.Invoke(host, new object[] { path });
-                        return (true, method.Name, targetName, result as Task);
+                        return (true, method.Name, targetName,
+                            ExportInvocationPolicy.InvokeProjectOperation(method, host, path));
                     }
                     foreach (var name in names.Select(n => n.EndsWith("Command", StringComparison.Ordinal) ? n : n + "Command"))
                     {
@@ -561,6 +712,10 @@ namespace YMM4McpPlugin
                         object? param = cmd.CanExecute(path) ? path : null;
                         if (!cmd.CanExecute(param)) continue;
                         if (param == null) continue;
+                        var executeAsync = ExportInvocationPolicy.FindAwaitableCommand(cmd);
+                        if (executeAsync != null)
+                            return (true, name, targetName,
+                                ExportInvocationPolicy.InvokeProjectPathMethod(executeAsync, cmd, path));
                         cmd.Execute(param);
                         return (true, name, targetName, null);
                     }
@@ -576,6 +731,13 @@ namespace YMM4McpPlugin
             var info = new FileInfo(path);
             if (info.Length < 32)
                 return (false, "EXPORT_FILE_EMPTY", "出力ファイルが小さすぎます", new { output_path = path, bytes = info.Length, format });
+            if (format.Equals("wav", StringComparison.OrdinalIgnoreCase))
+            {
+                if (WavAudioInspector.GetContainerError(path) is string error)
+                    return (false, "EXPORT_VERIFY_FAILED", error,
+                        new { output_path = path, bytes = info.Length, format });
+                return (true, "", "", new { output_path = path, bytes = info.Length, format = "wav", has_audio = true, verified = true });
+            }
             Span<byte> header = stackalloc byte[12];
             using (var fs = File.OpenRead(path))
             {
@@ -595,15 +757,6 @@ namespace YMM4McpPlugin
                     average_fps = inspected.AverageFps, audio_sample_rate = inspected.AudioSampleRate,
                     audio_channels = inspected.AudioChannels,
                     verified = true });
-            }
-            if (format.Equals("wav", StringComparison.OrdinalIgnoreCase))
-            {
-                bool riff = header[0] == (byte)'R' && header[1] == (byte)'I' && header[2] == (byte)'F' && header[3] == (byte)'F';
-                bool wave = header[8] == (byte)'W' && header[9] == (byte)'A' && header[10] == (byte)'V' && header[11] == (byte)'E';
-                if (!riff || !wave)
-                    return (false, "EXPORT_VERIFY_FAILED", "WAVヘッダが不正です",
-                        new { output_path = path, bytes = info.Length, format });
-                return (true, "", "", new { output_path = path, bytes = info.Length, format = "wav", has_audio = true, verified = true });
             }
             return (true, "", "", new { output_path = path, bytes = info.Length, format, verified = true });
         }
