@@ -619,18 +619,31 @@ async def restore_checkpoint_backup(checkpoint_id: str) -> dict:
         filename_matches = backup.rsplit("/", 1)[-1] == expected_filename
     if not filename_matches:
         return {**unknown, "details": restored}
+    file_unknown = {**unknown, "backup_path": backup, "check": "backup_file"}
     try:
         expected_project = project_identity({"success": True, "projectPath": backup})
-        file_info = await ymm4_get(f"/media/info?path={quote(backup, safe='')}")
-        file_project = project_identity({
-            "success": True, "projectPath": file_info.get("path") if isinstance(file_info, dict) else None})
-    except (httpx.HTTPError, ValueError) as exc:
-        return {**unknown, "backup_path": backup, "check": "backup_file", "error": str(exc)}
-    if (file_project != expected_project or file_info.get("success") is not True or
-            "error" in file_info or "error_code" in file_info or
-            file_info.get("outcome_unknown", False) is not False or file_info.get("exists") is not True or
-            type(file_info.get("bytes")) is not int or file_info["bytes"] != size):
-        return {**unknown, "backup_path": backup, "check": "backup_file", "verification": file_info}
+    except ValueError as exc:
+        return {**file_unknown, "error": str(exc)}
+
+    async def read_backup_file():
+        try:
+            info = await ymm4_get(f"/media/info?path={quote(backup, safe='')}")
+            file_project = project_identity({
+                "success": True, "projectPath": info.get("path") if isinstance(info, dict) else None})
+        except (httpx.HTTPError, ValueError) as exc:
+            return None, {**file_unknown, "error": str(exc)}
+        modified = info.get("last_write_utc")
+        if (file_project != expected_project or info.get("success") is not True or
+                "error" in info or "error_code" in info or
+                info.get("outcome_unknown", False) is not False or info.get("exists") is not True or
+                type(info.get("bytes")) is not int or info["bytes"] != size or
+                (modified is not None and (not isinstance(modified, str) or not modified.strip()))):
+            return None, {**file_unknown, "verification": info}
+        return info, None
+
+    before, error = await read_backup_file()
+    if error is not None:
+        return error
     try:
         opened = await ymm4_get("/project")
         opened_project = project_identity(opened)
@@ -641,6 +654,14 @@ async def restore_checkpoint_backup(checkpoint_id: str) -> dict:
             opened.get("outcome_unknown", False) is not False):
         return {**unknown, "backup_path": backup, "verification": opened,
                 "error": "指定したバックアップが保存済みプロジェクトとして開かれていることを確認できません"}
+    # A successful project read can overlap a file change. Require valid
+    # observations on both sides, even if an older host omits the timestamp.
+    after, error = await read_backup_file()
+    if error is not None:
+        return error
+    if before.get("last_write_utc") != after.get("last_write_utc"):
+        return {**file_unknown, "verification": after,
+                "error": "プロジェクトの確認中にバックアップファイルの更新時刻が変わりました"}
     return restored
 
 
