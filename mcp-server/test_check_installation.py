@@ -1,5 +1,6 @@
 """Read-only installation acceptance tests; no real YMM4 required."""
 import json
+import os
 from pathlib import Path
 import tempfile
 import unittest
@@ -17,15 +18,16 @@ class InstallationAcceptanceTests(unittest.TestCase):
         self.appdata = self.root / "Roaming"
         self.server = self.local / "YMM4MCP" / "mcp-server"
         self.python = self.server / ".venv" / "Scripts" / "python.exe"
-        for file in (self.python, self.server / "server.py", self.server / "requirements.txt"):
+        self.venv_config = self.server / ".venv" / "pyvenv.cfg"
+        for file in (self.python, self.venv_config, self.server / "server.py", self.server / "requirements.txt"):
             file.parent.mkdir(parents=True, exist_ok=True)
             file.write_text("test")
         self.classic = self.appdata / "Claude" / "claude_desktop_config.json"
         self.store = (self.local / "Packages" / "Claude_Test" / "LocalCache"
                       / "Roaming" / "Claude" / "claude_desktop_config.json")
-        self.status = Mock(return_value={"status": "running", "port": 8765,
-                                         "version": "1.5.0"})
-        self.mcp = Mock(return_value={"tool_count": 4})
+        self.status = Mock(return_value={"status": "running", "port": 8765})
+        self.mcp = Mock(side_effect=lambda _python, _server, *, env, expected_port:
+                        {"tool_count": 4, "status_port": expected_port})
         self.write_config(self.classic)
 
     def write_config(self, path, *, command=None, args=None, env=None):
@@ -36,9 +38,9 @@ class InstallationAcceptanceTests(unittest.TestCase):
             entry["env"] = env
         path.write_text(json.dumps({"mcpServers": {"ymm4": entry}}), encoding="utf-8")
 
-    def inspect(self):
+    def inspect(self, **options):
         return inspect_installation(self.local, self.appdata,
-                                    status_check=self.status, mcp_probe=self.mcp)
+                                    status_check=self.status, mcp_probe=self.mcp, **options)
 
     def test_real_install_and_authenticated_status(self):
         self.write_config(self.store, env={"YMM4_API_BASE": "http://127.0.0.1:8765/api"})
@@ -46,7 +48,10 @@ class InstallationAcceptanceTests(unittest.TestCase):
         self.assertTrue(report["success"])
         self.assertEqual(report["claude_profiles_checked"], 2)
         self.assertEqual(report["mcp_profiles_checked"], 2)
+        self.assertEqual([call.kwargs["expected_port"] for call in self.mcp.call_args_list],
+                         [8765, 8765])
         self.assertEqual(report["mcp_stdio"], "ready")
+        self.assertEqual(report["mcp_status"], "running")
         self.assertEqual(self.mcp.call_count, 2)
         self.assertEqual(self.status.call_count, 2)
         self.assertNotIn("token", json.dumps(report).lower())
@@ -121,6 +126,116 @@ class InstallationAcceptanceTests(unittest.TestCase):
             self.inspect()
         self.status.assert_not_called()
 
+    def test_uninstall_during_stdio_probe_invalidates_accepted_installation(self):
+        def probe(_python, server, *, env, expected_port):
+            server.unlink()
+            return {"tool_count": 4, "status_port": expected_port}
+
+        self.mcp.side_effect = probe
+        with self.assertRaisesRegex(InstallationError, "Installation files changed"):
+            self.inspect()
+
+    def test_missing_venv_configuration_blocks_acceptance_before_probing(self):
+        self.venv_config.unlink()
+        with self.assertRaisesRegex(InstallationError, r"Missing persistent.*pyvenv\.cfg"):
+            self.inspect()
+        self.status.assert_not_called()
+        self.mcp.assert_not_called()
+
+    def test_venv_configuration_change_during_probe_blocks_acceptance(self):
+        def probe(_python, _server, *, env, expected_port):
+            self.venv_config.write_text("home = another-python", encoding="utf-8")
+            return {"tool_count": 4, "status_port": expected_port}
+
+        self.mcp.side_effect = probe
+        with self.assertRaisesRegex(InstallationError, r"Installation files changed.*pyvenv\.cfg"):
+            self.inspect()
+
+    def test_server_configuration_change_during_probe_blocks_acceptance(self):
+        config = self.server / "config.json"
+        for before, after in ((None, "{}"), ("{}", '{"model": "new"}'), ("{}", None)):
+            with self.subTest(before=before, after=after):
+                config.unlink(missing_ok=True)
+                if before is not None:
+                    config.write_text(before, encoding="utf-8")
+
+                def probe(_python, _server, *, env, expected_port):
+                    if after is None:
+                        config.unlink()
+                    else:
+                        config.write_text(after, encoding="utf-8")
+                    return {"tool_count": 4, "status_port": expected_port}
+
+                self.mcp.side_effect = probe
+                with self.assertRaisesRegex(InstallationError, r"Installation files changed.*config\.json"):
+                    self.inspect()
+
+    def test_imported_source_change_during_stdio_probe_invalidates_acceptance(self):
+        module = self.server / "ymm4_connection.py"
+        module.write_text("old module")
+        original = module.stat()
+
+        def probe(_python, _server, *, env, expected_port):
+            module.write_text("new module")
+            os.utime(module, ns=(original.st_atime_ns, original.st_mtime_ns))
+            return {"tool_count": 4, "status_port": expected_port}
+
+        self.mcp.side_effect = probe
+        with self.assertRaisesRegex(InstallationError, "Installation files changed.*ymm4_connection.py"):
+            self.inspect()
+
+    def test_python_module_added_or_removed_during_stdio_probe_invalidates_acceptance(self):
+        module = self.server / "typing.py"
+
+        def probe(_python, _server, *, env, expected_port):
+            if module.exists():
+                module.unlink()
+            else:
+                module.write_text("# newly installed module")
+            return {"tool_count": 4, "status_port": expected_port}
+
+        self.mcp.side_effect = probe
+        for started_present in (False, True):
+            with self.subTest(started_present=started_present):
+                self.assertEqual(module.exists(), started_present)
+                with self.assertRaisesRegex(InstallationError, "Installation (files|Python modules) changed"):
+                    self.inspect()
+
+    def test_same_size_file_change_with_unchanged_metadata_is_detected(self):
+        descriptor = self.server.parent / "connection.json"
+        descriptor.write_text("test")
+        real_stat = Path.stat
+        for target, error in (
+                (self.server / "server.py", "Installation files changed"),
+                (descriptor, "Connection descriptor changed")):
+            with self.subTest(path=target.name):
+                original = target.stat()
+
+                def probe(_python, _script, *, env, expected_port):
+                    target.write_text("edit")
+                    return {"tool_count": 4, "status_port": expected_port}
+
+                def stat_with_stable_metadata(path, **options):
+                    return original if path == target else real_stat(path, **options)
+
+                self.mcp.side_effect = probe
+                with patch.object(Path, "stat", stat_with_stable_metadata):
+                    with self.assertRaisesRegex(InstallationError, error):
+                        self.inspect()
+
+    def test_replacement_with_same_size_and_mtime_invalidates_accepted_installation(self):
+        def probe(python, _server, *, env, expected_port):
+            original = python.stat()
+            replacement = python.with_suffix(".tmp")
+            replacement.write_bytes(python.read_bytes())
+            os.utime(replacement, ns=(original.st_atime_ns, original.st_mtime_ns))
+            replacement.replace(python)
+            return {"tool_count": 4, "status_port": expected_port}
+
+        self.mcp.side_effect = probe
+        with self.assertRaisesRegex(InstallationError, "Installation files changed"):
+            self.inspect()
+
     def test_stale_store_profile_fails_even_if_classic_is_valid(self):
         self.write_config(self.store, command="C:/old/removed/python.exe")
         with self.assertRaisesRegex(InstallationError, "persistent Python"):
@@ -131,6 +246,22 @@ class InstallationAcceptanceTests(unittest.TestCase):
         self.write_config(self.classic, args=["C:/temporary/server.py"])
         with self.assertRaisesRegex(InstallationError, "persistent server"):
             self.inspect()
+
+    def test_relative_profile_paths_do_not_depend_on_probe_working_directory(self):
+        previous = Path.cwd()
+        try:
+            os.chdir(self.server)
+            for field, value, error in (
+                ("command", str(self.python.relative_to(self.server)), "persistent Python"),
+                ("args", ["server.py"], "persistent server"),
+            ):
+                with self.subTest(field=field):
+                    self.write_config(self.classic, **{field: value})
+                    with self.assertRaisesRegex(InstallationError, error):
+                        self.inspect()
+        finally:
+            os.chdir(previous)
+        self.status.assert_not_called()
 
     def test_configured_port_is_used_for_live_probe_and_restored(self):
         self.write_config(self.classic, env={"YMM4_API_BASE": "http://127.0.0.1:8765/api"})
@@ -150,10 +281,150 @@ class InstallationAcceptanceTests(unittest.TestCase):
             self.inspect()
         self.status.assert_not_called()
 
+    def test_profiles_with_loopback_aliases_agree_on_port(self):
+        self.write_config(self.classic, env={"YMM4_API_BASE": "http://localhost:8765/api"})
+        self.write_config(self.store, env={"YMM4_API_BASE": "http://127.0.0.1:8765/api/"})
+        self.assertEqual(self.inspect()["port"], 8765)
+        self.assertEqual(self.status.call_count, 2)
+        self.assertEqual(self.mcp.call_count, 2)
+
     def test_port_mismatch_fails(self):
         self.write_config(self.classic, env={"YMM4_API_BASE": "http://127.0.0.1:9000/api"})
         with self.assertRaisesRegex(InstallationError, "port differs"):
             self.inspect()
+
+    def test_expected_port_rejects_stale_configuration_or_live_status(self):
+        self.write_config(self.classic, env={"YMM4_API_BASE": "http://127.0.0.1:8765/api"})
+        with self.assertRaisesRegex(InstallationError, "configured port differs"):
+            self.inspect(expected_port=8766)
+        self.status.assert_not_called()
+        self.write_config(self.classic)
+        (self.server.parent / "connection.json").write_text("{}", encoding="utf-8")
+        with self.assertRaisesRegex(InstallationError, "Running YMM4 port differs"):
+            self.inspect(expected_port=8766)
+        self.status.assert_called_once()
+        self.mcp.assert_not_called()
+
+    def test_expected_port_bounds_fail_before_probing(self):
+        for port in (True, 1023, 65536, "8766"):
+            with self.subTest(port=port), self.assertRaisesRegex(InstallationError, "1024..65535"):
+                self.inspect(expected_port=port)
+        self.status.assert_not_called()
+        self.mcp.assert_not_called()
+
+    def test_expected_port_requires_default_descriptor_even_with_profile_overrides(self):
+        self.write_config(self.classic, env={"YMM4_API_BASE": "http://127.0.0.1:8766/api",
+                                            "YMM4_API_TOKEN": "profile-token"})
+        descriptor = self.local / "YMM4MCP" / "connection.json"
+        descriptor.write_text("{}", encoding="utf-8")
+        with patch.dict(os.environ, {"YMM4_CONNECTION_FILE": "unrelated.json",
+                                     "YMM4_API_BASE": "http://127.0.0.1:9999/api",
+                                     "YMM4_API_TOKEN": "terminal-token"}):
+            for descriptor_port in (8765, 8766):
+                with self.subTest(descriptor_port=descriptor_port):
+                    def authenticate():
+                        if os.environ.get("YMM4_CONNECTION_FILE") == str(descriptor):
+                            self.assertNotIn("YMM4_API_BASE", os.environ)
+                            self.assertNotIn("YMM4_API_TOKEN", os.environ)
+                            return {"status": "running", "port": descriptor_port}
+                        self.assertEqual(os.environ["YMM4_API_TOKEN"], "profile-token")
+                        return {"status": "running", "port": 8766}
+
+                    self.status.reset_mock()
+                    self.status.side_effect = authenticate
+                    if descriptor_port == 8765:
+                        with self.assertRaisesRegex(InstallationError, "descriptor differs"):
+                            self.inspect(expected_port=8766)
+                    else:
+                        self.assertEqual(self.inspect(expected_port=8766)["port"], 8766)
+                    self.assertEqual(self.status.call_count, 2)
+                    self.assertEqual(os.environ["YMM4_CONNECTION_FILE"], "unrelated.json")
+
+    def test_default_descriptor_change_during_port_check_is_not_accepted(self):
+        descriptor = self.local / "YMM4MCP" / "connection.json"
+        for remove in (False, True):
+            with self.subTest(remove=remove):
+                descriptor.write_text('{"port":8765}', encoding="utf-8")
+
+                def authenticate():
+                    if os.environ.get("YMM4_CONNECTION_FILE") == str(descriptor):
+                        if remove:
+                            descriptor.unlink()
+                        else:
+                            original = descriptor.stat()
+                            replacement = descriptor.with_suffix(".new")
+                            replacement.write_text('{"port":8766}', encoding="utf-8")
+                            os.utime(replacement, ns=(original.st_atime_ns, original.st_mtime_ns))
+                            replacement.replace(descriptor)
+                    return {"status": "running", "port": 8765}
+
+                self.status.side_effect = authenticate
+                with self.assertRaisesRegex(InstallationError, "changed.*connection.json"):
+                    self.inspect(expected_port=8765)
+
+    def test_default_descriptor_change_during_profile_probe_is_not_accepted(self):
+        descriptor = self.server.parent / "connection.json"
+        descriptor.write_text('{"port":8765}', encoding="utf-8")
+
+        def probe(_python, _server, *, env, expected_port):
+            replacement = descriptor.with_suffix(".new")
+            replacement.write_text('{"port":8765}', encoding="utf-8")
+            replacement.replace(descriptor)
+            return {"tool_count": 4, "status_port": expected_port}
+
+        self.mcp.side_effect = probe
+        with self.assertRaisesRegex(InstallationError, "changed.*connection.json"):
+            self.inspect(expected_port=8765)
+
+    def test_default_profile_descriptor_change_is_detected_without_a_port_override(self):
+        descriptor = self.server.parent / "connection.json"
+        descriptor.write_text('{"port":8765}', encoding="utf-8")
+
+        def probe(_python, _server, *, env, expected_port):
+            descriptor.unlink()
+            return {"tool_count": 4, "status_port": expected_port}
+
+        self.mcp.side_effect = probe
+        with self.assertRaisesRegex(InstallationError, "Connection descriptor changed"):
+            self.inspect()
+
+    def test_custom_profile_descriptor_creation_invalidates_acceptance(self):
+        descriptor = self.root / "alternate.json"
+        self.write_config(self.classic, env={"YMM4_CONNECTION_FILE": str(descriptor),
+                                            "YMM4_API_TOKEN": "test-token",
+                                            "YMM4_API_BASE": "http://127.0.0.1:8765/api"})
+
+        def probe(_python, _server, *, env, expected_port):
+            self.assertEqual(env["YMM4_CONNECTION_FILE"], str(descriptor))
+            descriptor.write_text('{"port":8765}', encoding="utf-8")
+            return {"tool_count": 4, "status_port": expected_port}
+
+        self.mcp.side_effect = probe
+        with self.assertRaisesRegex(InstallationError, "Connection descriptor changed"):
+            self.inspect()
+
+    def test_profile_local_appdata_is_used_for_both_probes(self):
+        alternate = self.root / "AlternativeLocal"
+        descriptor = alternate / "YMM4MCP" / "connection.json"
+        descriptor.parent.mkdir(parents=True)
+        descriptor.write_text('{"port":8765}', encoding="utf-8")
+        self.write_config(self.classic, env={"LOCALAPPDATA": str(alternate)})
+
+        def authenticate():
+            self.assertEqual(os.environ["LOCALAPPDATA"], str(alternate))
+            return {"status": "running", "port": 8765}
+
+        self.status.side_effect = authenticate
+        with patch.dict(os.environ, {"LOCALAPPDATA": str(self.local)}):
+            self.assertTrue(self.inspect()["success"])
+            self.assertEqual(os.environ["LOCALAPPDATA"], str(self.local))
+        self.assertEqual(self.mcp.call_args.kwargs["env"]["LOCALAPPDATA"], str(alternate))
+
+    def test_relative_profile_descriptor_is_not_verified_from_probe_directory(self):
+        self.write_config(self.classic, env={"YMM4_CONNECTION_FILE": "connection.json"})
+        with self.assertRaisesRegex(InstallationError, "YMM4_CONNECTION_FILE must be an absolute path"):
+            self.inspect()
+        self.status.assert_not_called()
 
     def test_external_api_url_rejected_before_network(self):
         self.write_config(self.classic, env={"YMM4_API_BASE": "http://example.org:8765/api"})
@@ -168,8 +439,27 @@ class InstallationAcceptanceTests(unittest.TestCase):
 
     def test_missing_claude_config_fails(self):
         self.classic.unlink()
+        self.classic.parent.rmdir()
         with self.assertRaisesRegex(InstallationError, "No initialized"):
             self.inspect()
+
+    def test_initialized_profile_without_config_fails_even_if_other_profile_is_valid(self):
+        self.store.parent.mkdir(parents=True)
+        with self.assertRaisesRegex(InstallationError, "Missing Claude Desktop configuration"):
+            self.inspect()
+        self.status.assert_not_called()
+        self.mcp.assert_not_called()
+
+        self.write_config(self.store)
+        self.classic.unlink()
+        with self.assertRaisesRegex(InstallationError, "Missing Claude Desktop configuration"):
+            self.inspect()
+        self.status.assert_not_called()
+        self.mcp.assert_not_called()
+
+    def test_uninitialized_store_package_does_not_require_configuration(self):
+        (self.local / "Packages" / "Claude_Test").mkdir(parents=True)
+        self.assertEqual(self.inspect()["claude_profiles_checked"], 1)
 
     def test_invalid_authenticated_status_fails(self):
         self.status.return_value = {"status": "stopped", "port": 8765}
@@ -228,9 +518,56 @@ class InstallationAcceptanceTests(unittest.TestCase):
         self.status.assert_called_once()
 
     def test_stdio_missing_required_tools_blocks_acceptance(self):
+        self.mcp.side_effect = None
         self.mcp.return_value = {"tool_count": 0}
         with self.assertRaisesRegex(InstallationError, "tool discovery failed"):
             self.inspect()
+
+    def test_stdio_status_failure_cannot_be_hidden_by_direct_http_success(self):
+        self.mcp.side_effect = [
+            {"tool_count": 4, "status_port": 8765},
+            {"tool_count": 4, "status_port": 8766},
+        ]
+        self.write_config(self.store)
+        with self.assertRaisesRegex(InstallationError, "status port was not verified"):
+            self.inspect()
+        self.assertEqual(self.status.call_count, 2)
+
+    def test_stdio_and_http_must_observe_the_same_plugin_version(self):
+        self.status.return_value = {"status": "running", "port": 8765, "version": "1.5.0"}
+        for version in ("1.4.9", None, "1.5.0"):
+            with self.subTest(version=version):
+                self.mcp.side_effect = None
+                self.mcp.return_value = {"tool_count": 4, "status_port": 8765,
+                                         "status_version": version}
+                if version == "1.5.0":
+                    self.assertEqual(self.inspect()["version"], version)
+                else:
+                    with self.assertRaisesRegex(InstallationError, "status version"):
+                        self.inspect()
+
+    def test_profiles_cannot_pass_with_different_versions_on_the_same_port(self):
+        self.write_config(self.store)
+        self.status.side_effect = [
+            {"status": "running", "port": 8765, "version": "1.5.0"},
+            {"status": "running", "port": 8765, "version": "1.4.9"},
+        ]
+        with self.assertRaisesRegex(InstallationError, "disagree on the running version"):
+            self.inspect()
+        self.mcp.assert_not_called()
+
+    def test_default_descriptor_must_reach_the_same_version_on_the_expected_port(self):
+        descriptor = self.server.parent / "connection.json"
+        descriptor.write_text("{}")
+        self.status.side_effect = [
+            {"status": "running", "port": 8765, "version": "1.5.0"},
+            {"status": "running", "port": 8765, "version": "1.4.9"},
+        ]
+        self.mcp.side_effect = None
+        self.mcp.return_value = {"tool_count": 4, "status_port": 8765,
+                                 "status_version": "1.5.0"}
+        with self.assertRaisesRegex(InstallationError, "descriptor version"):
+            self.inspect(expected_port=8765)
 
     def test_claude_profile_environment_is_used_for_stdio(self):
         self.write_config(self.classic, env={
@@ -241,18 +578,82 @@ class InstallationAcceptanceTests(unittest.TestCase):
         self.assertEqual(child_env["YMM4_API_BASE"], "http://127.0.0.1:8765/api")
         self.assertEqual(child_env["GEMINI_API_KEY"], "dummy-test-only")
 
+    def test_windows_profile_env_names_are_case_insensitive(self):
+        descriptor = self.root / "custom-connection.json"
+        descriptor.write_text("{}")
+        base = "http://127.0.0.1:8765/api"
+        self.write_config(self.classic, env={
+            "ymm4_api_base": base,
+            "Ymm4_Api_Token": "classic-token",
+            "Ymm4_Connection_File": str(descriptor),
+        })
+
+        def authenticate():
+            self.assertEqual(os.environ.get("YMM4_API_BASE"), base)
+            self.assertEqual(os.environ.get("YMM4_API_TOKEN"), "classic-token")
+            self.assertEqual(os.environ.get("YMM4_CONNECTION_FILE"), str(descriptor))
+            return {"status": "running", "port": 8765}
+
+        def probe(_python, _server, *, env, expected_port):
+            self.assertEqual(env.get("YMM4_API_BASE"), base)
+            self.assertEqual(env.get("YMM4_API_TOKEN"), "classic-token")
+            self.assertEqual(env.get("YMM4_CONNECTION_FILE"), str(descriptor))
+            descriptor.write_text('{"changed":true}')
+            return {"tool_count": 4, "status_port": expected_port}
+
+        self.status.side_effect = authenticate
+        self.mcp.side_effect = probe
+        with self.assertRaisesRegex(InstallationError, "Connection descriptor changed"):
+            self.inspect()
+        self.status.assert_called_once()
+        self.mcp.assert_called_once()
+
+    def test_windows_profile_rejects_case_variants_of_the_same_env_name(self):
+        self.write_config(self.classic, env={
+            "YMM4_API_BASE": "http://127.0.0.1:8765/api",
+            "ymm4_api_base": "http://127.0.0.1:8766/api",
+        })
+        with self.assertRaisesRegex(InstallationError, "Duplicate Claude Desktop environment name"):
+            self.inspect()
+        self.status.assert_not_called()
+        self.mcp.assert_not_called()
+
     def test_terminal_port_is_not_inherited_by_stdio(self):
         with patch.dict("os.environ", {"YMM4_API_BASE": "http://127.0.0.1:9999/api"}):
             self.inspect()
             self.assertNotIn("YMM4_API_BASE", self.mcp.call_args.kwargs["env"])
 
     def test_profile_change_during_stdio_blocks_acceptance(self):
-        def probe(_python, _server, *, env):
+        def probe(_python, _server, *, env, expected_port):
             self.write_config(self.classic, command="C:/old/python.exe")
-            return {"tool_count": 4}
+            return {"tool_count": 4, "status_port": expected_port}
         self.mcp.side_effect = probe
         with self.assertRaisesRegex(InstallationError, "changed during"):
             self.inspect()
+
+    def test_store_profile_initialized_during_stdio_blocks_acceptance(self):
+        def probe(_python, _server, *, env, expected_port):
+            self.write_config(self.store, env={"YMM4_API_BASE": "http://127.0.0.1:8766/api"})
+            return {"tool_count": 4, "status_port": expected_port}
+        self.mcp.side_effect = probe
+        with self.assertRaisesRegex(InstallationError, "profiles changed during"):
+            self.inspect()
+        self.assertEqual(self.mcp.call_count, 1)
+        self.assertEqual(self.status.call_count, 1)
+
+        # The subsequent run sees the new profile and rejects its old port.
+        with self.assertRaisesRegex(InstallationError, "differs from the running"):
+            self.inspect()
+
+    def test_new_store_profile_directory_without_config_blocks_acceptance(self):
+        def probe(_python, _server, *, env, expected_port):
+            self.store.parent.mkdir(parents=True)
+            return {"tool_count": 4, "status_port": expected_port}
+
+        self.mcp.side_effect = probe
+        with self.assertRaisesRegex(InstallationError, "profiles changed during"):
+            self.inspect()
+        self.assertEqual(self.mcp.call_count, 1)
 
     def test_non_string_claude_env_rejected_before_network(self):
         self.write_config(self.classic, env={"GEMINI_API_KEY": 123})
