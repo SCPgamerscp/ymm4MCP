@@ -60,6 +60,16 @@ class ItemVerificationTests(unittest.TestCase):
                                       [{"item_id": "native:a", "frame": 10}])["error_code"],
                          "ITEMS_UNAVAILABLE")
 
+    def test_matching_items_cannot_certify_an_uncertain_inventory(self):
+        expected = [{"item_id": "native:a", "frame": 10}]
+        good = {**snapshot(item()), "success": True, "outcome_unknown": False}
+        self.assertTrue(verify_items(good, expected)["passed"])
+        for flag in (True, None, 0):
+            with self.subTest(flag=flag):
+                result = verify_items({**good, "outcome_unknown": flag}, expected)
+                self.assertFalse(result["passed"])
+                self.assertEqual(result["error_code"], "ITEMS_UNAVAILABLE")
+
     def test_invalid_item_in_snapshot_rejected(self):
         self.assertEqual(verify_items(snapshot(item(), {"frame": 2}),
                                       [{"item_id": "native:a", "frame": 10}])["error_code"],

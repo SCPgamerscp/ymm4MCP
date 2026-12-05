@@ -137,6 +137,30 @@ Check(!EditCheckpointSafety.SameProject("C:\\one.ymmp", "C:\\two.ymmp"),
 Check(EditCheckpointSafety.SameProject("C:\\one.ymmp", "C:\\ONE.ymmp"),
     "Windows project path comparison should be case-insensitive");
 
+string checkpointTimeline = "timeline:" + Guid.NewGuid().ToString("N");
+string otherTimeline = "timeline:" + Guid.NewGuid().ToString("N");
+Check(EditCheckpointSafety.ItemRollbackTimelineError(checkpointTimeline, checkpointTimeline) == null,
+    "the checkpoint's live timeline must allow item rollback");
+Check(EditCheckpointSafety.ItemRollbackTimelineError(checkpointTimeline, otherTimeline) == "CHECKPOINT_TIMELINE_MISMATCH",
+    "a different or reopened timeline in the same project must block item rollback");
+Check(EditCheckpointSafety.ItemRollbackTimelineError(null, checkpointTimeline) == "CHECKPOINT_TIMELINE_UNAVAILABLE" &&
+      EditCheckpointSafety.ItemRollbackTimelineError(checkpointTimeline, null) == "CHECKPOINT_TIMELINE_UNAVAILABLE",
+    "legacy checkpoints or unavailable live timelines must not authorize item deletion");
+
+var rollbackSurvivors = new HashSet<string>(StringComparer.Ordinal) { "kept-a", "kept-b" };
+Check(EditCheckpointSafety.MatchesRollbackInventory(rollbackSurvivors, ["kept-b", "kept-a"]),
+    "A complete rollback readback can return the retained items in a different order");
+Check(!EditCheckpointSafety.MatchesRollbackInventory(rollbackSurvivors, ["kept-a", "kept-b", "added"]),
+    "A no-op or partial deletion must not report a complete rollback");
+Check(!EditCheckpointSafety.MatchesRollbackInventory(rollbackSurvivors, ["kept-a", "added"]),
+    "A matching count must not conceal collateral deletion and a remaining target");
+Check(!EditCheckpointSafety.MatchesRollbackInventory(rollbackSurvivors, ["kept-a", "kept-a"]),
+    "A duplicate live ID must not replace a retained item");
+Check(!EditCheckpointSafety.MatchesRollbackInventory(rollbackSurvivors, null),
+    "An unreadable inventory cannot confirm a rollback");
+Check(EditCheckpointSafety.MatchesRollbackInventory(new HashSet<string>(), []),
+    "An observed empty timeline can confirm deletion of every item added to an empty checkpoint");
+
 // A checkpoint backup is only valid while the same project remains saved.
 // A project switch or an edit during the copy must invalidate the backup.
 Check(EditCheckpointSafety.IsStableSavedProject("C:\\video\\one.ymmp",
@@ -149,6 +173,15 @@ Check(!EditCheckpointSafety.IsStableSavedProject("C:\\video\\one.ymmp",
         "C:\\video\\one.ymmp", null), "unknown save state accepted during backup");
 Check(!EditCheckpointSafety.IsStableSavedProject("C:\\video\\one.ymmp",
         null, true), "unknown project accepted during backup");
+Check(EditCheckpointSafety.IsStableSavedCheckpointSource("C:\\video\\one.ymmp",
+        "C:\\VIDEO\\ONE.ymmp", true, checkpointTimeline, checkpointTimeline),
+    "the saved project and original timeline must allow a checkpoint backup");
+Check(!EditCheckpointSafety.IsStableSavedCheckpointSource("C:\\video\\one.ymmp",
+        "C:\\video\\one.ymmp", true, checkpointTimeline, otherTimeline),
+    "reopening the same project during backup must invalidate the snapshot");
+Check(!EditCheckpointSafety.IsStableSavedCheckpointSource("C:\\video\\one.ymmp",
+        "C:\\video\\one.ymmp", true, checkpointTimeline, null),
+    "an unknown live timeline must not allow a checkpoint backup");
 
 string ownedDir = Path.Combine(Path.GetTempPath(), "ymm4-owned-backups");
 Check(EditCheckpointSafety.IsOwnedBackupPath(Path.Combine(ownedDir, "cp_12345678.ymmp"), ownedDir),

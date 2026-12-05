@@ -113,12 +113,36 @@ namespace YMM4McpPlugin
             }
         }
 
+        // Reopening a project can replace its timelines, even at the same path.
+        // Old records without a live identity remain readable for backup restore.
+        internal static string? ItemRollbackTimelineError(string? expected, string? current)
+        {
+            if (string.IsNullOrWhiteSpace(expected) || string.IsNullOrWhiteSpace(current))
+                return "CHECKPOINT_TIMELINE_UNAVAILABLE";
+            return string.Equals(expected, current, StringComparison.Ordinal) ? null : "CHECKPOINT_TIMELINE_MISMATCH";
+        }
+
+        internal static bool MatchesRollbackInventory(IReadOnlySet<string> expected, string[]? observed)
+        {
+            if (observed == null || observed.Length != expected.Count)
+                return false;
+            try { ValidateSnapshotItemIds(observed); }
+            catch (ArgumentException) { return false; }
+            return expected.SetEquals(observed);
+        }
+
         // Checkpoint backups must belong to the same still-saved project at
         // both capture and publication time. A project switch or unsaved edit
         // during an asynchronous copy must invalidate the backup.
         internal static bool IsStableSavedProject(
             string? expected, string? current, bool? isSaved) =>
             isSaved is true && SameProject(expected, current);
+
+        internal static bool IsStableSavedCheckpointSource(
+            string? expectedProject, string? currentProject, bool? isSaved,
+            string? expectedTimeline, string? currentTimeline) =>
+            IsStableSavedProject(expectedProject, currentProject, isSaved) &&
+            ItemRollbackTimelineError(expectedTimeline, currentTimeline) == null;
 
         // Checkpoint records are restored from JSON. Never allow a forged
         // BackupPath to delete files outside the private checkpoint directory.

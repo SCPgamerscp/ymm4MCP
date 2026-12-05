@@ -315,11 +315,22 @@ namespace YMM4McpPlugin
             // Capture the timeline, project identity, and save state in one UI
             // dispatch. Separate dispatches can observe different projects if
             // the user switches documents while a checkpoint is being created.
-            var captured = Application.Current.Dispatcher.Invoke(() => new
+            var captured = Application.Current.Dispatcher.Invoke(() =>
             {
-                ItemIds = SnapshotItemIds(),
-                ProjectPath = CurrentProjectPath(),
-                IsSaved = CurrentProjectSaveState()
+                var vm = GetMainViewModel();
+                var tvm = vm == null ? null : GetPropObj(vm, "ActiveTimelineViewModel");
+                var timelineId = tvm == null ? null : GetTimelineId(GetTimelineModel(tvm));
+                var snapshotIds = SnapshotItemIds();
+                var capturedProjectPath = CurrentProjectPath();
+                var isSaved = CurrentProjectSaveState();
+                return new
+                {
+                    ItemIds = snapshotIds,
+                    ProjectPath = capturedProjectPath,
+                    IsSaved = isSaved,
+                    TimelineId = vm != null && tvm != null && timelineId != null &&
+                        IsCurrentTimeline(vm, tvm, timelineId) ? timelineId : null
+                };
             });
             var itemIds = captured.ItemIds;
             // An unavailable editor/timeline is not an empty timeline. Otherwise a
@@ -339,10 +350,8 @@ namespace YMM4McpPlugin
             {
                 if (string.IsNullOrEmpty(projectPath) || !File.Exists(projectPath))
                     backupWarning = "NO_PROJECT_FILE";
-                else if (!EditCheckpointSafety.IsStableSavedProject(
-                             projectPath, CurrentProjectPath(), captured.IsSaved) ||
-                         !EditCheckpointSafety.IsStableSavedProject(
-                             projectPath, CurrentProjectPath(), CurrentProjectSaveState()))
+                else if (captured.IsSaved is not true ||
+                         !CheckpointBackupSourceMatches(projectPath, captured.TimelineId))
                     backupWarning = "PROJECT_UNSAVED_OR_CHANGED";
                 else
                 {
@@ -354,8 +363,7 @@ namespace YMM4McpPlugin
                         // Copying is not a UI operation: edits or a project switch
                         // may occur while the source .ymmp is being read. Never
                         // advertise that copy as a restorable checkpoint.
-                        if (!EditCheckpointSafety.IsStableSavedProject(
-                                projectPath, CurrentProjectPath(), CurrentProjectSaveState()))
+                        if (!CheckpointBackupSourceMatches(projectPath, captured.TimelineId))
                         {
                             TryDeleteBackup(backupPath);
                             backupPath = null;
@@ -377,6 +385,7 @@ namespace YMM4McpPlugin
                 CreatedAt = DateTime.UtcNow.ToString("o"),
                 Reason = reason,
                 ProjectPath = projectPath,
+                TimelineId = captured.TimelineId,
                 BackupPath = backupPath,
                 BackupSha256 = backupSha256,
                 ItemIds = itemIds
@@ -420,11 +429,25 @@ namespace YMM4McpPlugin
                 reason = record.Reason,
                 item_count = record.ItemIds.Count,
                 project_path = record.ProjectPath,
+                timeline_id = record.TimelineId,
                 backup_path = record.BackupPath,
                 backup_sha256 = record.BackupSha256,
                 backup_warning = backupWarning,
                 note = "Rollback deletes items added after this snapshot. Deleted items and property edits are not restored unless you open backup_path."
             };
+        }
+
+        private bool CheckpointBackupSourceMatches(string projectPath, string? timelineId)
+        {
+            return Application.Current.Dispatcher.Invoke(() =>
+            {
+                var vm = GetMainViewModel();
+                var active = vm == null ? null : GetPropObj(vm, "ActiveTimelineViewModel");
+                var activeId = active == null ? null : GetTimelineId(GetTimelineModel(active));
+                return EditCheckpointSafety.IsStableSavedCheckpointSource(
+                    projectPath, CurrentProjectPath(), CurrentProjectSaveState(),
+                    timelineId, activeId);
+            });
         }
 
         private object ListCheckpoints()
@@ -495,6 +518,10 @@ namespace YMM4McpPlugin
                 if (vm == null) return Failure("NO_MAIN_VIEW_MODEL", "VM失敗");
                 var tvm = GetPropObj(vm, "ActiveTimelineViewModel");
                 if (tvm == null) return Failure("NO_TIMELINE", "TVM失敗");
+                var timeline = GetTimelineModel(tvm);
+                var timelineError = EditCheckpointSafety.ItemRollbackTimelineError(record.TimelineId, GetTimelineId(timeline));
+                if (timelineError != null)
+                    return Failure(timelineError, "チェックポイントを作成したタイムラインを確認できません");
                 var rawItems = GetPropEnum(tvm, "Items");
                 if (rawItems == null) return Failure("ITEMS_UNAVAILABLE", "Items失敗");
                 var currentIds = new List<string>();
@@ -531,7 +558,21 @@ namespace YMM4McpPlugin
                             : "Some snapshot items are gone and cannot be recreated. Open backup_path for a full restore if one exists."
                     };
                 }
-                var deleted = TryRemoveTimelineItems(tvm, toRemove);
+                if (!IsCurrentTimeline(vm, tvm, record.TimelineId!))
+                    return Failure("CHECKPOINT_TIMELINE_MISMATCH", "チェックポイント作成時と現在のタイムラインが異なります");
+                currentSet.IntersectWith(kept);
+                bool VerifyRemoval()
+                {
+                    if (!IsCurrentTimeline(vm, tvm, record.TimelineId!))
+                        return false;
+                    var observed = GetPropEnum(tvm, "Items")?.Cast<object>()
+                        .Select(iv => GetItemIdentity(ReadItemInfo(iv).item).id).ToArray();
+                    return EditCheckpointSafety.MatchesRollbackInventory(currentSet, observed) &&
+                        EditCheckpointSafety.SameProject(record.ProjectPath, CurrentProjectPath()) &&
+                        IsCurrentTimeline(vm, tvm, record.TimelineId!);
+                }
+                var deleted = TryRemoveTimelineItems(tvm, toRemove, expectedTimeline: timeline,
+                    verifyRemoval: VerifyRemoval);
                 if (!deleted.ok) return deleted.payload;
                 return new
                 {
@@ -688,6 +729,7 @@ namespace YMM4McpPlugin
             reason = record.Reason,
             item_count = record.ItemIds.Count,
             project_path = record.ProjectPath,
+            timeline_id = record.TimelineId,
             backup_path = record.BackupPath,
             backup_sha256 = record.BackupSha256,
             item_ids = includeItems ? record.ItemIds.ToArray() : null
@@ -722,6 +764,7 @@ namespace YMM4McpPlugin
             public string CreatedAt { get; set; } = "";
             public string Reason { get; set; } = "";
             public string? ProjectPath { get; set; }
+            public string? TimelineId { get; set; }
             public string? BackupPath { get; set; }
             public string? BackupSha256 { get; set; }
             public List<string> ItemIds { get; set; } = new();
@@ -732,6 +775,7 @@ namespace YMM4McpPlugin
                 CreatedAt = CreatedAt,
                 Reason = Reason,
                 ProjectPath = ProjectPath,
+                TimelineId = TimelineId,
                 BackupPath = BackupPath,
                 BackupSha256 = BackupSha256,
                 ItemIds = ItemIds.ToList()
