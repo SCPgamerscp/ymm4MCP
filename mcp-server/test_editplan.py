@@ -831,12 +831,20 @@ class EditPlanDispatchTests(unittest.IsolatedAsyncioTestCase):
                 {"id": "temp", "type": "text", "text": "temp", "layer": 1, "frame": 20, "length": 10},
                 {"id": "fail", "type": "text", "text": "fail", "layer": 1, "frame": 40, "length": 10}]},
         ]}, "idempotency_key": "rollback-retains-items"}
-        for remaining, missing in (
-            ([original], ["native:intro"]),
-            ([intro], ["native:original"]),
-            ([original, intro], []),
+        for remaining, verification in (
+            ([original], {"error_code": "ROLLBACK_RETAINED_ITEMS_MISSING",
+                          "missing_item_ids": ["native:intro"]}),
+            ([intro], {"error_code": "ROLLBACK_RETAINED_ITEMS_MISSING",
+                       "missing_item_ids": ["native:original"]}),
+            ([{**original, "frame": 120, "revision": "r2"}, intro],
+             {"error_code": "ROLLBACK_RETAINED_ITEMS_CHANGED", "changed_item_ids": ["native:original"]}),
+            ([original, {**intro, "text": "changed", "revision": "r3"}],
+             {"error_code": "ROLLBACK_RETAINED_ITEMS_CHANGED", "changed_item_ids": ["native:intro"]}),
+            ([original, {key: value for key, value in intro.items() if key != "revision"}],
+             {"error_code": "ROLLBACK_RETAINED_ITEMS_CHANGED", "changed_item_ids": ["native:intro"]}),
+            ([original, intro], None),
         ):
-            with self.subTest(missing=missing):
+            with self.subTest(verification=verification):
                 gets = [{"characters": []},
                         {"items": [original], "count": 1, "timeline_id": ROLLBACK_TIMELINE_ID},
                         {"bindings": []},
@@ -849,16 +857,14 @@ class EditPlanDispatchTests(unittest.IsolatedAsyncioTestCase):
                      patch.object(server, "ymm4_post", AsyncMock(side_effect=posts)) as post:
                     result = await server.dispatch({"action": "apply_edit", **plan})
 
-                self.assertEqual(result["rolled_back"], not missing, result)
+                self.assertEqual(result["rolled_back"], verification is None, result)
                 self.assertEqual(result["added"], 1, result)
                 saved = any(entry.args[0] == "/edits/bindings" for entry in post.await_args_list)
-                self.assertEqual(saved, not missing)
-                if missing:
+                self.assertEqual(saved, verification is None)
+                if verification is not None:
                     self.assertTrue(result["outcome_unknown"])
-                    self.assertEqual(result["binding_error"]["error_code"], "ROLLBACK_RETAINED_ITEMS_MISSING")
-                    self.assertEqual(result["rollback"]["verification"],
-                                     {"error_code": "ROLLBACK_RETAINED_ITEMS_MISSING",
-                                      "missing_item_ids": missing})
+                    self.assertEqual(result["binding_error"]["error_code"], verification["error_code"])
+                    self.assertEqual(result["rollback"]["verification"], verification)
 
     async def test_checkpoint_and_rollback_dispatch(self):
         with patch.object(server, "ymm4_post", AsyncMock(return_value={"success": True, "checkpoint_id": "cp_" + "a" * 32})) as post:
