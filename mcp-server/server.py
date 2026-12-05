@@ -1774,7 +1774,9 @@ async def _load_edit_binding(key: str | None) -> dict | None:
     if not key:
         return None
     state = await ymm4_get("/edits/state")
-    if (not isinstance(state, dict) or state.get("success") is False or "error" in state
+    if (not isinstance(state, dict) or ("success" in state and state["success"] is not True)
+            or "error" in state or "error_code" in state
+            or state.get("outcome_unknown", False) is not False
             or not isinstance(state.get("bindings"), list)):
         raise ValueError("EditPlan bindings are unavailable")
     return editplan.pick_binding(state.get("bindings"), key)
@@ -1801,17 +1803,39 @@ async def _delete_item_ids(item_ids: list[str]) -> dict:
 async def _persist_edit_bindings(plan: dict, bindings: list[dict]) -> dict | None:
     if not plan.get("idempotency_key") or not bindings:
         return None
+    # Partial edits can reach this path without the final item readback.
+    # A binding with no usable revision cannot be verified on the next apply.
+    invalid_revision_ids = []
+    for binding in bindings:
+        revision = binding.get("revision")
+        if not isinstance(revision, str) or not revision.strip():
+            invalid_revision_ids.append(binding["id"])
+    if invalid_revision_ids:
+        return {"error_code": "BINDINGS_NOT_SAVED", "invalid_revision_ids": invalid_revision_ids}
+    key = plan["idempotency_key"]
+    plan_hash = editplan.plan_hash(plan)
     try:
         saved = await ymm4_post("/edits/bindings", {
-            "idempotency_key": plan["idempotency_key"],
-            "plan_hash": editplan.plan_hash(plan),
+            "idempotency_key": key,
+            "plan_hash": plan_hash,
             "items": bindings,
         })
-        if isinstance(saved, dict) and saved.get("success") is False:
+    except (httpx.HTTPError, ValueError) as exc:
+        return {"error_code": "BINDINGS_NOT_SAVED", "error": str(exc)}
+    if isinstance(saved, dict):
+        if saved.get("success") is True and "error" not in saved and "error_code" not in saved:
+            expected = {"idempotency_key": key, "plan_hash": plan_hash,
+                        "item_count": len(bindings), "outcome_unknown": False}
+            # Older hosts may return only success. Any supplied receipt field
+            # must still describe this write, including an actual integer count.
+            mismatches = [field for field, value in expected.items() if field in saved and
+                          (type(saved[field]) is not type(value) or saved[field] != value)]
+            if not mismatches:
+                return None
+            return {"error_code": "BINDINGS_NOT_SAVED", "mismatched_fields": mismatches, "response": saved}
+        if saved.get("success") is False:
             return saved
-    except httpx.HTTPError:
-        return {"error_code": "BINDINGS_NOT_SAVED"}
-    return None
+    return {"error_code": "BINDINGS_NOT_SAVED", "response": saved}
 
 
 async def _partial_edit_result(plan, *, error_code, error, failed_id, failed_index, failed_scene,
@@ -1864,9 +1888,64 @@ async def _partial_edit_result(plan, *, error_code, error, failed_id, failed_ind
     return result
 
 
+async def _edit_plan_project_problem(expected: dict) -> dict | None:
+    try:
+        project = await ymm4_get("/project")
+    except (httpx.HTTPError, ValueError):
+        project = None
+    actual = {key: project.get(key) for key in expected} if isinstance(project, dict) else {}
+    if (isinstance(project, dict) and project.get("success") is True and
+            "error" not in project and "error_code" not in project and
+            project.get("outcome_unknown", False) is False and
+            all(type(value) is int and value == expected[key] for key, value in actual.items())):
+        return None
+    return {"code": "PROJECT_SETTINGS_MISMATCH", "severity": "error",
+            "expected": expected, "actual": actual,
+            "message": "EditPlanのFPS・解像度とYMM4の現在の設定が一致しないか、確認できません"}
+
+
+_active_edit_plans: dict[str, asyncio.Task[dict]] = {}
+
+
 async def run_edit_plan(args: dict, dry_run: bool) -> dict:
-    """Validate an EditPlan, optionally replay an idempotent apply, otherwise add only missing items."""
+    """Keep the same key from starting concurrent writes in this MCP server."""
     plan = editplan.parse_plan(args)
+    key = plan.get("idempotency_key")
+    if dry_run or key is None:
+        return await _run_edit_plan(args, plan, dry_run)
+    # No await between checking and reserving the key. Hold it across the
+    # initial snapshot, native writes, verification and binding persistence.
+    if key in _active_edit_plans:
+        return {"success": False, "error_code": "EDIT_PLAN_IN_PROGRESS", "idempotency_key": key,
+                "error": "同じキーのEditPlanを適用中です。先に開始した処理の結果を確認してください",
+                "added": 0, "rolled_back": False}
+
+    write_phase = asyncio.Event()
+    worker = asyncio.create_task(_run_edit_plan(args, plan, dry_run, write_phase=write_phase))
+    _active_edit_plans[key] = worker
+
+    def release_key(finished: asyncio.Task[dict]) -> None:
+        del _active_edit_plans[key]
+        # A cancelled caller may no longer be around to collect the exception.
+        if not finished.cancelled():
+            finished.exception()
+
+    worker.add_done_callback(release_key)
+    try:
+        return await asyncio.shield(worker)
+    except asyncio.CancelledError:
+        if not write_phase.is_set():
+            worker.cancel()
+            await asyncio.gather(worker, return_exceptions=True)
+        # Once a write might have reached YMM4, let the worker verify the
+        # timeline and save bindings before another apply can start.
+        raise
+
+
+async def _run_edit_plan(
+    args: dict, plan: dict, dry_run: bool, *, write_phase: asyncio.Event | None = None
+) -> dict:
+    """Replay an applied plan or add the items that are still missing."""
     expected_hash = args.get("expected_plan_hash")
     if expected_hash is not None:
         if not isinstance(expected_hash, str) or re.fullmatch(r"[0-9a-f]{64}", expected_hash) is None:
@@ -1913,6 +1992,11 @@ async def run_edit_plan(args: dict, dry_run: bool) -> dict:
     if not dry_run:
         replay = editplan.replay_record(plan, items, record)
         if replay:
+            if replay["success"] and check_project:
+                problem = await _edit_plan_project_problem(plan["project"])
+                if problem is not None:
+                    return {"success": False, "error_code": problem["code"], "details": problem,
+                            "rolled_back": False}
             return replay
     preview = editplan.diff_plan(plan, items, record, names)
     preview["snapshot_hash"] = current_snapshot_hash
@@ -1936,18 +2020,8 @@ async def run_edit_plan(args: dict, dry_run: bool) -> dict:
                                     "message": "YMM4側で素材ファイルの存在を確認できません"})
     preview["passed"] = not any(w.get("severity") == "error" for w in preview["warnings"])
     if check_project:
-        try:
-            current_project = await ymm4_get("/project")
-        except httpx.HTTPError:
-            current_project = None
-        expected = plan["project"]
-        actual = {key: current_project.get(key) for key in expected} if isinstance(current_project, dict) else {}
-        if not isinstance(current_project, dict) or current_project.get("success") is not True or \
-                any(isinstance(value, bool) or not isinstance(value, int) or value != expected[key]
-                    for key, value in actual.items()) or len(actual) != len(expected):
-            problem = {"code": "PROJECT_SETTINGS_MISMATCH", "severity": "error",
-                       "expected": expected, "actual": actual,
-                       "message": "EditPlanのFPS・解像度とYMM4の現在の設定が一致しないか、確認できません"}
+        problem = await _edit_plan_project_problem(plan["project"])
+        if problem is not None:
             preview["warnings"].append(problem)
             preview["passed"] = False
             if not dry_run:
@@ -1991,6 +2065,8 @@ async def run_edit_plan(args: dict, dry_run: bool) -> dict:
     op_index = -1
     previous_scene_id = None
     planned_starts = {scene["id"]: scene["start_frame"] for scene in plan["scenes"]}
+    if write_phase is not None:
+        write_phase.set()
     for scene in editplan.group_ops_by_scene(preview["ops"]):
         scene_id = scene["id"]
         if previous_scene_id is not None and cursor[previous_scene_id] > planned_starts[scene_id]:
@@ -2097,22 +2173,13 @@ async def run_edit_plan(args: dict, dry_run: bool) -> dict:
                 "outcome_unknown": True, "rolled_back": False, "atomic_scenes": atomic,
                 "committed_scenes": committed, "scenes": scene_reports}
 
-    if plan.get("idempotency_key"):
-        try:
-            saved = await ymm4_post("/edits/bindings", {
-                "idempotency_key": plan["idempotency_key"],
-                "plan_hash": editplan.plan_hash(plan),
-                "items": bindings,
-            })
-        except httpx.HTTPError as exc:
-            saved = {"error": str(exc)}
-        if not isinstance(saved, dict) or saved.get("success") is not True:
-            code = saved.get("error_code") if isinstance(saved, dict) else None
-            return {"success": False, "error_code": code or "BINDINGS_NOT_SAVED",
-                    "error": "EditPlanは適用されましたが、再適用情報を保存できませんでした",
-                    "added": added, "details": details, "binding_error": saved,
-                    "rolled_back": False, "atomic_scenes": atomic,
-                    "committed_scenes": committed, "scenes": scene_reports}
+    binding_error = await _persist_edit_bindings(plan, bindings)
+    if binding_error is not None:
+        return {"success": False, "error_code": binding_error.get("error_code") or "BINDINGS_NOT_SAVED",
+                "error": "EditPlanは適用されましたが、再適用情報を保存できませんでした",
+                "added": added, "details": details, "binding_error": binding_error,
+                "rolled_back": False, "atomic_scenes": atomic,
+                "committed_scenes": committed, "scenes": scene_reports}
     result = {
         "success": True, "replayed": False, "dry_run": False, "added": added,
         "kept": sum(d["op"] == "keep" for d in details), "details": details,

@@ -289,6 +289,11 @@ action="control", sub_action="rollback", checkpoint_id="cp_..."
 action="get_info", sub_action="edit_state"
 ```
 
+同じMCPサーバーで同じキーの `apply_edit` と `reconcile_edit` が重なった場合は、最初の処理が終わるまで、後続の書き込み要求に `EDIT_PLAN_IN_PROGRESS` を返します。`plan_edit` のプレビューは引き続き利用できます。
+書き込み段階に入った後に呼び出し元がキャンセルしても、MCPサーバーの処理は継続します。同じキーの再適用は、YMM4からの応答を処理し、タイムラインの確認と再適用情報の保存を終えるまで待ってください。通信エラーやタイムアウトで結果が不明な場合は、再適用する前に `items` でタイムラインを確認してください。
+
+適用済みの計画を同じキーで呼び出して `replayed: true` が返る場合、`ops` の配置・尺と `total_frames` には現在のタイムラインから確認した値を使います。適用済みアイテムの配置や尺を確認できない場合は、書き込まずに `EDIT_VERIFY_FAILED` を返します。
+
 対応タイプ: `video` / `audio` / `bgm` / `se` / `image` / `text` / `subtitle` / `dialogue` / `voice` / `tachie` / `face`。
 追加予定のメディア素材は `plan_edit` 時に YMM4 側の `/api/media/info` で存在を確認します。存在しなければ `SOURCE_MISSING` で計画を不合格とし、`apply_edit` は編集前に停止します。YMM4 側で確認できない場合は `SOURCE_CHECK_UNAVAILABLE` を返し、適用は安全のため停止します。
 映像・音声QAと修正回数制限はこのスライスの対象外です。

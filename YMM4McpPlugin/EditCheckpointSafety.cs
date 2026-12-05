@@ -24,30 +24,39 @@ namespace YMM4McpPlugin
 
         // Reconcile may extend a partially applied plan, or replace a bound item
         // that has been deleted. Never remap a binding while its old native item
-        // still exists, and never persist a binding to a nonexistent item.
+        // still exists. Proposed native IDs and any supplied revisions must
+        // agree with the live timeline.
         internal static bool CompatibleBindingUpdate(
             IEnumerable<(string Id, string ItemId, string? Revision)> previous,
             IEnumerable<(string Id, string ItemId, string? Revision)> proposed,
-            IReadOnlyCollection<string>? liveItemIds)
+            IReadOnlyCollection<(string ItemId, string Revision)>? liveItems)
         {
-            if (previous == null || proposed == null || liveItemIds == null)
+            if (previous == null || proposed == null || liveItems == null)
                 return false;
-            var live = new HashSet<string>(liveItemIds, StringComparer.Ordinal);
-            if (live.Count != liveItemIds.Count || live.Any(string.IsNullOrWhiteSpace))
-                return false;
+            var live = new Dictionary<string, string>(StringComparer.Ordinal);
+            foreach (var (itemId, revision) in liveItems)
+            {
+                if (string.IsNullOrWhiteSpace(itemId) || !live.TryAdd(itemId, revision))
+                    return false;
+            }
             var incoming = new Dictionary<string, (string ItemId, string? Revision)>(StringComparer.Ordinal);
             var claimedItems = new HashSet<string>(StringComparer.Ordinal);
             foreach (var item in proposed)
             {
-                if (!live.Contains(item.ItemId) || !claimedItems.Add(item.ItemId)
+                if (!live.TryGetValue(item.ItemId, out var revision) || !claimedItems.Add(item.ItemId)
                     || !incoming.TryAdd(item.Id, (item.ItemId, item.Revision)))
+                    return false;
+                // Legacy writes may omit the revision. A supplied value must
+                // prove freshness even when it matches the previous record.
+                if (item.Revision != null && (string.IsNullOrWhiteSpace(revision)
+                    || !string.Equals(item.Revision, revision, StringComparison.Ordinal)))
                     return false;
             }
             var oldIds = new HashSet<string>(StringComparer.Ordinal);
             foreach (var item in previous)
             {
                 if (!oldIds.Add(item.Id)) return false;
-                if (live.Contains(item.ItemId))
+                if (live.ContainsKey(item.ItemId))
                 {
                     if (!incoming.TryGetValue(item.Id, out var next)
                         || !string.Equals(next.ItemId, item.ItemId, StringComparison.Ordinal)

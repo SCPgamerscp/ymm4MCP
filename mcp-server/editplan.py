@@ -356,14 +356,32 @@ def pick_binding(bindings, key):
         records = bindings
     if not key:
         return None
-    for record in records:
-        if isinstance(record, dict) and record.get("idempotency_key") == key:
-            return record
-    return None
+    matching = [record for record in records if isinstance(record, dict) and record.get("idempotency_key") == key]
+    if not matching:
+        return None
+    if len(matching) != 1:
+        raise ValueError("EditPlan bindings contain duplicate idempotency keys")
+    record = matching[0]
+    items = record.get("items")
+    if not isinstance(items, list):
+        raise ValueError("EditPlan binding item list is unavailable")
+    logical_ids, native_ids = set(), set()
+    for item in items:
+        if not isinstance(item, dict):
+            raise ValueError("EditPlan binding item is invalid")
+        logical_id, native_id = item.get("id"), item.get("item_id")
+        if not isinstance(logical_id, str) or not logical_id.strip() or \
+                not isinstance(native_id, str) or not native_id.strip():
+            raise ValueError("EditPlan binding item identifiers are unavailable")
+        if logical_id in logical_ids or native_id in native_ids:
+            raise ValueError("EditPlan binding item identifiers are ambiguous")
+        logical_ids.add(logical_id)
+        native_ids.add(native_id)
+    return record
 
 
 def binding_conflict(plan, current_items, record):
-    """Reject key reuse or edits to items already claimed by this plan."""
+    """Reject key reuse, unrelated bindings, or edits to items claimed by this plan."""
     if not isinstance(record, dict):
         return None
     expected_hash = plan_hash(plan)
@@ -375,11 +393,20 @@ def binding_conflict(plan, current_items, record):
             "plan_hash": expected_hash, "bound_plan_hash": record.get("plan_hash"),
             "rolled_back": False,
         }
+    desired = flatten_items(plan)
+    mapped = bindings_map(record)
+    unexpected = sorted(mapped.keys() - {item["id"] for item in desired})
+    if unexpected:
+        return {
+            "success": False, "error_code": "EDIT_STATE_CONFLICT",
+            "error": "Saved bindings contain item identifiers outside this EditPlan",
+            "idempotency_key": plan.get("idempotency_key"),
+            "unexpected_binding_ids": unexpected, "rolled_back": False,
+        }
     current_by_id = {item.get("item_id"): item for item in current_items
                      if isinstance(item, dict) and isinstance(item.get("item_id"), str)}
-    mapped = bindings_map(record)
     changed = []
-    for item in flatten_items(plan):
+    for item in desired:
         bound = mapped.get(item["id"])
         if not bound:
             continue
@@ -462,23 +489,38 @@ def replay_record(plan, current_items, record):
         return None
     if binding_conflict(plan, current_items, record):
         return None
-    current_ids = {item.get("item_id") for item in current_items if isinstance(item, dict)}
+    current_by_id = {item.get("item_id"): item for item in current_items
+                     if isinstance(item, dict) and isinstance(item.get("item_id"), str)}
     mapped = bindings_map(record)
     desired = flatten_items(plan)
     if len(mapped) != len(desired):
         return None
     kept = []
+    total_frames = max(scene["start_frame"] for scene in plan["scenes"])
     for item in desired:
         bound = mapped.get(item["id"])
-        if bound is None or bound.get("item_id") not in current_ids:
+        if bound is None or bound["item_id"] not in current_by_id:
             return None
+        current = current_by_id[bound["item_id"]]
+        try:
+            frame = integer(current.get("frame"), "frame")
+            layer = integer(current.get("layer"), "layer")
+            length = integer(current.get("length"), "length", 1)
+            end = integer(frame + length + plan["gap"], "end frame including gap")
+        except ValueError as exc:
+            return {"success": False, "error_code": "EDIT_VERIFY_FAILED",
+                    "error": "適用済みアイテムの配置または実尺を確認できません",
+                    "failed_id": item["id"], "item_id": bound["item_id"],
+                    "details": str(exc), "added": 0, "rolled_back": False}
+        total_frames = max(total_frames, end)
         kept.append({**item, "op": "keep", "item_id": bound["item_id"],
+                     "frame": frame, "layer": layer, "length": length,
                      "revision": bound.get("revision"), "reason": "idempotent"})
     return {
         "success": True, "replayed": True, "dry_run": False, "added": 0, "kept": len(kept),
         "ops": kept, "warnings": [], "plan_hash": record.get("plan_hash"),
         "idempotency_key": record.get("idempotency_key") or plan.get("idempotency_key"),
-        "total_frames": plan["total_frames"], "item_count": plan["item_count"],
+        "total_frames": total_frames, "item_count": plan["item_count"],
         "rolled_back": False, "atomic_scenes": plan.get("atomic_scenes", True),
         "committed_scenes": [scene["id"] for scene in plan["scenes"]],
         "note": "Same idempotency_key and plan were already applied; nothing was added.",

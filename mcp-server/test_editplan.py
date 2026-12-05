@@ -1,4 +1,5 @@
 """Declarative EditPlan validation, diff, idempotency, and MCP dispatch. No YMM4 required."""
+import asyncio
 import unittest
 from unittest.mock import AsyncMock, patch
 
@@ -256,6 +257,140 @@ class DiffAndReplayTests(unittest.TestCase):
 
 
 class EditPlanDispatchTests(unittest.IsolatedAsyncioTestCase):
+    async def test_concurrent_apply_and_reconcile_share_the_edit_key_until_binding_is_saved(self):
+        save_started = asyncio.Event()
+        finish_save = asyncio.Event()
+        native_items = []
+        saved_bindings = []
+        additions = []
+
+        async def get(path):
+            if path == "/characters":
+                return {"success": True, "characters": []}
+            if path == "/items":
+                return {"success": True, "items": list(native_items)}
+            if path == "/edits/state":
+                return {"success": True, "bindings": list(saved_bindings)}
+            raise AssertionError(path)
+
+        async def post(path, body, **options):
+            if path == "/items/text":
+                additions.append(body)
+                item = {"item_id": f"native:{len(additions)}", "revision": "r1", "type": "TextItem",
+                        **{field: body[field] for field in ("text", "frame", "layer", "length")}}
+                native_items.append(item)
+                return {"success": True, **item}
+            if path == "/edits/bindings":
+                if not save_started.is_set():
+                    save_started.set()
+                    await finish_save.wait()
+                saved_bindings[:] = [body]
+                return {"success": True}
+            raise AssertionError(path)
+
+        request = one_text_plan()
+        resume = {"action": "reconcile_edit", "plan": {**request["plan"], "idempotency_key": "edit-1"}}
+        with (patch.object(server, "ymm4_get", AsyncMock(side_effect=get)),
+              patch.object(server, "ymm4_post", AsyncMock(side_effect=post))):
+            first = asyncio.create_task(server.dispatch({"action": "apply_edit", **request}))
+            try:
+                await asyncio.wait_for(save_started.wait(), timeout=5)
+                concurrent = await server.dispatch(resume)
+                preview = await server.dispatch({"action": "plan_edit", **request})
+            finally:
+                finish_save.set()
+                applied = await first
+            replay = await server.dispatch(resume)
+
+        self.assertEqual(concurrent.get("error_code"), "EDIT_PLAN_IN_PROGRESS", concurrent)
+        self.assertTrue(preview["dry_run"])
+        self.assertTrue(applied["success"], applied)
+        self.assertTrue(replay["replayed"], replay)
+        self.assertEqual(len(additions), 1)
+
+    async def test_cancelled_edit_keeps_the_key_while_yymm4_adds_an_item(self):
+        add_started = asyncio.Event()
+        finish_add = asyncio.Event()
+        native_items = []
+        saved_bindings = []
+        additions = []
+
+        async def get(path):
+            if path == "/characters":
+                return {"success": True, "characters": []}
+            if path == "/items":
+                return {"success": True, "items": list(native_items)}
+            if path == "/edits/state":
+                return {"success": True, "bindings": list(saved_bindings)}
+            raise AssertionError(path)
+
+        async def native_add(body):
+            additions.append(body)
+            add_started.set()
+            await finish_add.wait()
+            item = {"item_id": f"native:{len(additions)}", "revision": "r1", "type": "TextItem",
+                    **{field: body[field] for field in ("text", "frame", "layer", "length")}}
+            native_items.append(item)
+            return {"success": True, **item}
+
+        async def post(path, body, **options):
+            if path == "/items/text":
+                if add_started.is_set():
+                    raise AssertionError("YMM4 got a second add before the first settled")
+                return await asyncio.shield(native_add(body))
+            if path == "/edits/bindings":
+                saved_bindings[:] = [body]
+                return {"success": True}
+            raise AssertionError(path)
+
+        request = one_text_plan()
+        reconcile = {"action": "reconcile_edit", **request}
+        with (patch.object(server, "ymm4_get", AsyncMock(side_effect=get)),
+              patch.object(server, "ymm4_post", AsyncMock(side_effect=post))):
+            pending = asyncio.create_task(server.dispatch({"action": "apply_edit", **request}))
+            try:
+                await asyncio.wait_for(add_started.wait(), timeout=5)
+                pending.cancel()
+                with self.assertRaises(asyncio.CancelledError):
+                    await pending
+                # Await a retry while the host add is blocked. On the old
+                # implementation it reaches YMM4 and starts another add.
+                concurrent = await asyncio.wait_for(server.dispatch(reconcile), timeout=5)
+                self.assertEqual(concurrent.get("error_code"), "EDIT_PLAN_IN_PROGRESS", concurrent)
+                worker = server._active_edit_plans["edit-1"]
+            finally:
+                finish_add.set()
+            applied = await asyncio.wait_for(worker, timeout=5)
+            replay = await server.dispatch(reconcile)
+
+        self.assertTrue(applied["success"], applied)
+        self.assertTrue(replay["replayed"], replay)
+        self.assertEqual(len(additions), 1)
+
+    async def test_cancelled_edit_before_the_first_write_releases_the_key(self):
+        host_started = asyncio.Event()
+
+        async def get(_path):
+            host_started.set()
+            await asyncio.Future()
+
+        request = {"action": "apply_edit", **one_text_plan()}
+        with patch.object(server, "ymm4_get", AsyncMock(side_effect=get)):
+            pending = asyncio.create_task(server.dispatch(request))
+            try:
+                await asyncio.wait_for(host_started.wait(), timeout=5)
+            finally:
+                pending.cancel()
+                with self.assertRaises(asyncio.CancelledError):
+                    await pending
+
+        unavailable = {"success": False, "error_code": "ITEMS_UNAVAILABLE"}
+        with (patch.object(server, "ymm4_get", AsyncMock(side_effect=[{"characters": []}, unavailable])),
+              patch.object(server, "ymm4_post", new_callable=AsyncMock) as post):
+            result = await server.dispatch(request)
+        self.assertEqual(result["error_code"], "ITEMS_UNAVAILABLE")
+        post.assert_not_awaited()
+
     async def test_reconcile_dry_run_never_silently_applies(self):
         with patch.object(server, "ymm4_get", new_callable=AsyncMock) as get, \
              patch.object(server, "ymm4_post", new_callable=AsyncMock) as post:
@@ -406,6 +541,28 @@ class EditPlanDispatchTests(unittest.IsolatedAsyncioTestCase):
             replay_post.assert_not_awaited()
         self.assertTrue(replayed["replayed"])
         self.assertEqual(replayed["added"], 0)
+        self.assertEqual(replayed["total_frames"], result["total_frames"])
+        self.assertEqual(
+            [(row["frame"], row["layer"], row["length"]) for row in replayed["ops"]],
+            [(row["frame"], row["layer"], row["length"]) for row in created_items],
+        )
+
+    async def test_replay_refuses_to_report_unverified_live_timing(self):
+        request = {"action": "reconcile_edit", **one_text_plan()}
+        item = {"item_id": "native:caption", "revision": "r1", "type": "TextItem",
+                "frame": 0, "layer": 1, "length": 10, "text": "hello"}
+        for invalid in ({"length": None}, {"frame": False}, {"layer": 1.0},
+                        {"frame": 2_147_483_647}):
+            with self.subTest(invalid=invalid), \
+                 patch.object(server, "ymm4_get", AsyncMock(side_effect=[
+                     {"characters": []}, {"items": [{**item, **invalid}]},
+                     {"bindings": [one_text_record()]}])), \
+                 patch.object(server, "ymm4_post", new_callable=AsyncMock) as post:
+                replay = await server.dispatch(request)
+                self.assertIs(replay["success"], False)
+                self.assertEqual(replay["error_code"], "EDIT_VERIFY_FAILED")
+                self.assertEqual(replay["item_id"], item["item_id"])
+                post.assert_not_awaited()
 
     async def test_invalid_plan_never_touches_http(self):
         with patch.object(server, "ymm4_get", new_callable=AsyncMock) as get, patch.object(
@@ -414,6 +571,41 @@ class EditPlanDispatchTests(unittest.IsolatedAsyncioTestCase):
                 await server.dispatch({"action": "plan_edit", "plan": {"scenes": []}})
             get.assert_not_awaited()
             post.assert_not_awaited()
+
+    async def test_checked_replay_requires_matching_project_settings(self):
+        args = {**one_text_plan(), "check_project_settings": True}
+        args["plan"]["project"] = {"fps": 30, "width": 1280, "height": 720}
+        parsed = editplan.parse_plan(args)
+        project = parsed["project"]
+        record = {**one_text_record(), "plan_hash": editplan.plan_hash(parsed)}
+        confirmed = {"success": True, **project}
+        current = {"success": True, "items": [
+            {"item_id": "native:caption", "revision": "r1", "type": "TextItem",
+             "frame": 0, "layer": 1, "length": 10, "text": "hello"}]}
+        replies = (
+            ({**confirmed, "fps": project["fps"] + 1}, False),
+            ({key: value for key, value in confirmed.items() if key != "height"}, False),
+            ({**confirmed, "error_code": "UNAVAILABLE"}, False),
+            ({**confirmed, "outcome_unknown": True}, False),
+            (ValueError("unreadable project response"), False),
+            (confirmed, True),
+        )
+        for reply, matches in replies:
+            with self.subTest(reply=reply):
+                with patch.object(server, "ymm4_get", AsyncMock(side_effect=[
+                        {"success": True, "characters": []}, current,
+                        {"success": True, "bindings": [record]}, reply])) as get, \
+                     patch.object(server, "ymm4_post", new_callable=AsyncMock) as post:
+                    result = await server.dispatch({"action": "apply_edit", **args})
+                    post.assert_not_awaited()
+                    self.assertEqual(get.await_args.args, ("/project",))
+                    self.assertEqual(get.await_count, 4)
+                self.assertIs(result["success"], matches)
+                if matches:
+                    self.assertTrue(result["replayed"])
+                    self.assertEqual(result["added"], 0)
+                else:
+                    self.assertEqual(result["error_code"], "PROJECT_SETTINGS_MISMATCH")
 
     async def test_missing_host_source_is_reported_before_any_mutation(self):
         async def get(path):
@@ -727,20 +919,114 @@ class EditPlanDispatchTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(result["rolled_back"])
 
     async def test_unavailable_bindings_stop_before_post(self):
-        async def get(path):
-            if path == "/characters":
-                return {"success": True, "characters": []}
-            if path == "/items":
-                return {"items": []}
-            if path == "/edits/state":
-                return {"success": False, "error": "disk error"}
-            raise AssertionError(path)
+        record = one_text_record()
+        item = record["items"][0]
+        for state in (
+            {"success": False, "error": "disk error"},
+            {"success": True, "bindings": [], "error_code": "DISK_ERROR"},
+            {"success": True, "bindings": [], "outcome_unknown": True},
+            {"success": True, "bindings": [], "outcome_unknown": 0},
+            {"success": 1, "bindings": []},
+            {"success": True, "bindings": [record, record]},
+            {"success": True, "bindings": [{**record, "items": None}]},
+            {"success": True, "bindings": [{**record, "items": [item, {**item, "id": "other"}]}]},
+            {"success": True, "bindings": [{**record, "items": [item, {**item, "item_id": "other"}]}]},
+        ):
+            with self.subTest(state=state):
+                get = AsyncMock(side_effect=[{"characters": []}, {"items": []}, state])
+                with patch.object(server, "ymm4_get", get), patch.object(
+                        server, "ymm4_post", new_callable=AsyncMock) as posted:
+                    result = await server.dispatch({"action": "apply_edit", **one_text_plan()})
+                posted.assert_not_awaited()
+                self.assertEqual(result["error_code"], "BINDINGS_UNAVAILABLE")
 
-        with patch.object(server, "ymm4_get", AsyncMock(side_effect=get)), patch.object(
-                server, "ymm4_post", new_callable=AsyncMock) as posted:
-            result = await server.dispatch({"action": "apply_edit", **one_text_plan()})
-            posted.assert_not_awaited()
-        self.assertEqual(result["error_code"], "BINDINGS_UNAVAILABLE")
+    async def test_binding_receipt_fields_are_checked_against_the_save_request(self):
+        plan = editplan.parse_plan(one_text_plan())
+        record = one_text_record()
+        receipt = {"success": True, "idempotency_key": record["idempotency_key"],
+                   "plan_hash": record["plan_hash"], "item_count": 1}
+        for changes, mismatches in (
+            ({}, []),
+            ({"outcome_unknown": False}, []),
+            ({"outcome_unknown": True}, ["outcome_unknown"]),
+            ({"outcome_unknown": 0}, ["outcome_unknown"]),
+            ({"idempotency_key": "another-edit"}, ["idempotency_key"]),
+            ({"plan_hash": "f" * 64}, ["plan_hash"]),
+            ({"item_count": 0}, ["item_count"]),
+            ({"item_count": True}, ["item_count"]),
+        ):
+            with self.subTest(changes=changes):
+                saved = {**receipt, **changes}
+                with patch.object(server, "ymm4_post", AsyncMock(return_value=saved)) as post:
+                    error = await server._persist_edit_bindings(plan, record["items"])
+                post.assert_awaited_once_with("/edits/bindings", record)
+                if mismatches:
+                    self.assertEqual(error["error_code"], "BINDINGS_NOT_SAVED")
+                    self.assertEqual(error["mismatched_fields"], mismatches)
+                else:
+                    self.assertIsNone(error)
+
+    async def test_binding_for_an_item_outside_the_plan_stops_before_editing(self):
+        record = one_text_record()
+        unexpected = {"id": "other", "item_id": "native:other", "revision": "r2"}
+        record["items"].append(unexpected)
+        for action in ("plan_edit", "apply_edit", "reconcile_edit"):
+            with self.subTest(action=action):
+                get = AsyncMock(side_effect=[
+                    {"characters": []}, {"items": []}, {"bindings": [record]}, {"items": []},
+                ])
+                with patch.object(server, "ymm4_get", get), patch.object(
+                        server, "ymm4_post", new_callable=AsyncMock) as posted:
+                    result = await server.dispatch({"action": action, **one_text_plan()})
+                posted.assert_not_awaited()
+                self.assertFalse(result["success"])
+                self.assertEqual(result["error_code"], "EDIT_STATE_CONFLICT")
+                self.assertEqual(result["unexpected_binding_ids"], ["other"])
+                self.assertFalse(result["rolled_back"])
+
+    async def test_partial_edit_reports_unconfirmed_binding_save(self):
+        for saved in (None, {}, {"success": 1}, {"success": True, "error": "disk error"},
+                      {"success": True, "item_count": 0},
+                      ValueError("invalid JSON")):
+            with self.subTest(saved=saved):
+                get, posted = self._patches([], [{"name": "ゆっくり霊夢"}], [
+                    {"success": True, "item_id": "native:bg", "revision": "r1", "frame": 0, "length": 300},
+                    {"success": False, "error": "voice generation failed"},
+                    saved,
+                ])
+                with get, posted:
+                    result = await server.dispatch({"action": "apply_edit", "atomic_scenes": False, **sample_plan()})
+                self.assertEqual(result["error_code"], "EDIT_PARTIAL_FAILURE")
+                self.assertEqual(result["added"], 1)
+                self.assertEqual(result["warning"], "BINDINGS_NOT_SAVED")
+                self.assertEqual(result["binding_error"]["error_code"], "BINDINGS_NOT_SAVED")
+
+    async def test_partial_apply_does_not_save_an_unverified_binding_revision(self):
+        for receipt_revision in ({}, {"revision": None}, {"revision": ""},
+                                 {"revision": " "}, {"revision": 1}, {"revision": "r1"}):
+            with self.subTest(receipt_revision=receipt_revision):
+                added = {"success": True, "item_id": "native:bg", "frame": 0,
+                         "layer": 0, "length": 300, **receipt_revision}
+                get, posted = self._patches([], [{"name": "ゆっくり霊夢"}], [
+                    added, {"success": False, "error": "voice generation failed"}, {"success": True},
+                ])
+                with get, posted as post:
+                    result = await server.dispatch({"action": "apply_edit", "atomic_scenes": False,
+                                                    **sample_plan()})
+
+                self.assertEqual(result["error_code"], "EDIT_PARTIAL_FAILURE")
+                self.assertEqual(result["added"], 1)
+                self.assertEqual(result["details"][0]["item_id"], "native:bg")
+                self.assertEqual(result["failure"]["error"], "voice generation failed")
+                calls = [entry.args[0] for entry in post.await_args_list]
+                if receipt_revision == {"revision": "r1"}:
+                    self.assertEqual(calls, ["/items/video", "/items/voice", "/edits/bindings"])
+                    self.assertNotIn("binding_error", result)
+                else:
+                    self.assertEqual(calls, ["/items/video", "/items/voice"])
+                    self.assertEqual(result["warning"], "BINDINGS_NOT_SAVED")
+                    self.assertEqual(result["binding_error"]["invalid_revision_ids"],
+                                     [result["details"][0]["id"]])
 
     async def test_invalid_initial_items_stop_before_post(self):
         async def get(path):

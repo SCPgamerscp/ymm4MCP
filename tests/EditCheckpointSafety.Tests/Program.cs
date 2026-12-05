@@ -62,14 +62,26 @@ Check(!EditCheckpointSafety.ValidStoredBindingRecord("plan-1", storedHash,
 // No previous record must not mean arbitrary or nonexistent item IDs are accepted.
 var initial = Array.Empty<(string Id, string ItemId, string? Revision)>();
 var initialValid = new[] { (Id: "scene-a", ItemId: "native:a", Revision: (string?)"rev-a") };
+var liveA = new[] { ("native:a", "rev-a") };
+var liveB = new[] { ("native:b", "rev-b") };
+var liveAB = liveA.Concat(liveB).ToArray();
 Check(EditCheckpointSafety.CompatibleBindingUpdate(initial, initialValid,
-        new[] { "native:a" }), "first binding save for a live item rejected");
+        liveA), "first binding save for a live item rejected");
 Check(!EditCheckpointSafety.CompatibleBindingUpdate(initial, initialValid,
-        new[] { "native:other" }), "first save accepted a nonexistent native item");
+        new[] { ("native:other", "rev-a") }), "first save accepted a nonexistent native item");
 Check(!EditCheckpointSafety.CompatibleBindingUpdate(initial, initialValid,
-        new[] { "native:a", "" }), "first save accepted a timeline with an unidentified item");
+        new[] { ("native:a", "rev-a"), ("", "rev-x") }), "first save accepted a timeline with an unidentified item");
 Check(!EditCheckpointSafety.CompatibleBindingUpdate(initial, initialValid,
-        new[] { "native:a", "native:a" }), "first save accepted duplicate live identities");
+        liveA.Concat(liveA).ToArray()), "first save accepted duplicate live identities");
+
+var editedLiveA = new[] { ("native:a", "rev-edited") };
+Check(!EditCheckpointSafety.CompatibleBindingUpdate(initial, initialValid, editedLiveA),
+    "first save must reject a revision changed after the caller's readback");
+Check(!EditCheckpointSafety.CompatibleBindingUpdate(initial, initialValid, new[] { ("native:a", "") }),
+    "a missing live revision cannot verify the claimed revision");
+Check(EditCheckpointSafety.CompatibleBindingUpdate(initial,
+        new (string Id, string ItemId, string? Revision)[] { ("scene-a", "native:a", null) }, liveA),
+    "a legacy binding without a revision must remain usable by ID");
 
 // Reconcile must extend partial plans without allowing live native bindings to
 // be silently remapped or revised. A deleted native item may be replaced.
@@ -83,31 +95,36 @@ var expanded = new (string Id, string ItemId, string? Revision)[]
     ("scene-b", "native:b", "rev-b")
 };
 Check(EditCheckpointSafety.CompatibleBindingUpdate(original, expanded,
-        new[] { "native:a", "native:b" }),
+        liveAB),
     "partial EditPlan binding extension must be allowed");
 Check(EditCheckpointSafety.CompatibleBindingUpdate(expanded,
-        new[] { expanded[1], expanded[0] }, new[] { "native:a", "native:b" }),
+        new[] { expanded[1], expanded[0] }, liveAB),
     "reordering identical bindings must not cause a conflict");
 Check(!EditCheckpointSafety.CompatibleBindingUpdate(original,
-        new[] { ("scene-a", "native:b", "rev-b") }, new[] { "native:a", "native:b" }),
+        new[] { ("scene-a", "native:b", "rev-b") }, liveAB),
     "a surviving native item must not be remapped");
 Check(!EditCheckpointSafety.CompatibleBindingUpdate(original,
-        new[] { ("scene-a", "native:a", "changed") }, new[] { "native:a" }),
+        new[] { ("scene-a", "native:a", "changed") }, liveA),
     "a surviving native item revision must not be changed");
+Check(!EditCheckpointSafety.CompatibleBindingUpdate(original, original, editedLiveA),
+    "an unchanged binding receipt must be rejected when its live revision changed");
+Check(!EditCheckpointSafety.CompatibleBindingUpdate(original,
+        new[] { ("scene-a", "native:b", "rev-stale") }, liveB),
+    "a replacement after deletion must carry the replacement's current revision");
 Check(EditCheckpointSafety.CompatibleBindingUpdate(original,
-        new[] { ("scene-a", "native:b", "rev-b") }, new[] { "native:b" }),
+        new[] { ("scene-a", "native:b", "rev-b") }, liveB),
     "a deleted native item may be replaced during reconcile");
 Check(!EditCheckpointSafety.CompatibleBindingUpdate(original,
-        new[] { ("scene-a", "native:missing", "rev-b") }, new[] { "native:b" }),
+        new[] { ("scene-a", "native:missing", "rev-b") }, liveB),
     "replacement bindings must point to live native items");
 Check(!EditCheckpointSafety.CompatibleBindingUpdate(original, expanded,
-        new[] { "native:a", "native:a", "native:b" }),
+        liveAB.Concat(liveA).ToArray()),
     "ambiguous live item IDs must fail closed");
 Check(!EditCheckpointSafety.CompatibleBindingUpdate(original, expanded, null),
     "missing timeline snapshot must not authorize remaps");
 Check(!EditCheckpointSafety.CompatibleBindingUpdate(original,
         new[] { ("scene-a", "native:a", "rev-a"), ("scene-b", "native:a", "rev-b") },
-        new[] { "native:a" }),
+        liveA),
     "two logical bindings must not claim the same native item");
 
 // A missing or ambiguous snapshot must never authorize destructive rollback.
