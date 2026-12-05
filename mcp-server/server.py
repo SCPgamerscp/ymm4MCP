@@ -641,19 +641,30 @@ async def restore_checkpoint_backup(checkpoint_id: str) -> dict:
             return None, {**file_unknown, "verification": info}
         return info, None
 
+    project_unknown = {**unknown, "backup_path": backup, "check": "active_project"}
+
+    async def read_opened_project():
+        try:
+            opened = await ymm4_get("/project")
+            opened_project = project_identity(opened)
+        except (httpx.HTTPError, ValueError) as exc:
+            return None, {**project_unknown, "error": str(exc)}
+        timeline_id = opened.get("timeline_id")
+        if (opened_project != expected_project or opened.get("isSaved") is not True or
+                opened.get("hasUnsavedChanges", False) is not False or
+                opened.get("outcome_unknown", False) is not False or
+                ("timeline_id" in opened and (not isinstance(timeline_id, str) or
+                 re.fullmatch(r"timeline:[0-9a-f]{32}", timeline_id) is None))):
+            return None, {**project_unknown, "verification": opened,
+                          "error": "指定したバックアップが保存済みプロジェクトとして開かれていることを確認できません"}
+        return opened, None
+
     before, error = await read_backup_file()
     if error is not None:
         return error
-    try:
-        opened = await ymm4_get("/project")
-        opened_project = project_identity(opened)
-    except (httpx.HTTPError, ValueError) as exc:
-        return {**unknown, "backup_path": backup, "error": str(exc)}
-    if (opened_project != expected_project or opened.get("isSaved") is not True or
-            opened.get("hasUnsavedChanges", False) is not False or
-            opened.get("outcome_unknown", False) is not False):
-        return {**unknown, "backup_path": backup, "verification": opened,
-                "error": "指定したバックアップが保存済みプロジェクトとして開かれていることを確認できません"}
+    opened_before, error = await read_opened_project()
+    if error is not None:
+        return error
     # A successful project read can overlap a file change. Require valid
     # observations on both sides, even if an older host omits the timestamp.
     after, error = await read_backup_file()
@@ -662,6 +673,12 @@ async def restore_checkpoint_backup(checkpoint_id: str) -> dict:
     if before.get("last_write_utc") != after.get("last_write_utc"):
         return {**file_unknown, "verification": after,
                 "error": "プロジェクトの確認中にバックアップファイルの更新時刻が変わりました"}
+    opened_after, error = await read_opened_project()
+    if error is not None:
+        return error
+    if opened_before.get("timeline_id") != opened_after.get("timeline_id"):
+        return {**project_unknown, "verification": opened_after,
+                "error": "バックアップを確認している間にタイムラインが変わりました"}
     return restored
 
 
