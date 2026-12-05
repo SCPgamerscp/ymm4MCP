@@ -1271,17 +1271,19 @@ namespace YMM4McpPlugin
                     if (model != null) TryRecordHistory(model);
                 }
                 var identity = GetItemIdentity(targetItem).id;
-                var revision = GetItemRevision(targetItem);
+                // History callbacks can change FacePath after the immediate setter readback.
+                var revision = GetItemRevision(targetItem, out var currentFacePath);
                 bool timelineChanged = !MatchesTimeline();
-                bool revisionUnavailable = verifyFacePath && revision.Length == 0;
-                bool complete = !timelineChanged && !revisionUnavailable && changed && results.Count == pending.Count &&
+                bool readbackUnverified = verifyFacePath && (revision.Length == 0 || facePath == null ||
+                    !string.Equals(currentFacePath, facePath, StringComparison.Ordinal));
+                bool complete = !timelineChanged && !readbackUnverified && changed && results.Count == pending.Count &&
                     results.All(result => result.EndsWith("=OK", StringComparison.Ordinal));
                 return (object)new { success = complete, changed, item_id = identity, revision, results,
-                    face_path = facePath, timeline_id = timelineChanged ? null : expectedTimelineId,
+                    face_path = verifyFacePath ? currentFacePath : null, timeline_id = timelineChanged ? null : expectedTimelineId,
                     error_code = complete ? null : timelineChanged ? "FACE_TIMELINE_CHANGED"
-                        : setterOutcomeUnknown || revisionUnavailable ? "FACE_PARAM_UNVERIFIED"
+                        : setterOutcomeUnknown || readbackUnverified ? "FACE_PARAM_UNVERIFIED"
                         : changed ? "FACE_PARAM_PARTIAL" : "FACE_PARAM_UNCHANGED",
-                    outcome_unknown = timelineChanged || setterOutcomeUnknown || revisionUnavailable || (changed && !complete) };
+                    outcome_unknown = timelineChanged || setterOutcomeUnknown || readbackUnverified || (changed && !complete) };
             });
         }
 

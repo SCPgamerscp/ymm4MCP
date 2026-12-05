@@ -12,8 +12,9 @@ namespace YMM4McpPlugin
             item.GetType().GetProperties(ItemProperties)
                 .FirstOrDefault(p => p.Name.Contains("FaceParameter") || p.Name.Contains("FaceParam"));
 
-        internal static string? AddToRevisionState(object item, string state)
+        internal static string? AddToRevisionState(object item, string state, out string? facePath)
         {
+            facePath = null;
             if (!item.GetType().Name.Contains("Face", StringComparison.OrdinalIgnoreCase))
                 return state;
             try
@@ -27,12 +28,14 @@ namespace YMM4McpPlugin
                 }
                 if (property == null || owner == null)
                     return null;
-                return property.GetValue(owner) switch
+                var value = property.GetValue(owner);
+                if (value is string path)
                 {
-                    string path => state + "\u001f" + path,
-                    null => state, // A readable property may have no expression selected.
-                    _ => null
-                };
+                    facePath = path;
+                    return state + "\u001f" + path;
+                }
+                // A readable property may have no expression selected.
+                return value == null ? state : null;
             }
             catch (Exception)
             {

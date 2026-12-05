@@ -66,26 +66,40 @@ Equal(0, readsAfterFailedSet);
 
 const string itemState = "face fields";
 var nestedFace = new NestedRevisionFaceItem();
-Equal(itemState, FacePathMutation.AddToRevisionState(nestedFace, itemState));
+Equal(itemState, FacePathMutation.AddToRevisionState(nestedFace, itemState, out var emptyFacePath));
+Equal<string?>(null, emptyFacePath);
 nestedFace.FaceParameter.FacePath = "C:/faces/happy.png";
-Equal(itemState + "\u001fC:/faces/happy.png", FacePathMutation.AddToRevisionState(nestedFace, itemState));
-nestedFace.FaceParameter.FacePath = requestedFacePath;
-Equal(itemState + "\u001f" + requestedFacePath, FacePathMutation.AddToRevisionState(nestedFace, itemState));
+var immediatelyVerifiedPath = FacePathMutation.SetAndVerify(requestedFacePath,
+    () => nestedFace.FaceParameter.FacePath = requestedFacePath, () => nestedFace.FaceParameter.FacePath);
+Equal(requestedFacePath, immediatelyVerifiedPath);
+Equal(itemState + "\u001f" + requestedFacePath,
+    FacePathMutation.AddToRevisionState(nestedFace, itemState, out var retainedFacePath));
+Equal(immediatelyVerifiedPath, retainedFacePath);
+
+// Simulate a history callback replacing the nested parameter after the write.
+const string restoredFacePath = "C:/faces/happy.png";
+nestedFace.FaceParameter = new RevisionFaceParameters { FacePath = restoredFacePath };
+Equal(itemState + "\u001f" + restoredFacePath,
+    FacePathMutation.AddToRevisionState(nestedFace, itemState, out var finalFacePath));
+Equal(restoredFacePath, finalFacePath);
 
 var directFace = new DirectRevisionFaceItem();
 directFace.FaceParameter.FacePath = "C:/faces/ignored.png";
 directFace.FacePath = "C:/faces/happy.png";
-Equal(itemState + "\u001fC:/faces/happy.png", FacePathMutation.AddToRevisionState(directFace, itemState));
+Equal(itemState + "\u001fC:/faces/happy.png", FacePathMutation.AddToRevisionState(directFace, itemState, out _));
 directFace.FacePath = requestedFacePath;
-Equal(itemState + "\u001f" + requestedFacePath, FacePathMutation.AddToRevisionState(directFace, itemState));
+Equal(itemState + "\u001f" + requestedFacePath,
+    FacePathMutation.AddToRevisionState(directFace, itemState, out var directFacePath));
+Equal(requestedFacePath, directFacePath);
 var intermittentFace = new UnreadableRevisionFaceItem();
-Equal<string?>(null, FacePathMutation.AddToRevisionState(intermittentFace, itemState));
+Equal<string?>(null, FacePathMutation.AddToRevisionState(intermittentFace, itemState, out _));
 intermittentFace.StoredPath = requestedFacePath;
-Equal<string?>(null, FacePathMutation.AddToRevisionState(intermittentFace, itemState));
+Equal<string?>(null, FacePathMutation.AddToRevisionState(intermittentFace, itemState, out var unreadableFacePath));
+Equal<string?>(null, unreadableFacePath);
 intermittentFace.Readable = true;
-Equal(itemState + "\u001f" + requestedFacePath, FacePathMutation.AddToRevisionState(intermittentFace, itemState));
-Equal<string?>(null, FacePathMutation.AddToRevisionState(new MissingRevisionFaceItem(), itemState));
-Equal(itemState, FacePathMutation.AddToRevisionState(new Item(10), itemState));
+Equal(itemState + "\u001f" + requestedFacePath, FacePathMutation.AddToRevisionState(intermittentFace, itemState, out _));
+Equal<string?>(null, FacePathMutation.AddToRevisionState(new MissingRevisionFaceItem(), itemState, out _));
+Equal(itemState, FacePathMutation.AddToRevisionState(new Item(10), itemState, out _));
 
 Equal(7, TimelineInputValidation.GetInt(Body("{}"), "frame", 7));
 Equal(-1, TimelineInputValidation.GetInt(Body("{\"frame\":-1}"), "frame", 7));
@@ -327,7 +341,7 @@ sealed class RevisionFaceParameters
 
 sealed class NestedRevisionFaceItem
 {
-    public RevisionFaceParameters FaceParameter { get; } = new();
+    public RevisionFaceParameters FaceParameter { get; set; } = new();
 }
 
 sealed class DirectRevisionFaceItem

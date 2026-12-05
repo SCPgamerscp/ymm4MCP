@@ -69,7 +69,9 @@ namespace YMM4McpPlugin
             return (RuntimeItemIdentities.GetValue(item, _ => new RuntimeItemIdentity()).Value, false);
         }
 
-        private static string GetItemRevision(object item)
+        private static string GetItemRevision(object item) => GetItemRevision(item, out _);
+
+        private static string GetItemRevision(object item, out string? facePath)
         {
             string Snapshot(string name)
             {
@@ -84,7 +86,7 @@ namespace YMM4McpPlugin
                 ItemSnapshotFormatting.Format(RuntimeItemRevisions.GetValue(item, _ => new RuntimeItemRevision()).Generation)
             });
             // UI edits can change the expression without going through MarkItemChanged.
-            var observedState = FacePathMutation.AddToRevisionState(item, state);
+            var observedState = FacePathMutation.AddToRevisionState(item, state, out facePath);
             return observedState == null ? "" :
                 Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(observedState))).ToLowerInvariant();
         }
