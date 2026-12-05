@@ -1904,9 +1904,30 @@ async def _edit_plan_project_problem(expected: dict) -> dict | None:
             "message": "EditPlanのFPS・解像度とYMM4の現在の設定が一致しないか、確認できません"}
 
 
+_active_edit_plan_keys: set[str] = set()
+
+
 async def run_edit_plan(args: dict, dry_run: bool) -> dict:
-    """Validate an EditPlan, optionally replay an idempotent apply, otherwise add only missing items."""
+    """Keep the same key from starting concurrent writes in this MCP server."""
     plan = editplan.parse_plan(args)
+    key = plan.get("idempotency_key")
+    if dry_run or key is None:
+        return await _run_edit_plan(args, plan, dry_run)
+    # No await between checking and reserving the key. Hold it across the
+    # initial snapshot, native writes, verification and binding persistence.
+    if key in _active_edit_plan_keys:
+        return {"success": False, "error_code": "EDIT_PLAN_IN_PROGRESS", "idempotency_key": key,
+                "error": "同じキーのEditPlanを適用中です。先に開始した処理の結果を確認してください",
+                "added": 0, "rolled_back": False}
+    _active_edit_plan_keys.add(key)
+    try:
+        return await _run_edit_plan(args, plan, dry_run)
+    finally:
+        _active_edit_plan_keys.remove(key)
+
+
+async def _run_edit_plan(args: dict, plan: dict, dry_run: bool) -> dict:
+    """Replay an applied plan or add the items that are still missing."""
     expected_hash = args.get("expected_plan_hash")
     if expected_hash is not None:
         if not isinstance(expected_hash, str) or re.fullmatch(r"[0-9a-f]{64}", expected_hash) is None:

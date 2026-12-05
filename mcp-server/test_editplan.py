@@ -1,4 +1,5 @@
 """Declarative EditPlan validation, diff, idempotency, and MCP dispatch. No YMM4 required."""
+import asyncio
 import unittest
 from unittest.mock import AsyncMock, patch
 
@@ -256,6 +257,81 @@ class DiffAndReplayTests(unittest.TestCase):
 
 
 class EditPlanDispatchTests(unittest.IsolatedAsyncioTestCase):
+    async def test_concurrent_apply_and_reconcile_share_the_edit_key_until_binding_is_saved(self):
+        save_started = asyncio.Event()
+        finish_save = asyncio.Event()
+        native_items = []
+        saved_bindings = []
+        additions = []
+
+        async def get(path):
+            if path == "/characters":
+                return {"success": True, "characters": []}
+            if path == "/items":
+                return {"success": True, "items": list(native_items)}
+            if path == "/edits/state":
+                return {"success": True, "bindings": list(saved_bindings)}
+            raise AssertionError(path)
+
+        async def post(path, body, **options):
+            if path == "/items/text":
+                additions.append(body)
+                item = {"item_id": f"native:{len(additions)}", "revision": "r1", "type": "TextItem",
+                        **{field: body[field] for field in ("text", "frame", "layer", "length")}}
+                native_items.append(item)
+                return {"success": True, **item}
+            if path == "/edits/bindings":
+                if not save_started.is_set():
+                    save_started.set()
+                    await finish_save.wait()
+                saved_bindings[:] = [body]
+                return {"success": True}
+            raise AssertionError(path)
+
+        request = one_text_plan()
+        resume = {"action": "reconcile_edit", "plan": {**request["plan"], "idempotency_key": "edit-1"}}
+        with (patch.object(server, "ymm4_get", AsyncMock(side_effect=get)),
+              patch.object(server, "ymm4_post", AsyncMock(side_effect=post))):
+            first = asyncio.create_task(server.dispatch({"action": "apply_edit", **request}))
+            try:
+                await asyncio.wait_for(save_started.wait(), timeout=5)
+                concurrent = await server.dispatch(resume)
+                preview = await server.dispatch({"action": "plan_edit", **request})
+            finally:
+                finish_save.set()
+                applied = await first
+            replay = await server.dispatch(resume)
+
+        self.assertEqual(concurrent.get("error_code"), "EDIT_PLAN_IN_PROGRESS", concurrent)
+        self.assertTrue(preview["dry_run"])
+        self.assertTrue(applied["success"], applied)
+        self.assertTrue(replay["replayed"], replay)
+        self.assertEqual(len(additions), 1)
+
+    async def test_cancelled_edit_releases_the_key(self):
+        host_started = asyncio.Event()
+
+        async def get(_path):
+            host_started.set()
+            await asyncio.Future()
+
+        request = {"action": "apply_edit", **one_text_plan()}
+        with patch.object(server, "ymm4_get", AsyncMock(side_effect=get)):
+            pending = asyncio.create_task(server.dispatch(request))
+            try:
+                await asyncio.wait_for(host_started.wait(), timeout=5)
+            finally:
+                pending.cancel()
+                with self.assertRaises(asyncio.CancelledError):
+                    await pending
+
+        unavailable = {"success": False, "error_code": "ITEMS_UNAVAILABLE"}
+        with (patch.object(server, "ymm4_get", AsyncMock(side_effect=[{"characters": []}, unavailable])),
+              patch.object(server, "ymm4_post", new_callable=AsyncMock) as post):
+            result = await server.dispatch(request)
+        self.assertEqual(result["error_code"], "ITEMS_UNAVAILABLE")
+        post.assert_not_awaited()
+
     async def test_reconcile_dry_run_never_silently_applies(self):
         with patch.object(server, "ymm4_get", new_callable=AsyncMock) as get, \
              patch.object(server, "ymm4_post", new_callable=AsyncMock) as post:
