@@ -541,6 +541,28 @@ class EditPlanDispatchTests(unittest.IsolatedAsyncioTestCase):
             replay_post.assert_not_awaited()
         self.assertTrue(replayed["replayed"])
         self.assertEqual(replayed["added"], 0)
+        self.assertEqual(replayed["total_frames"], result["total_frames"])
+        self.assertEqual(
+            [(row["frame"], row["layer"], row["length"]) for row in replayed["ops"]],
+            [(row["frame"], row["layer"], row["length"]) for row in created_items],
+        )
+
+    async def test_replay_refuses_to_report_unverified_live_timing(self):
+        request = {"action": "reconcile_edit", **one_text_plan()}
+        item = {"item_id": "native:caption", "revision": "r1", "type": "TextItem",
+                "frame": 0, "layer": 1, "length": 10, "text": "hello"}
+        for invalid in ({"length": None}, {"frame": False}, {"layer": 1.0},
+                        {"frame": 2_147_483_647}):
+            with self.subTest(invalid=invalid), \
+                 patch.object(server, "ymm4_get", AsyncMock(side_effect=[
+                     {"characters": []}, {"items": [{**item, **invalid}]},
+                     {"bindings": [one_text_record()]}])), \
+                 patch.object(server, "ymm4_post", new_callable=AsyncMock) as post:
+                replay = await server.dispatch(request)
+                self.assertIs(replay["success"], False)
+                self.assertEqual(replay["error_code"], "EDIT_VERIFY_FAILED")
+                self.assertEqual(replay["item_id"], item["item_id"])
+                post.assert_not_awaited()
 
     async def test_invalid_plan_never_touches_http(self):
         with patch.object(server, "ymm4_get", new_callable=AsyncMock) as get, patch.object(

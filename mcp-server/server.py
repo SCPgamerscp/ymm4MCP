@@ -1992,7 +1992,7 @@ async def _run_edit_plan(
     if not dry_run:
         replay = editplan.replay_record(plan, items, record)
         if replay:
-            if check_project:
+            if replay["success"] and check_project:
                 problem = await _edit_plan_project_problem(plan["project"])
                 if problem is not None:
                     return {"success": False, "error_code": problem["code"], "details": problem,

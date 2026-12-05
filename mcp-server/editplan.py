@@ -489,23 +489,38 @@ def replay_record(plan, current_items, record):
         return None
     if binding_conflict(plan, current_items, record):
         return None
-    current_ids = {item.get("item_id") for item in current_items if isinstance(item, dict)}
+    current_by_id = {item.get("item_id"): item for item in current_items
+                     if isinstance(item, dict) and isinstance(item.get("item_id"), str)}
     mapped = bindings_map(record)
     desired = flatten_items(plan)
     if len(mapped) != len(desired):
         return None
     kept = []
+    total_frames = max(scene["start_frame"] for scene in plan["scenes"])
     for item in desired:
         bound = mapped.get(item["id"])
-        if bound is None or bound.get("item_id") not in current_ids:
+        if bound is None or bound["item_id"] not in current_by_id:
             return None
+        current = current_by_id[bound["item_id"]]
+        try:
+            frame = integer(current.get("frame"), "frame")
+            layer = integer(current.get("layer"), "layer")
+            length = integer(current.get("length"), "length", 1)
+            end = integer(frame + length + plan["gap"], "end frame including gap")
+        except ValueError as exc:
+            return {"success": False, "error_code": "EDIT_VERIFY_FAILED",
+                    "error": "適用済みアイテムの配置または実尺を確認できません",
+                    "failed_id": item["id"], "item_id": bound["item_id"],
+                    "details": str(exc), "added": 0, "rolled_back": False}
+        total_frames = max(total_frames, end)
         kept.append({**item, "op": "keep", "item_id": bound["item_id"],
+                     "frame": frame, "layer": layer, "length": length,
                      "revision": bound.get("revision"), "reason": "idempotent"})
     return {
         "success": True, "replayed": True, "dry_run": False, "added": 0, "kept": len(kept),
         "ops": kept, "warnings": [], "plan_hash": record.get("plan_hash"),
         "idempotency_key": record.get("idempotency_key") or plan.get("idempotency_key"),
-        "total_frames": plan["total_frames"], "item_count": plan["item_count"],
+        "total_frames": total_frames, "item_count": plan["item_count"],
         "rolled_back": False, "atomic_scenes": plan.get("atomic_scenes", True),
         "committed_scenes": [scene["id"] for scene in plan["scenes"]],
         "note": "Same idempotency_key and plan were already applied; nothing was added.",
