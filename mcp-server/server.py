@@ -2032,13 +2032,9 @@ async def run_edit_plan(args: dict, dry_run: bool) -> dict:
         for op in scene["ops"]:
             op_index += 1
             if op["op"] == "keep":
-                current = current_by_id.get(op.get("item_id"), {})
-                try:
-                    end = integer(current.get("frame", op["frame"]), "frame") + integer(
-                        current.get("length", op["length"]), "length", 1)
-                    cursor[scene_id] = max(cursor.get(scene_id, 0), end + gap)
-                except ValueError:
-                    pass
+                current = current_by_id[op["item_id"]]
+                next_frame = editplan.observed_next_frame(current, gap)
+                cursor[scene_id] = max(cursor[scene_id], next_frame)
                 row = {"id": op["id"], "op": "keep", "item_id": op.get("item_id"),
                        "revision": op.get("revision"), "scene_id": scene_id}
                 if "source" in op:

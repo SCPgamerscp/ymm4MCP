@@ -296,6 +296,8 @@ action="get_info", sub_action="edit_state"
 対応タイプ: `video` / `audio` / `bgm` / `se` / `image` / `text` / `subtitle` / `dialogue` / `voice` / `tachie` / `face`。
 追加予定のメディア素材は `plan_edit` 時に YMM4 側の `/api/media/info` で存在を確認します。存在しなければ `SOURCE_MISSING` で計画を不合格とし、`apply_edit` は編集前に停止します。YMM4 側で確認できない場合は `SOURCE_CHECK_UNAVAILABLE` を返し、適用は安全のため停止します。
 
+字幕・立ち絵などを再利用して編集を続ける場合も、YMM4が返す開始位置と実尺を使います。既存アイテムの開始位置や実尺を確認できない場合、後続の書き込みを停止します。
+
 尺を省略した動画・音声を再利用または追加するときは、YMM4が返す開始位置と実尺で後続の配置を計算します。実尺が不明な既存素材は `MEDIA_TIMING_UNVERIFIED` として報告します。追加した素材の実尺を確認できなければ `EDIT_ADD_PLACEMENT_UNVERIFIED` を返し、後続のアイテム追加やバインディング保存を中止します。
 映像・音声QAと修正回数制限はこのスライスの対象外です。
 

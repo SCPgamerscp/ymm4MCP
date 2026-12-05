@@ -656,6 +656,60 @@ class EditPlanDispatchTests(unittest.IsolatedAsyncioTestCase):
                         conflict = next(row for row in conflicts if row.get("reason") == "VOICE_TIMING_UNVERIFIED")
                         self.assertEqual(conflict["item_id"], original["item_id"])
 
+    async def test_unconfirmed_reused_text_timing_stops_later_edits(self):
+        request = one_text_plan()
+        items = request["plan"]["scenes"][0]["items"]
+        del items[0]["frame"]
+        del items[0]["length"]
+        items.append({"id": "next", "type": "text", "text": "next line", "layer": 1, "length": 10})
+        original = {"item_id": "native:caption", "type": "TextItem", "text": "hello",
+                    "layer": 1, "frame": 30, "revision": "r1"}
+        record = {"idempotency_key": request["idempotency_key"],
+                  "plan_hash": editplan.plan_hash(editplan.parse_plan(request)),
+                  "items": [{"id": "caption", "item_id": original["item_id"], "revision": "r1"}]}
+        for timing in ({}, {"length": False}, {"length": 0}, {"length": 2_147_483_647}):
+            current = {**original, **timing}
+            for bindings in ([], [record]):
+                for action in ("plan_edit", "apply_edit", "reconcile_edit"):
+                    with self.subTest(timing=timing, saved_binding=bool(bindings), action=action):
+                        get, post = self._patches([current], [], {"success": False}, bindings)
+                        with get, post as posted:
+                            result = await server.dispatch({"action": action, **request})
+                        posted.assert_not_awaited()
+                        if action == "plan_edit":
+                            self.assertFalse(result["passed"])
+                            warnings = result["warnings"]
+                        else:
+                            self.assertEqual(result["error_code"], "EDIT_STATE_CONFLICT")
+                            warnings = result["conflicts"]
+                        issue = next(row for row in warnings if row.get("reason") == "ITEM_TIMING_UNVERIFIED")
+                        self.assertEqual(issue["item_id"], original["item_id"])
+
+    async def test_valid_reused_text_timing_sets_the_next_item_frame(self):
+        request = one_text_plan()
+        request["plan"]["gap"] = 3
+        planned = request["plan"]["scenes"][0]["items"]
+        del planned[0]["frame"]
+        del planned[0]["length"]
+        planned.append({"id": "next", "type": "text", "text": "next line", "layer": 1, "length": 10})
+        current = [{"item_id": "native:caption", "type": "TextItem", "text": "hello",
+                    "layer": 1, "frame": 30, "length": 40, "revision": "r1"}]
+
+        async def post(path, body, **unused):
+            if path == "/edits/bindings":
+                return {"success": True}
+            self.assertEqual(path, "/items/text")
+            self.assertEqual(body["frame"], 73)
+            added = {**body, "item_id": "native:next", "revision": "r2", "type": "TextItem"}
+            current.append(added)
+            return {"success": True, **added}
+
+        get, writes = self._patches(current, [], post)
+        with get, writes:
+            result = await server.dispatch({"action": "apply_edit", **request})
+        self.assertTrue(result["success"], result)
+        self.assertEqual((result["kept"], result["added"]), (1, 1))
+
     async def test_ambiguous_media_prevents_new_writes_in_apply_and_reconcile(self):
         current = [video_item(), video_item("native:duplicate")]
         for action in ("apply_edit", "reconcile_edit"):

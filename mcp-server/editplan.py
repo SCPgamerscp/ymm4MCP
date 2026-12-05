@@ -704,10 +704,10 @@ def diff_plan(plan, current_items=None, bindings=None, character_names=None):
             continue
         ops.append({**item, "op": "add", "payload": add_payload(item), "reason": "missing"})
 
-    # Later sequential items use actual timing. Retained media also needs
-    # valid geometry for the post-apply check before binding persistence.
+    # Every reused item advances the scene cursor. Its host timing must
+    # be known before any later sequential placement or scene boundary check.
     for op in ops:
-        if op["op"] != "keep" or (op["kind"] != "voice" and "source" not in op):
+        if op["op"] != "keep":
             continue
         current = current_by_id[op["item_id"]]
         try:
@@ -715,10 +715,13 @@ def diff_plan(plan, current_items=None, bindings=None, character_names=None):
             if "source" in op:
                 integer(current.get("layer"), "actual layer")
         except ValueError:
+            reason = "ITEM_TIMING_UNVERIFIED"
+            if op["kind"] == "voice":
+                reason = "VOICE_TIMING_UNVERIFIED"
+            elif "source" in op:
+                reason = "MEDIA_TIMING_UNVERIFIED"
             warnings.append({"code": "CONTENT_STATE_CONFLICT", "severity": "error",
-                             "reason": ("VOICE_TIMING_UNVERIFIED" if op["kind"] == "voice"
-                                        else "MEDIA_TIMING_UNVERIFIED"),
-                             "id": op["id"],
+                             "reason": reason, "id": op["id"],
                              "item_id": op["item_id"],
                              "message": "再利用するアイテムの開始位置または実尺を確認できません"})
 
