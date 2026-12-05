@@ -4,7 +4,10 @@ $ErrorActionPreference = 'Stop'
 $temporaryRoot = if ($env:RUNNER_TEMP) { $env:RUNNER_TEMP } else { [IO.Path]::GetTempPath() }
 $archive = Join-Path $temporaryRoot 'YukkuriMovieMaker_v4_Lite.zip'
 $directory = Join-Path $temporaryRoot 'ymm4-lite'
-$source = 'https://files.manjubox.net/YukkuriMovieMaker_v4_Lite.zip'
+# YMM4 4.58 moved to .NET 11. Keep the build references aligned with the
+# plugin's net10.0 target until the plugin moves to .NET 11.
+# Use the fixed asset directly so a GitHub REST API quota cannot block builds.
+$source = 'https://github.com/manju-summoner/YukkuriMovieMaker4/releases/download/v4.57.0.1/YukkuriMovieMaker_v4.57.0.1_Lite.zip'
 $maxAttempts = 3
 
 # Begin each invocation with a fresh archive. A failed HTTP transfer may leave
