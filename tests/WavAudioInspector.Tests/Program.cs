@@ -218,6 +218,47 @@ try
             layoutQa.Issues.Any(i => i.Code == "CHANNEL_PHASE_INVERSION") == (mask != 0xC),
             "front-center and LFE must not be reported as an imbalanced or inverted stereo pair");
     }
+    const int dropoutRate = 8000;
+    const double dropoutSeconds = 0.75;
+    var alternatingStereo = new short[dropoutRate * 2 * 2];
+    for (int frame = 0; frame < alternatingStereo.Length / 2; frame++)
+    {
+        short tone = (frame % 4) switch { 0 => 8000, 3 => -8000, _ => 0 };
+        alternatingStereo[frame * 2] = frame < dropoutRate ? (short)0 : tone;
+        alternatingStereo[frame * 2 + 1] = frame < dropoutRate ? tone : (short)0;
+    }
+    File.WriteAllBytes(path, Wave(alternatingStereo, rate: dropoutRate));
+    var dropoutQa = WavAudioInspector.Inspect(path, dropoutSeconds);
+    Check(dropoutQa.Passed && dropoutQa.ChannelLevels[0].Rms == dropoutQa.ChannelLevels[1].Rms &&
+        !dropoutQa.Issues.Any(i => i.Code == "CHANNEL_IMBALANCE"),
+        "alternating channel dropouts must not be mistaken for overall RMS imbalance");
+    var dropouts = dropoutQa.Issues.Where(i => i.Code == "CHANNEL_SILENCE").ToArray();
+    Check(dropouts.Length == 2 && dropouts[0].Severity == "warning" &&
+        dropouts[0].StartSeconds == 0 && dropouts[0].EndSeconds == 1 &&
+        dropouts[1].StartSeconds == 1 && dropouts[1].EndSeconds == 2 &&
+        dropouts[0].Message.Contains("チャンネル 1", StringComparison.Ordinal) &&
+        dropouts[1].Message.Contains("チャンネル 2", StringComparison.Ordinal),
+        "both one-sided gaps must be reported, including the trailing gap");
+    Check(!WavAudioInspector.Inspect(path, Math.BitIncrement(1.0)).Issues.Any(i => i.Code == "CHANNEL_SILENCE"),
+        "a one-sided gap below the configured minimum must not be reported");
+    Check(WavAudioInspector.Inspect(path, 1.0).Issues.Count(i => i.Code == "CHANNEL_SILENCE") == 2,
+        "a one-sided gap at the exact threshold must be reported");
+
+    var bothSilent = (short[])alternatingStereo.Clone();
+    Array.Clear(bothSilent, 0, dropoutRate * 2);
+    for (int frame = dropoutRate; frame < bothSilent.Length / 2; frame++)
+        bothSilent[frame * 2 + 1] = bothSilent[frame * 2];
+    File.WriteAllBytes(path, Wave(bothSilent, rate: dropoutRate));
+    var bothSilentQa = WavAudioInspector.Inspect(path, dropoutSeconds);
+    Check(bothSilentQa.Issues.Any(i => i.Code == "LONG_SILENCE") &&
+        !bothSilentQa.Issues.Any(i => i.Code == "CHANNEL_SILENCE"),
+        "silence on both channels must only produce the normal silence diagnostic");
+
+    File.WriteAllBytes(path, FloatWave(alternatingStereo.Select(sample => sample / 32768f).ToArray(),
+        extensible: true, rate: dropoutRate, speakerMask: 0xC));
+    Check(!WavAudioInspector.Inspect(path, dropoutSeconds).Issues.Any(i => i.Code == "CHANNEL_SILENCE"),
+        "front-center/LFE routing must not be treated as a left/right dropout");
+
     Array.Fill(inverted, (short)12000);
     File.WriteAllBytes(path, Wave(inverted));
     Check(WavAudioInspector.Inspect(path).Issues.Any(i => i.Code == "DC_OFFSET"),

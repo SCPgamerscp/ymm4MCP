@@ -18,6 +18,7 @@ namespace YMM4McpPlugin
     {
         private const double MinContinuousClipSeconds = 0.005;
         private const double NearFullScale = 32760.0 / 32768;
+        private const double SilenceAmplitude = 104.0 / 32768; // about -50 dBFS
         private const uint FrontLeftAndRight = 0x3;
 
         public static AudioQaReport Inspect(string path, double minSilenceSeconds = 2)
@@ -131,7 +132,38 @@ namespace YMM4McpPlugin
                 long[] clipRuns = new long[channels];
                 long[] clippedSamples = new long[channels];
                 double crossSamples = 0;
+                long[] channelSilentStarts = { -1, -1 };
+                double[] oppositeChannelEnergy = new double[2];
+                var longestChannelSilence = new (long Start, long End)[2];
                 long silentStart = -1;
+
+                void FinishChannelSilence(int channel, long endFrame)
+                {
+                    long startFrame = channelSilentStarts[channel];
+                    if (startFrame < 0) return;
+                    long length = endFrame - startFrame;
+                    var longest = longestChannelSilence[channel];
+                    // Average energy across the run so normal zero crossings on
+                    // the other channel do not split a sustained dropout.
+                    if (length > longest.End - longest.Start &&
+                        (double)length / rate >= minSilenceSeconds &&
+                        oppositeChannelEnergy[channel] / length > SilenceAmplitude * SilenceAmplitude)
+                        longestChannelSilence[channel] = (startFrame, endFrame);
+                    channelSilentStarts[channel] = -1;
+                    oppositeChannelEnergy[channel] = 0;
+                }
+
+                void ObserveChannelSilence(int channel, long frame, double sample, double oppositeSample)
+                {
+                    if (Math.Abs(sample) <= SilenceAmplitude)
+                    {
+                        if (channelSilentStarts[channel] < 0) channelSilentStarts[channel] = frame;
+                        oppositeChannelEnergy[channel] += oppositeSample * oppositeSample;
+                    }
+                    else
+                        FinishChannelSilence(channel, frame);
+                }
+
                 long longestClipLength = 0, longestClipEnd = 0;
                 long firstOverRangeFrame = -1;
                 double peak = 0;
@@ -187,11 +219,16 @@ namespace YMM4McpPlugin
                             }
                             else
                                 clipRuns[ch] = 0;
-                            if (amplitude > 104.0 / 32768) silent = false; // about -50 dBFS
+                            if (amplitude > SilenceAmplitude) silent = false;
                             sumSquares[ch] += normalized * normalized;
                             sumSamples[ch] += normalized;
                             if (ch == 0) firstChannel = normalized;
-                            else if (hasStereoPair) crossSamples += firstChannel * normalized;
+                            else if (hasStereoPair)
+                            {
+                                crossSamples += firstChannel * normalized;
+                                ObserveChannelSilence(0, frame, firstChannel, normalized);
+                                ObserveChannelSilence(1, frame, normalized, firstChannel);
+                            }
                         }
                         if (silent && silentStart < 0) silentStart = frame;
                         if (!silent && silentStart >= 0)
@@ -205,7 +242,7 @@ namespace YMM4McpPlugin
                 if (silentStart >= 0) AddSilence(issues, silentStart, frames, minSilenceSeconds, rate);
                 // A completely silent short clip must not pass merely because it
                 // is shorter than the configured minimum silence interval.
-                if (peak <= 104.0 / 32768 && !issues.Any(i => i.Code == "LONG_SILENCE"))
+                if (peak <= SilenceAmplitude && !issues.Any(i => i.Code == "LONG_SILENCE"))
                     issues.Add(new("AUDIO_SILENT", "error", 0, (double)frames / rate,
                         "音声全体が無音または極めて小さい音量です"));
                 if (longestClipLength >= minClipFrames)
@@ -238,6 +275,15 @@ namespace YMM4McpPlugin
                     issues.Add(new("CHANNEL_IMBALANCE", "warning", null, null, "左右チャンネルの RMS に大きな差があります"));
                 if (hasStereoPair)
                 {
+                    for (int channel = 0; channel < 2; channel++)
+                    {
+                        FinishChannelSilence(channel, frames);
+                        var gap = longestChannelSilence[channel];
+                        if (gap.End > gap.Start)
+                            issues.Add(new("CHANNEL_SILENCE", "warning",
+                                (double)gap.Start / rate, (double)gap.End / rate,
+                                $"チャンネル {channel + 1} は無音に近く、反対側には音声があります"));
+                    }
                     double varianceLeft = sumSquares[0] / frames - means[0] * means[0];
                     double varianceRight = sumSquares[1] / frames - means[1] * means[1];
                     if (varianceLeft > 0.0001 && varianceRight > 0.0001 &&
