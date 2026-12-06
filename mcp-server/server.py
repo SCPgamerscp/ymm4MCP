@@ -2092,6 +2092,7 @@ async def run_edit_plan(args: dict, dry_run: bool) -> dict:
     committed = []
     scene_reports = []
     added = 0
+    explicit_ends = editplan.explicit_scene_ends(plan)
     op_index = -1
     previous_scene_id = None
     planned_starts = {scene["id"]: scene["start_frame"] for scene in plan["scenes"]}
@@ -2198,6 +2199,20 @@ async def run_edit_plan(args: dict, dry_run: bool) -> dict:
                         scene_details=scene_details, scene_bindings=scene_bindings)
                 cursor[scene_id] = payload.get("frame", 0) + op.get("length", 1) + gap
         bindings.extend(scene_bindings)
+        if scene_id in explicit_ends:
+            for index, detail in enumerate(scene_details):
+                item = detail["result"] if detail["op"] == "add" else current_by_id[detail["item_id"]]
+                overrun = editplan.scene_duration_overrun(item, explicit_ends[scene_id], gap)
+                if overrun is not None:
+                    return await _partial_edit_result(
+                        plan, error_code="SCENE_DURATION_EXCEEDED",
+                        error="アイテムの実尺が指定されたシーン尺を超えたため適用を停止しました",
+                        failed_id=detail["id"], failed_index=op_index - len(scene_details) + index + 1,
+                        failed_scene=scene_id, added=added, details=details,
+                        bindings=bindings[:len(bindings) - len(scene_bindings)],
+                        committed=committed, scenes=scene_reports, scene_added_ids=scene_added_ids,
+                        atomic=atomic, timeline_id=timeline_id, initial_items=current_by_id,
+                        scene_details=scene_details, scene_bindings=scene_bindings, extra=overrun)
         details.extend(scene_details)
         committed.append(scene_id)
         scene_reports.append({

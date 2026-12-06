@@ -906,6 +906,80 @@ class EditPlanDispatchTests(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual(result["binding_error"]["error_code"], verification["error_code"])
                     self.assertEqual(result["rollback"]["verification"], verification)
 
+    async def test_explicit_final_scene_rolls_back_an_overlong_native_voice(self):
+        plan = {"plan": {"scenes": [
+            {"id": "intro", "items": [
+                {"id": "title", "type": "text", "text": "Title", "length": 10, "layer": 1},
+            ]},
+            {"id": "end", "duration_policy": "explicit", "duration": 45, "items": [
+                {"id": "line", "type": "voice", "text": "hi", "character": "A", "layer": 2},
+            ]},
+        ]}}
+        title = {"item_id": "native:title", "revision": "r1", "frame": 0, "length": 10,
+                 "layer": 1, "type": "TextItem", "text": "Title"}
+        voice = {"item_id": "native:line", "revision": "r2", "frame": 10, "length": 70,
+                 "layer": 2, "type": "VoiceItem", "text": "hi", "character": "A"}
+        current = []
+
+        async def post(path, body, **unused):
+            if path == "/items/rollback":
+                self.assertEqual(body, {"item_ids": ["native:line"],
+                                        "expected_timeline_id": ROLLBACK_TIMELINE_ID,
+                                        "expected_revisions": {"native:line": "r2"}})
+                current.remove(voice)
+                return {"success": True, "removed": 1, "item_ids": ["native:line"]}
+            item = {"/items/text": title, "/items/voice": voice}[path]
+            current.append(item)
+            return {"success": True, **item}
+
+        get, post_mock = self._patches(current, [{"name": "A"}], post)
+        with get, post_mock as posted:
+            result = await server.dispatch({"action": "apply_edit", **plan})
+        self.assertEqual(result.get("error_code"), "SCENE_DURATION_EXCEEDED", result)
+        self.assertEqual(result["failed_id"], "line")
+        self.assertEqual((result["scene_end_frame"], result["actual_end_frame"]), (55, 80))
+        self.assertEqual(result["committed_scenes"], ["intro"])
+        self.assertEqual(result["added"], 1)
+        self.assertTrue(result["rolled_back"])
+        self.assertEqual(current, [title])
+        self.assertEqual([call.args[0] for call in posted.await_args_list],
+                         ["/items/text", "/items/voice", "/items/rollback"])
+
+    async def test_explicit_scene_checks_reused_and_bound_voice_duration(self):
+        args = {"plan": {"gap": 3, "scenes": [
+            {"id": "end", "duration_policy": "explicit", "duration": 45, "items": [
+                {"id": "line", "type": "voice", "text": "hi", "character": "A", "layer": 2},
+            ]},
+        ]}, "idempotency_key": "reviewed-final-scene"}
+        voice = {"item_id": "native:line", "revision": "r2", "frame": 0, "length": 43,
+                 "layer": 2, "type": "VoiceItem", "text": "hi", "character": "A"}
+        record = {"idempotency_key": args["idempotency_key"],
+                  "plan_hash": editplan.plan_hash(editplan.parse_plan(args)),
+                  "items": [{"id": "line", "item_id": "native:line", "revision": "r2"}]}
+        for action, bindings, length in (
+            ("plan_edit", [], 43), ("apply_edit", [], 43), ("reconcile_edit", [record], 43),
+            ("reconcile_edit", [record], 42),
+        ):
+            reads = [
+                {"characters": [{"name": "A"}]},
+                {"items": [{**voice, "length": length}], "count": 1, "timeline_id": ROLLBACK_TIMELINE_ID},
+                {"bindings": bindings},
+            ]
+            with (self.subTest(action=action, bound=bool(bindings), length=length),
+                  patch.object(server, "ymm4_get", AsyncMock(side_effect=reads)),
+                  patch.object(server, "ymm4_post", new_callable=AsyncMock) as posted):
+                result = await server.dispatch({"action": action, **args})
+                posted.assert_not_awaited()
+            if length == 42:
+                self.assertTrue(result["replayed"])
+            elif action == "plan_edit":
+                self.assertFalse(result["passed"], result)
+                self.assertEqual(result["warnings"][0]["reason"], "SCENE_DURATION_EXCEEDED")
+                self.assertEqual(result["warnings"][0]["actual_end_frame"], 46)
+            else:
+                self.assertEqual(result.get("error_code"), "EDIT_STATE_CONFLICT", result)
+                self.assertEqual(result["conflicts"][0]["reason"], "SCENE_DURATION_EXCEEDED")
+
     async def test_checkpoint_and_rollback_dispatch(self):
         with patch.object(server, "ymm4_post", AsyncMock(return_value={"success": True, "checkpoint_id": "cp_" + "a" * 32})) as post:
             await server.dispatch({"action": "control", "sub_action": "checkpoint", "reason": "before apply", "backup": True})
