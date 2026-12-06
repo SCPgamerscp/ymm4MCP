@@ -586,6 +586,38 @@ class LiveProbeProtocolTests(unittest.TestCase):
         self.assertEqual(fake.frames["Zoom"], [{"at": 0, "value": 1.0}])
         self.assertEqual(fake.frames["Opacity"][0]["value"], 101.0)
 
+    def test_property_change_with_same_revision_stops_insertion(self):
+        for prop, expected_posts in (("Zoom", []), ("X", ["set", "set", "remove"])):
+            with self.subTest(prop=prop):
+                fake = FakeYmm4()
+                manual_key = {"at": 24, "value": 123.0}
+
+                def edit_before_property_read(request):
+                    if (request.method == "GET" and request.url.params.get("prop") == prop
+                            and fake.property_get_count.get(prop) == 1):
+                        fake.frames[prop].append(manual_key.copy())
+                    return fake(request)
+
+                with self.assertRaisesRegex(ProbeError, "changed before write"):
+                    probe(edit_before_property_read)
+                self.assertEqual([p["action"] for p in fake.posts], expected_posts)
+                self.assertEqual(fake.frames[prop][-1], manual_key)
+
+    def test_replaced_probe_key_with_same_revision_stops_cleanup(self):
+        fake = FakeYmm4()
+        manual_key = {"at": 24, "value": 123.0}
+
+        def edit_before_cleanup(request):
+            if (request.method == "GET" and request.url.params.get("prop") == "Zoom"
+                    and fake.property_get_count.get("Zoom") == 4):
+                fake.frames["Zoom"][-1] = manual_key.copy()
+            return fake(request)
+
+        with self.assertRaisesRegex(ProbeError, "CLEANUP FAILED:.*changed before cleanup"):
+            probe(edit_before_cleanup)
+        self.assertEqual([p["action"] for p in fake.posts], ["set", "set"])
+        self.assertEqual(fake.frames["Zoom"][-1], manual_key)
+
     def test_revision_conflict_does_not_remove_another_editors_frame(self):
         fake = FakeYmm4()
         fake.force_revision_conflict = True

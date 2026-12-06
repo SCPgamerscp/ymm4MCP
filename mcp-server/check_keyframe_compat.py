@@ -321,6 +321,7 @@ def run_probe(client: httpx.Client, base: str, headers: dict[str, str],
     for prop, value in values.items():
         touched = False
         cleanup_revision: str | None = None
+        observed_probe_frames: list[dict] | None = None
         failure: Exception | None = None
         cleanup_error: Exception | None = None
         try:
@@ -331,8 +332,8 @@ def run_probe(client: httpx.Client, base: str, headers: dict[str, str],
             current, current_revision = read_inventory()
             if current != baseline:
                 raise ProbeError(f"{prop}: animation inventory changed; refusing edit")
-            _, revision = read_frames(prop)
-            if revision != current_revision:
+            frames, revision = read_frames(prop)
+            if revision != current_revision or frames != current[prop]:
                 raise ProbeError(f"{prop}: item changed before write; refusing edit")
             verify_active_item(prop, revision)
             # Record BEFORE the POST: a failed request might have mutated YMM4.
@@ -355,6 +356,7 @@ def run_probe(client: httpx.Client, base: str, headers: dict[str, str],
             if cleanup_revision is not None and readback_revision != cleanup_revision:
                 raise ProbeError(f"{prop}: item changed after write; refusing cleanup")
             cleanup_revision = readback_revision
+            observed_probe_frames = frames
             matches = [f for f in frames if f["at"] == at]
             if len(matches) != 1:
                 raise ProbeError(f"{prop}: inserted frame not uniquely visible")
@@ -381,9 +383,11 @@ def run_probe(client: httpx.Client, base: str, headers: dict[str, str],
                 # mutated, the cleanup guard below will refuse a stale write.
                 raise ProbeError(f"{prop}: re-edit succeeded without revision")
             cleanup_revision = new_revision
+            observed_probe_frames = None
             frames, readback_revision = read_frames(prop)
             if readback_revision != cleanup_revision:
                 raise ProbeError(f"{prop}: item changed after re-edit; refusing cleanup")
+            observed_probe_frames = frames
             matches = [f for f in frames if f["at"] == at]
             if len(matches) != 1:
                 raise ProbeError(f"{prop}: re-edit created a missing or duplicate frame")
@@ -415,6 +419,8 @@ def run_probe(client: httpx.Client, base: str, headers: dict[str, str],
                         if cleanup_revision is not None and revision != cleanup_revision:
                             raise ProbeError(
                                 f"{prop}: item changed after readback; refusing cleanup")
+                        if observed_probe_frames is not None and frames != observed_probe_frames:
+                            raise ProbeError(f"{prop}: keyframes changed before cleanup")
                         current, inventory_revision = read_inventory()
                         if inventory_revision != revision or current.get(prop) != frames:
                             raise ProbeError(f"{prop}: item changed after readback; refusing cleanup")
