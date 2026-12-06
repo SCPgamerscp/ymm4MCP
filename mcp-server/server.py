@@ -27,6 +27,7 @@ import os
 import ntpath
 import re
 import sys
+from datetime import datetime
 from typing import Any
 from urllib.parse import quote
 import httpx
@@ -549,8 +550,62 @@ async def run_visual_qa(args: dict) -> dict:
     return result
 
 
+def _template_receipt_outcome(receipt: object) -> bool | None:
+    if (not isinstance(receipt, dict) or type(receipt.get("success")) is not bool or
+            receipt.get("outcome_unknown", False) is not False):
+        return None
+    if receipt["success"] and ("error" in receipt or "error_code" in receipt):
+        return None
+    return receipt["success"]
+
+
+def _template_write_outcome(receipt: object, action: str, path: str) -> bool | None:
+    outcome = _template_receipt_outcome(receipt)
+    if outcome is not True:
+        return outcome
+    reported = receipt.get("path")
+    if (receipt.get("action") != action or not is_absolute_media_path(reported)
+            or not _same_project_path(path, reported)):
+        return None
+    return True
+
+
+def _template_media_matches(receipt: object, path: str, exists: bool) -> bool:
+    if (not isinstance(receipt, dict) or _template_receipt_outcome(receipt) is not True or
+            receipt.get("exists") is not exists):
+        return False
+    reported = receipt.get("path")
+    return isinstance(reported, str) and is_absolute_media_path(reported) and _same_project_path(path, reported)
+
+
+def _template_project_is_saved(state: object, path: str | None = None) -> bool:
+    return (isinstance(state, dict) and _template_receipt_outcome(state) is True and
+            state.get("isSaved") is True and
+            (path is None or isinstance(state.get("projectPath"), str) and
+             _same_project_path(path, state["projectPath"])))
+
+
+async def _verify_template_destination_project(destination: str, video_settings: dict) -> dict | None:
+    try:
+        verified = await ymm4_get("/project")
+    except Exception as exc:
+        return {"success": False, "error_code": "TEMPLATE_VERIFY_OUTCOME_UNKNOWN",
+                "outcome_unknown": True, "error": str(exc), "destination_path": destination}
+    if not _template_project_is_saved(verified, destination):
+        return {"success": False, "error_code": "TEMPLATE_VERIFY_FAILED", "outcome_unknown": True,
+                "details": verified, "destination_path": destination}
+    mismatches = [field for field, expected in video_settings.items()
+                  if type(verified.get(field)) is not int or verified[field] != expected]
+    if mismatches:
+        return {"success": False, "error_code": "TEMPLATE_VERIFY_FAILED", "outcome_unknown": True,
+                "check": "video_settings", "mismatched_fields": mismatches,
+                "expected_video_settings": video_settings, "details": verified,
+                "destination_path": destination}
+    return None
+
+
 def _same_project_path(a: str, b: str) -> bool:
-    if len(a) >= 2 and a[1] == ":" or a.startswith("\\\\"):
+    if ntpath.splitdrive(a)[0]:
         return ntpath.normcase(ntpath.normpath(a)) == ntpath.normcase(ntpath.normpath(b))
     return os.path.normpath(a) == os.path.normpath(b)
 
@@ -564,25 +619,65 @@ async def create_from_template(args: dict) -> dict:
     if not isinstance(dry_run, bool):
         raise ValueError("dry_run must be boolean")
     source = await ymm4_get(f"/media/info?path={quote(template, safe='')}")
-    target = await ymm4_get(f"/media/info?path={quote(destination, safe='')}")
-    if source.get("success") is not True or source.get("exists") is not True:
+    destination_info_path = f"/media/info?path={quote(destination, safe='')}"
+    target = await ymm4_get(f"{destination_info_path}&check_save_destination=true")
+    if not _template_media_matches(source, template, True):
         return {"success": False, "error_code": "TEMPLATE_NOT_FOUND", "details": source}
-    if target.get("success") is not True or target.get("exists") is not False:
+    size, modified = source.get("bytes"), source.get("last_write_utc")
+    try:
+        if (type(size) is not int or not 0 < size < 1 << 63 or
+                not isinstance(modified, str) or re.fullmatch(
+                    r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}\.[0-9]{7}Z", modified) is None):
+            raise ValueError("template file metadata is incomplete")
+        # Validate the date while retaining the original 100 ns precision for the host.
+        datetime.fromisoformat(modified[:26])
+    except ValueError:
+        return {"success": False, "error_code": "TEMPLATE_SOURCE_FILE_UNVERIFIED", "details": source}
+    if (not _template_media_matches(target, destination, False) or
+            target.get("save_destination_available") is not True):
         return {"success": False, "error_code": "TEMPLATE_DESTINATION_UNAVAILABLE", "details": target}
     current = await ymm4_get("/project")
-    if current.get("success") is not True or current.get("isSaved") is not True:
+    if not _template_project_is_saved(current):
         return {"success": False, "error_code": "CURRENT_PROJECT_NOT_SAVED", "details": current}
+    current_path = current.get("projectPath")
+    if ("projectPath" not in current or
+            (current_path is not None and
+             (not isinstance(current_path, str) or
+              (current_path.strip() and not is_absolute_media_path(current_path))))):
+        return {"success": False, "error_code": "TEMPLATE_CURRENT_PROJECT_UNAVAILABLE", "details": current}
+    current_path = (current_path.strip() or None) if isinstance(current_path, str) else None
     if dry_run:
         return {"success": True, "dry_run": True, "template_path": template,
-                "destination_path": destination, "current_project_path": current.get("projectPath"),
+                "destination_path": destination, "current_project_path": current_path,
                 "steps": ["open_template", "save_as_new_path", "verify_project_path"]}
+    capabilities = await ymm4_get("/capabilities")
+    features = capabilities.get("features") if isinstance(capabilities, dict) else None
+    if (not isinstance(features, dict) or _template_receipt_outcome(capabilities) is not True or
+            features.get("guarded_template_save") is not True):
+        return {"success": False, "error_code": "TEMPLATE_GUARDED_SAVE_UNAVAILABLE"}
+    if features.get("guarded_template_open") is not True:
+        return {"success": False, "error_code": "TEMPLATE_GUARDED_OPEN_UNAVAILABLE"}
+    if features.get("guarded_template_file_state") is not True:
+        return {"success": False, "error_code": "TEMPLATE_SOURCE_FILE_GUARD_UNAVAILABLE"}
+    if features.get("guarded_template_save_file_state") is not True:
+        return {"success": False, "error_code": "TEMPLATE_SOURCE_FILE_SAVE_GUARD_UNAVAILABLE"}
+    expected_template_file = {"bytes": size, "last_write_utc": modified}
     try:
-        opened = await ymm4_post("/project/open", {"path": template})
+        opened = await ymm4_post("/project/open-template", {
+            "path": template, "expected_current_project_path": current_path,
+            "expected_template_file": expected_template_file})
     except Exception as exc:
         return {"success": False, "error_code": "TEMPLATE_OPEN_OUTCOME_UNKNOWN",
                 "outcome_unknown": True, "error": str(exc)}
-    if opened.get("success") is not True:
-        return {"success": False, "error_code": "TEMPLATE_OPEN_FAILED", "details": opened}
+    open_outcome = _template_write_outcome(opened, "open", template)
+    if open_outcome is None:
+        return {"success": False, "error_code": "TEMPLATE_OPEN_OUTCOME_UNKNOWN",
+                "outcome_unknown": True, "details": opened}
+    if open_outcome is False:
+        code = opened.get("error_code")
+        if code not in ("TEMPLATE_CURRENT_PROJECT_CHANGED", "TEMPLATE_SOURCE_FILE_CHANGED"):
+            code = "TEMPLATE_OPEN_FAILED"
+        return {"success": False, "error_code": code, "details": opened}
     opened_state = None
     for attempt in range(20):
         try:
@@ -590,35 +685,75 @@ async def create_from_template(args: dict) -> dict:
         except Exception as exc:
             return {"success": False, "error_code": "TEMPLATE_OPEN_NOT_VERIFIED",
                     "outcome_unknown": True, "error": str(exc), "opened_template_path": template}
-        if opened_state.get("success") is True and \
-                isinstance(opened_state.get("projectPath"), str) and \
-                _same_project_path(opened_state["projectPath"], template) and \
-                opened_state.get("isSaved") is True:
+        if _template_project_is_saved(opened_state, template):
             break
         if attempt < 19:
             await asyncio.sleep(0.15)
     else:
         return {"success": False, "error_code": "TEMPLATE_OPEN_NOT_VERIFIED",
                 "outcome_unknown": True, "details": opened_state, "opened_template_path": template}
+    video_settings = {}
+    for field, maximum in (("fps", 240), ("width", 16384), ("height", 16384)):
+        value = opened_state.get(field)
+        if value is None:
+            continue
+        if type(value) is not int or not 1 <= value <= maximum:
+            return {"success": False, "error_code": "TEMPLATE_SOURCE_SETTINGS_UNVERIFIED",
+                    "field": field, "details": opened_state, "opened_template_path": template}
+        video_settings[field] = value
+    save_request = {"path": destination, "expected_template_path": template,
+                    "expected_template_file": expected_template_file}
+    if video_settings:
+        if features.get("guarded_template_video_settings") is not True:
+            return {"success": False, "error_code": "TEMPLATE_SOURCE_SETTINGS_GUARD_UNAVAILABLE",
+                    "opened_template_path": template}
+        save_request["expected_template_video_settings"] = video_settings
     try:
-        saved = await ymm4_post("/project/save-as", {"path": destination, "overwrite": False})
+        saved = await ymm4_post("/project/save-template-as", save_request)
     except Exception as exc:
         return {"success": False, "error_code": "TEMPLATE_SAVE_OUTCOME_UNKNOWN",
                 "outcome_unknown": True, "error": str(exc), "opened_template_path": template}
-    if saved.get("success") is not True:
+    save_outcome = _template_write_outcome(saved, "save-as", destination)
+    if save_outcome is None:
+        return {"success": False, "error_code": "TEMPLATE_SAVE_OUTCOME_UNKNOWN",
+                "outcome_unknown": True, "details": saved, "opened_template_path": template}
+    if save_outcome is False:
+        if saved.get("error_code") in ("TEMPLATE_SOURCE_CHANGED", "TEMPLATE_SOURCE_SETTINGS_CHANGED",
+                                       "TEMPLATE_SOURCE_FILE_CHANGED"):
+            return {"success": False, "error_code": saved["error_code"], "details": saved,
+                    "template_path": template, "destination_path": destination}
         return {"success": False, "error_code": "TEMPLATE_SAVE_FAILED", "details": saved,
                 "opened_template_path": template}
-    try:
-        verified = await ymm4_get("/project")
-    except Exception as exc:
-        return {"success": False, "error_code": "TEMPLATE_VERIFY_OUTCOME_UNKNOWN",
-                "outcome_unknown": True, "error": str(exc), "destination_path": destination}
-    if verified.get("success") is not True or not isinstance(verified.get("projectPath"), str) or \
-            not _same_project_path(verified["projectPath"], destination) or verified.get("isSaved") is not True:
-        return {"success": False, "error_code": "TEMPLATE_VERIFY_FAILED", "outcome_unknown": True,
-                "details": verified, "destination_path": destination}
+    # Recheck both observations: the project can switch during the file query,
+    # and the file can disappear or change during the project query.
+    prior_file_state = None
+    for _ in range(2):
+        failed = await _verify_template_destination_project(destination, video_settings)
+        if failed is not None:
+            return failed
+        try:
+            written = await ymm4_get(destination_info_path)
+        except (httpx.HTTPError, ValueError) as exc:
+            return {"success": False, "error_code": "TEMPLATE_VERIFY_OUTCOME_UNKNOWN",
+                    "outcome_unknown": True, "check": "destination_file",
+                    "error": str(exc), "destination_path": destination}
+        if (not _template_media_matches(written, destination, True) or
+                type(written.get("bytes")) is not int or written["bytes"] <= 0 or
+                ("last_write_utc" in written and
+                 (not isinstance(written["last_write_utc"], str) or not written["last_write_utc"].strip()))):
+            return {"success": False, "error_code": "TEMPLATE_VERIFY_FAILED", "outcome_unknown": True,
+                    "check": "destination_file", "details": written, "destination_path": destination}
+        file_state = (written["bytes"], written.get("last_write_utc"))
+        if prior_file_state is not None and file_state != prior_file_state:
+            return {"success": False, "error_code": "TEMPLATE_VERIFY_FAILED", "outcome_unknown": True,
+                    "check": "destination_file", "details": written, "destination_path": destination}
+        prior_file_state = file_state
+    failed = await _verify_template_destination_project(destination, video_settings)
+    if failed is not None:
+        return failed
     return {"success": True, "dry_run": False, "template_path": template,
-            "destination_path": destination, "verified": True}
+            "destination_path": destination, "verified": True,
+            "verified_video_settings": video_settings}
 
 
 async def run_bgm_ducking(args: dict) -> dict:

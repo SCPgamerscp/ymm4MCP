@@ -164,26 +164,47 @@ namespace YMM4McpPlugin
                 result: new { output_path = outputPath, invoked = started.method });
         }
 
-        private async Task<object> OpenProject(HttpListenerRequest req)
+        private async Task<object> OpenProject(HttpListenerRequest req, bool templateOpen = false)
         {
             var body = await ReadBody(req);
             string path = RequireAbsolutePath(body, "path");
-            bool force = GetBool(body, "force", false);
+            bool force = !templateOpen && GetBool(body, "force", false);
+            string? expectedCurrent = null;
+            TemplateFileState? expectedFile = null;
+            if (templateOpen)
+            {
+                if (!body.TryGetValue("expected_current_project_path", out var expected) ||
+                    (expected.ValueKind != JsonValueKind.Null && expected.ValueKind != JsonValueKind.String))
+                    throw new ArgumentException("expected_current_project_path must be an absolute path or null");
+                if (expected.ValueKind == JsonValueKind.String)
+                    expectedCurrent = RequireAbsolutePath(body, "expected_current_project_path");
+                if (body.TryGetValue("expected_template_file", out var state))
+                    expectedFile = TemplateFileState.Parse(state);
+            }
             if (!path.EndsWith(".ymmp", StringComparison.OrdinalIgnoreCase))
                 throw new ArgumentException("project path must end with .ymmp");
-            if (!File.Exists(path))
+            if (expectedFile == null && !File.Exists(path))
                 return Failure("FILE_NOT_FOUND", "プロジェクトファイルがありません: " + path);
             return await RunOnUi(async () =>
             {
-                var vm = GetMainViewModel();
-                var model = vm == null ? null : GetMainModel(vm);
-                object? value = vm == null ? null : GetPropValue(vm, "IsSaved") ??
-                    (model == null ? null : GetPropValue(model, "IsSaved"));
-                bool? isSaved = value is bool saved ? saved : null;
-                if (!force && isSaved == false)
-                    return Failure("UNSAVED_CHANGES", "現在のプロジェクトに未保存の変更があります。保存するか force=true を指定してください");
-                if (!force && isSaved == null)
-                    return Failure("PROJECT_SAVE_STATE_UNKNOWN", "保存状態を確認できません。現在のプロジェクトを確認してから force=true を指定してください");
+                bool? isSaved = CurrentProjectSaveState();
+                if (templateOpen)
+                {
+                    string? current = CurrentProjectPath();
+                    bool sameProject = expectedCurrent == null ? current == null :
+                        EditCheckpointSafety.SameProject(expectedCurrent, current);
+                    if (isSaved is not true || !sameProject)
+                        return Failure("TEMPLATE_CURRENT_PROJECT_CHANGED", "現在のプロジェクトが切り替わったか、保存状態を確認できません");
+                    if (expectedFile is TemplateFileState file && !file.Matches(path))
+                        return Failure("TEMPLATE_SOURCE_FILE_CHANGED", "テンプレートファイルが変更されたか、ファイルの状態を確認できません");
+                }
+                else if (!force)
+                {
+                    if (isSaved == false)
+                        return Failure("UNSAVED_CHANGES", "現在のプロジェクトに未保存の変更があります。保存するか force=true を指定してください");
+                    if (isSaved == null)
+                        return Failure("PROJECT_SAVE_STATE_UNKNOWN", "保存状態を確認できません。現在のプロジェクトを確認してから force=true を指定してください");
+                }
                 var invoked = InvokeNamed(OpenMethodHints, path);
                 if (!invoked.ok)
                     return Failure("OPEN_METHOD_UNAVAILABLE", "プロジェクトをパス指定で開く方法が見つかりません");
@@ -192,23 +213,54 @@ namespace YMM4McpPlugin
             });
         }
 
-        private async Task<object> SaveProjectAs(HttpListenerRequest req)
+        private async Task<object> SaveProjectAs(HttpListenerRequest req, bool templateCopy = false)
         {
             var body = await ReadBody(req);
             string path = RequireAbsolutePath(body, "path");
             if (!path.EndsWith(".ymmp", StringComparison.OrdinalIgnoreCase))
                 throw new ArgumentException("project path must end with .ymmp");
             bool overwrite = GetBool(body, "overwrite", false);
-            if (File.Exists(path) && !overwrite)
-                return Failure("FILE_EXISTS", "保存先が既に存在します。overwrite=true で上書きしてください");
+            string? expectedTemplate = templateCopy ? RequireAbsolutePath(body, "expected_template_path") : null;
+            TemplateVideoSettings? expectedVideo = templateCopy &&
+                body.TryGetValue("expected_template_video_settings", out var settings)
+                ? TemplateVideoSettings.Parse(settings) : null;
+            TemplateFileState? expectedFile = templateCopy &&
+                body.TryGetValue("expected_template_file", out var state)
+                ? TemplateFileState.Parse(state) : null;
+            if (expectedTemplate != null && (overwrite ||
+                    !expectedTemplate.EndsWith(".ymmp", StringComparison.OrdinalIgnoreCase) ||
+                    EditCheckpointSafety.SameProject(expectedTemplate, path)))
+                throw new ArgumentException("Template saves require a different .ymmp path without overwrite");
+            if (!ProjectBackup.CanUseSaveDestination(path, overwrite))
+                return Failure("FILE_EXISTS", "保存先に既存のファイルまたはフォルダがあります");
             var parent = Path.GetDirectoryName(path);
             if (string.IsNullOrEmpty(parent) || !Directory.Exists(parent))
                 return Failure("DIRECTORY_NOT_FOUND", "保存先フォルダがありません: " + parent);
             string? backupPath;
-            try { backupPath = BackupProjectFile(path); }
+            try { backupPath = overwrite ? BackupProjectFile(path) : null; }
             catch (Exception ex) { return Failure("BACKUP_FAILED", "既存プロジェクトを退避できません: " + ex.Message); }
             return await RunOnUi(async () =>
             {
+                // The caller's earlier GET cannot prevent the active project
+                // changing before the save request reaches the dispatcher.
+                if (expectedTemplate != null &&
+                    !EditCheckpointSafety.IsStableSavedProject(expectedTemplate, CurrentProjectPath(),
+                        CurrentProjectSaveState()))
+                    return Failure("TEMPLATE_SOURCE_CHANGED", "テンプレートが切り替わったか、未保存の変更があります");
+                if (expectedVideo is TemplateVideoSettings expected)
+                {
+                    var vm = GetMainViewModel();
+                    if (vm == null || !expected.Matches(ReadProjectVideoInfo(vm)))
+                        return Failure("TEMPLATE_SOURCE_SETTINGS_CHANGED",
+                            "保存直前にテンプレートのFPSまたは解像度が変わったか、確認できません");
+                }
+                if (expectedTemplate != null && expectedFile is TemplateFileState file &&
+                    !file.Matches(expectedTemplate))
+                    return Failure("TEMPLATE_SOURCE_FILE_CHANGED",
+                        "保存直前に元のテンプレートファイルが変更されたか、状態を確認できません");
+                // The destination may have been created while the UI was busy.
+                if (!ProjectBackup.CanUseSaveDestination(path, overwrite))
+                    return Failure("FILE_EXISTS", "保存先に既存のファイルまたはフォルダがあります");
                 var invoked = InvokeNamed(SaveAsMethodHints, path);
                 if (!invoked.ok)
                     return (object)new { success = false, error_code = "SAVE_AS_METHOD_UNAVAILABLE",
@@ -366,6 +418,14 @@ namespace YMM4McpPlugin
             path = Path.GetFullPath(path);
             var file = new FileInfo(path);
             string extension = file.Extension.ToLowerInvariant();
+            if (req.QueryString["check_save_destination"] == "true")
+            {
+                if (extension != ".ymmp")
+                    throw new ArgumentException("save destination path must end with .ymmp");
+                if (!ProjectBackup.IsNewSaveDestinationAvailable(path))
+                    return Failure("SAVE_DESTINATION_UNAVAILABLE", "保存先が使用済みか、親フォルダを確認できません");
+                return new { success = true, exists = false, path, extension, save_destination_available = true };
+            }
             if (!file.Exists)
                 return new { success = true, exists = false, path, extension };
             return new

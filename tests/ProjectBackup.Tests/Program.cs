@@ -1,8 +1,32 @@
+using System.Text.Json;
 using YMM4McpPlugin;
 
 static void Check(bool condition, string message)
 {
     if (!condition) throw new Exception(message);
+}
+
+using (var json = JsonDocument.Parse("""{"fps":60,"width":1920,"height":1080}"""))
+{
+    var settings = TemplateVideoSettings.Parse(json.RootElement);
+    Check(settings.Matches((60, 1920, 1080)), "a matching source template must be accepted");
+    Check(!settings.Matches((30, 1920, 1080)), "a changed source FPS must block the save");
+    Check(!settings.Matches((60, 1280, 1080)), "a changed source width must block the save");
+    Check(!settings.Matches((60, 1920, null)), "an unknown source height must block the save");
+}
+using (var json = JsonDocument.Parse("""{"fps":60}"""))
+{
+    Check(TemplateVideoSettings.Parse(json.RootElement).Matches((60, null, null)),
+        "only reviewed video settings are required");
+}
+foreach (var invalid in new[] { "[]", "{}", """{"fps":true}""", """{"fps":241}""",
+             """{"width":1920,"width":1280}""", """{"height":0}""", """{"rate":60}""" })
+{
+    using var json = JsonDocument.Parse(invalid);
+    bool rejected = false;
+    try { _ = TemplateVideoSettings.Parse(json.RootElement); }
+    catch (ArgumentException) { rejected = true; }
+    Check(rejected, "invalid template video settings must be rejected: " + invalid);
 }
 
 string root = Path.Combine(Path.GetTempPath(), "ymm4-backup-" + Guid.NewGuid().ToString("N"));
@@ -11,6 +35,50 @@ try
 {
     string source = Path.Combine(root, "project.ymmp");
     string backups = Path.Combine(root, "backups");
+    string template = Path.Combine(root, "template.ymmp");
+    File.WriteAllText(template, "original");
+    File.SetLastWriteTimeUtc(template, new DateTime(2026, 12, 2, 14, 0, 0, DateTimeKind.Utc));
+    var fileInfo = new FileInfo(template);
+    using (var json = JsonDocument.Parse(JsonSerializer.Serialize(new
+    {
+        bytes = fileInfo.Length,
+        last_write_utc = fileInfo.LastWriteTimeUtc.ToString("O"),
+    })))
+    {
+        var expected = TemplateFileState.Parse(json.RootElement);
+        Check(expected.Matches(template), "an unchanged source must still be usable");
+        File.AppendAllText(template, "-updated");
+        File.SetLastWriteTimeUtc(template, expected.LastWriteUtc);
+        Check(!expected.Matches(template), "a source with changed length must block opening");
+        File.WriteAllText(template, "replaced");
+        File.SetLastWriteTimeUtc(template, expected.LastWriteUtc.AddSeconds(10));
+        Check(!expected.Matches(template), "a same-size replacement must block opening");
+        File.Delete(template);
+        Check(!expected.Matches(template), "a missing source must block opening");
+    }
+    Check(ProjectBackup.CanUseSaveDestination(source, overwrite: false),
+        "a new destination must pass the initial save check");
+    Check(ProjectBackup.IsNewSaveDestinationAvailable(source),
+        "template preflight must accept a new destination in an existing folder");
+    Check(!ProjectBackup.IsNewSaveDestinationAvailable(Path.Combine(root, "missing", "project.ymmp")),
+        "template preflight must reject a missing destination parent");
+    File.WriteAllText(source, "created while the save waits for the UI");
+    Check(!ProjectBackup.IsNewSaveDestinationAvailable(source) &&
+          !ProjectBackup.IsNewSaveDestinationAvailable(Path.Combine(source, "project.ymmp")),
+        "template preflight must reject a file as the destination or its parent");
+    Check(!ProjectBackup.CanUseSaveDestination(source, overwrite: false),
+        "a file created while the save waited must block a no-overwrite save");
+    Check(ProjectBackup.CanUseSaveDestination(source, overwrite: true) &&
+          File.ReadAllText(source) == "created while the save waits for the UI",
+        "an explicit overwrite may proceed without modifying the file during validation");
+    File.Delete(source);
+    Directory.CreateDirectory(source);
+    Check(!ProjectBackup.IsNewSaveDestinationAvailable(source),
+        "template preflight must reject a directory at the destination");
+    Check(!ProjectBackup.CanUseSaveDestination(source, overwrite: false) &&
+          !ProjectBackup.CanUseSaveDestination(source, overwrite: true),
+        "an existing directory cannot be used as a save file");
+    Directory.Delete(source);
     Check(ProjectBackup.BeforeOverwrite(source, backups) == null,
         "missing project must not create a backup");
     File.WriteAllText(source, "original project");
