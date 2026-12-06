@@ -258,9 +258,13 @@ namespace YMM4McpPlugin
                     !file.Matches(expectedTemplate))
                     return Failure("TEMPLATE_SOURCE_FILE_CHANGED",
                         "保存直前に元のテンプレートファイルが変更されたか、状態を確認できません");
-                // The destination may have been created while the UI was busy.
+                // The destination or its parent may have changed while the UI was busy.
+                if (!Directory.Exists(parent))
+                    return Failure("DIRECTORY_NOT_FOUND", "保存先フォルダがありません: " + parent);
                 if (!ProjectBackup.CanUseSaveDestination(path, overwrite))
                     return Failure("FILE_EXISTS", "保存先に既存のファイルまたはフォルダがあります");
+                if (templateCopy && !ProjectBackup.IsNewSaveDestinationAvailable(path))
+                    return Failure("SAVE_DESTINATION_UNAVAILABLE", "保存先に新しいテンプレートを作成できることを確認できません");
                 var invoked = InvokeNamed(SaveAsMethodHints, path);
                 if (!invoked.ok)
                     return (object)new { success = false, error_code = "SAVE_AS_METHOD_UNAVAILABLE",

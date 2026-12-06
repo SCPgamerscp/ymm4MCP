@@ -402,15 +402,23 @@ class TemplateProjectTests(unittest.IsolatedAsyncioTestCase):
                     post.assert_not_awaited()
 
     async def test_save_failure_reports_opened_template(self):
-        with patch.object(server, "ymm4_get", AsyncMock(side_effect=[
-                TEMPLATE_FOUND, DESTINATION_AVAILABLE,
-                SAVED_PROJECT, CAPABILITIES,
-                {"success": True, "isSaved": True, "projectPath": "C:/projects/template.ymmp"}])), \
-             patch.object(server, "ymm4_post", AsyncMock(side_effect=[
-                 OPENED, {"success": False, "error_code": "DIRECTORY_NOT_FOUND"}])):
-            result = await server.dispatch(ARGS)
-        self.assertEqual(result["error_code"], "TEMPLATE_SAVE_FAILED")
-        self.assertEqual(result["opened_template_path"], ARGS["template_path"])
+        for code, expected in (
+            ("DIRECTORY_NOT_FOUND", "TEMPLATE_DESTINATION_UNAVAILABLE"),
+            ("FILE_EXISTS", "TEMPLATE_DESTINATION_UNAVAILABLE"),
+            ("SAVE_DESTINATION_UNAVAILABLE", "TEMPLATE_DESTINATION_UNAVAILABLE"),
+            ("SAVE_AS_METHOD_UNAVAILABLE", "TEMPLATE_SAVE_FAILED"),
+        ):
+            with (self.subTest(code=code),
+                  patch.object(server, "ymm4_get", AsyncMock(side_effect=[
+                      TEMPLATE_FOUND, DESTINATION_AVAILABLE, SAVED_PROJECT, CAPABILITIES,
+                      {"success": True, "isSaved": True, "projectPath": "C:/projects/template.ymmp"}])),
+                  patch.object(server, "ymm4_post", AsyncMock(side_effect=[
+                      OPENED, {"success": False, "error_code": code}])) as post):
+                result = await server.dispatch(ARGS)
+            self.assertEqual(result["error_code"], expected)
+            self.assertEqual(result["opened_template_path"], ARGS["template_path"])
+            self.assertEqual(result["details"]["error_code"], code)
+            self.assertEqual(post.await_count, 2)
 
     async def test_open_without_verified_template_never_saves_previous_project(self):
         states = iter([TEMPLATE_FOUND, DESTINATION_AVAILABLE,

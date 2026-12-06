@@ -718,10 +718,14 @@ async def create_from_template(args: dict) -> dict:
         return {"success": False, "error_code": "TEMPLATE_SAVE_OUTCOME_UNKNOWN",
                 "outcome_unknown": True, "details": saved, "opened_template_path": template}
     if save_outcome is False:
-        if saved.get("error_code") in ("TEMPLATE_SOURCE_CHANGED", "TEMPLATE_SOURCE_SETTINGS_CHANGED",
-                                       "TEMPLATE_SOURCE_FILE_CHANGED"):
-            return {"success": False, "error_code": saved["error_code"], "details": saved,
+        code = saved.get("error_code")
+        if code in ("TEMPLATE_SOURCE_CHANGED", "TEMPLATE_SOURCE_SETTINGS_CHANGED",
+                    "TEMPLATE_SOURCE_FILE_CHANGED"):
+            return {"success": False, "error_code": code, "details": saved,
                     "template_path": template, "destination_path": destination}
+        if code in ("DIRECTORY_NOT_FOUND", "FILE_EXISTS", "SAVE_DESTINATION_UNAVAILABLE"):
+            return {"success": False, "error_code": "TEMPLATE_DESTINATION_UNAVAILABLE",
+                    "details": saved, "opened_template_path": template, "destination_path": destination}
         return {"success": False, "error_code": "TEMPLATE_SAVE_FAILED", "details": saved,
                 "opened_template_path": template}
     # Recheck both observations: the project can switch during the file query,

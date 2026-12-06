@@ -62,6 +62,16 @@ try
         "template preflight must accept a new destination in an existing folder");
     Check(!ProjectBackup.IsNewSaveDestinationAvailable(Path.Combine(root, "missing", "project.ymmp")),
         "template preflight must reject a missing destination parent");
+    string queuedDirectory = Directory.CreateDirectory(Path.Combine(root, "queued")).FullName;
+    string queuedSave = Path.Combine(queuedDirectory, "copy.ymmp");
+    Check(ProjectBackup.IsNewSaveDestinationAvailable(queuedSave),
+        "the destination must be available before waiting for YMM4");
+    Directory.Delete(queuedDirectory);
+    Check(!ProjectBackup.IsNewSaveDestinationAvailable(queuedSave),
+        "rechecking a save must reject a parent removed during the wait");
+    File.WriteAllText(queuedDirectory, "replaced the destination parent");
+    Check(!ProjectBackup.IsNewSaveDestinationAvailable(queuedSave),
+        "rechecking a save must reject a parent replaced by a file");
     File.WriteAllText(source, "created while the save waits for the UI");
     Check(!ProjectBackup.IsNewSaveDestinationAvailable(source) &&
           !ProjectBackup.IsNewSaveDestinationAvailable(Path.Combine(source, "project.ymmp")),
