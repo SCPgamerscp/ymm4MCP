@@ -165,6 +165,13 @@ try
     Check(!Matches("avi", avi[..^1]), "truncated AVI RIFF accepted");
     Check(!Matches("avi", RiffChunk("RIFF", "WAVE"u8.ToArray(), aviHeader, aviMedia)), "WAV accepted as AVI");
     Check(!Matches("avi", RiffChunk("RIFF", "AVI "u8.ToArray(), aviHeader)), "AVI without movi accepted");
+    var aviExtension = RiffChunk("RIFF", "AVIX"u8.ToArray(), aviMedia);
+    Check(Matches("avi", avi, aviExtension), "AVI with a complete OpenDML extension was rejected");
+    Check(!Matches("avi", avi, aviExtension[..^1]), "AVI with a truncated OpenDML extension was accepted");
+    Check(!Matches("avi", avi, aviExtension[..8]), "AVI with a partial AVIX header was accepted");
+    Check(!Matches("avi", avi, RiffChunk("RIFF", "AVIX"u8.ToArray(), aviHeader)),
+        "AVI with an extension missing movi was accepted");
+    Check(!Matches("avi", avi, avi), "a second initial AVI segment was accepted");
 
     var qt = Box("ftyp", "qt  "u8.ToArray(), new byte[4]);
     Check(Matches("mov", qt, mdat, moov), "QuickTime file with trailing movie metadata was rejected");

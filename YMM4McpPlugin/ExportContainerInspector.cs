@@ -29,17 +29,36 @@ namespace YMM4McpPlugin
         private static bool HasAviLists(Stream file)
         {
             Span<byte> header = stackalloc byte[12];
-            file.ReadExactly(header);
-            long end = 8L + BinaryPrimitives.ReadUInt32LittleEndian(header[4..8]);
-            if (!header[..4].SequenceEqual("RIFF"u8) || !header[8..].SequenceEqual("AVI "u8) ||
-                end < file.Position || end > file.Length)
-                return false;
-
-            bool hasHeader = false, hasMedia = false;
-            for (int chunk = 0; file.Position < end; chunk++)
+            int chunks = 0;
+            bool first = true;
+            do
             {
-                if (chunk == 4096 || end - file.Position < 8) return false;
-                file.ReadExactly(header[..8]);
+                file.ReadExactly(header);
+                long size = BinaryPrimitives.ReadUInt32LittleEndian(header[4..8]);
+                long remaining = size - 4; // the form type is part of the RIFF payload
+                long padding = size & 1;
+                if (!header[..4].SequenceEqual("RIFF"u8) ||
+                    !header[8..].SequenceEqual(first ? "AVI "u8 : "AVIX"u8) ||
+                    remaining < 0 || remaining + padding > file.Length - file.Position)
+                    return false;
+
+                long end = file.Position + remaining;
+                if (!HasAviMediaList(file, end, requiresHeader: first, ref chunks))
+                    return false;
+                file.Position = end + padding;
+                first = false;
+            } while (file.Position < file.Length);
+            return true;
+        }
+
+        private static bool HasAviMediaList(Stream file, long end, bool requiresHeader, ref int chunks)
+        {
+            Span<byte> header = stackalloc byte[8];
+            bool hasHeader = !requiresHeader, hasMedia = false;
+            while (file.Position < end)
+            {
+                if (++chunks > 4096 || end - file.Position < 8) return false;
+                file.ReadExactly(header);
                 long size = BinaryPrimitives.ReadUInt32LittleEndian(header[4..8]);
                 long paddedSize = size + (size & 1);
                 if (paddedSize > end - file.Position) return false;
@@ -48,7 +67,7 @@ namespace YMM4McpPlugin
                 {
                     if (size < 4) return false;
                     file.ReadExactly(header[..4]);
-                    if (header[..4].SequenceEqual("hdrl"u8)) hasHeader = size > 4;
+                    if (requiresHeader && header[..4].SequenceEqual("hdrl"u8)) hasHeader = size > 4;
                     if (header[..4].SequenceEqual("movi"u8)) hasMedia = hasHeader && size > 4;
                 }
                 file.Position = next;
