@@ -34,13 +34,17 @@ def _safe_item_type(value):
                         or _is_noncharacter(char) for char in value))
 
 
-def is_known_item_type(value: object, names: tuple[str, ...]) -> bool:
-    """Match the exact CLR type name, optionally with namespace/nesting qualifiers."""
+def is_valid_item_type_name(value: object) -> bool:
+    """Validate the type names understood by the host item classifier."""
     # An empty or malformed namespace component must not spoof a known
     # rendering type (for example, "Other..VideoItem").
-    if (not isinstance(value, str) or len(value) > 128 or
-            re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*(?:[.+][A-Za-z_][A-Za-z0-9_]*)*",
-                         value) is None):
+    return (isinstance(value, str) and len(value) <= 128 and
+            re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*(?:[.+][A-Za-z_][A-Za-z0-9_]*)*", value) is not None)
+
+
+def is_known_item_type(value: object, names: tuple[str, ...]) -> bool:
+    """Match the exact CLR type name, optionally with namespace/nesting qualifiers."""
+    if not is_valid_item_type_name(value):
         return False
     leaf = value.rsplit(".", 1)[-1].rsplit("+", 1)[-1]
     return leaf.lower() in names

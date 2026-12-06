@@ -1187,9 +1187,11 @@ async def dispatch(args: dict) -> Any:
                     unknown_media = False
                     for item in snapshot["items"]:
                         path = item.get("source_path")
+                        kind = item.get("type")
                         if is_absolute_media_path(path):
                             used.setdefault(asset_qa.source_path_key(path), []).append(item.get("item_id"))
-                        elif scene_media.is_known_item_type(item.get("type"), ("videoitem", "audioitem", "imageitem")):
+                        elif (not scene_media.is_valid_item_type_name(kind)
+                              or scene_media.is_known_item_type(kind, ("videoitem", "audioitem", "imageitem"))):
                             unknown_media = True
                     assets = result.get("assets")
                     if not isinstance(assets, list):
@@ -1203,7 +1205,7 @@ async def dispatch(args: dict) -> Any:
                     if unused_only:
                         if unknown_media:
                             return {"success": False, "error_code": "ASSET_USAGE_UNVERIFIED",
-                                    "error": "素材パス不明のメディア項目があるため未使用と断定できません"}
+                                    "error": "種類または素材パスを確認できない項目があるため、未使用の素材を特定できません"}
                         result["assets"] = [asset for asset in assets if asset["in_use"] is False]
                         result["unused_only"] = True
                     return result

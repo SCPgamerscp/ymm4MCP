@@ -147,7 +147,10 @@ async def inspect_timeline_assets(snapshot: object, get) -> dict:
     sources = {}
     unknown = []
     for index, item in enumerate(snapshot["items"]):
-        if not scene_media.is_known_item_type(item.get("type"), ("videoitem", "audioitem", "imageitem")):
+        kind = item.get("type")
+        if not scene_media.is_valid_item_type_name(kind):
+            return {"success": False, "error_code": "ASSET_ITEM_TYPE_UNAVAILABLE", "index": index}
+        if not scene_media.is_known_item_type(kind, ("videoitem", "audioitem", "imageitem")):
             continue
         item_id = item.get("item_id")
         if not _valid_item_id(item_id):

@@ -166,6 +166,21 @@ class MissingAssetTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result["unchecked"], [])
         self.assertEqual(host.await_count, 4)
 
+    async def test_unreadable_type_cannot_certify_timeline_assets(self):
+        for fields in ({}, {"type": None}, {"type": 2}, {"type": "Other..VideoItem"},
+                       {"type": " VideoItem "}, {"type": "Video\u200bItem"}):
+            with self.subTest(fields=fields):
+                snapshot = {"count": 2, "items": [
+                    {"item_id": "known", "type": "VideoItem", "source_path": "C:/Media/clip.mp4"},
+                    {"item_id": "unknown", **fields},
+                ]}
+                with patch.object(server, "ymm4_get", AsyncMock(return_value=snapshot)) as get:
+                    result = await server.dispatch({"action": "get_info", "sub_action": "missing_assets"})
+                self.assertFalse(result["success"], result)
+                self.assertEqual(result["error_code"], "ASSET_ITEM_TYPE_UNAVAILABLE")
+                self.assertEqual(result["index"], 1)
+                get.assert_awaited_once_with("/items")
+
     async def test_unknown_suffix_type_does_not_create_false_missing_asset(self):
         snapshot = {"success": True, "items": [
             {"item_id": "fake", "type": "NotVideoItem",
