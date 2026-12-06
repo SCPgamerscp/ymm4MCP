@@ -288,10 +288,15 @@ def run_probe(client: httpx.Client, base: str, headers: dict[str, str],
             raise ProbeError(f"{prop}: image layer or source changed; refusing edit")
 
     def mutate(prop: str, revision: str, action: str, **parameters: float) -> dict:
-        return api(client, base, headers, "POST", "/items/keyframe",
-                   {"item_id": item_id, "expected_revision": revision,
-                    "expected_timeline_id": timeline_id, "prop": prop,
-                    "action": action, "at": at, **parameters})
+        operation = {"item_id": item_id, "prop": prop, "action": action, "at": at}
+        receipt = api(client, base, headers, "POST", "/items/keyframe",
+                      {**operation, "expected_revision": revision,
+                       "expected_timeline_id": timeline_id, **parameters})
+        if type(receipt.get("at")) is not int or any(
+                receipt.get(field) != expected for field, expected in operation.items()):
+            raise ProbeError(f"{prop}: {action} receipt did not identify the requested operation",
+                             "KEYFRAME_RECEIPT_MISMATCH")
+        return receipt
 
     # Capture every property before writing: YMM4 may share one KeyFrames
     # collection among Zoom, X and other animation properties.
@@ -392,12 +397,16 @@ def run_probe(client: httpx.Client, base: str, headers: dict[str, str],
             failure = exc
             # A confirmed rejection only applies to the most recent request.
             # A rejected re-edit can still leave the original probe key behind.
-            if isinstance(exc, ProbeError) and exc.code in {"REVISION_CONFLICT", "KEYFRAME_TIMELINE_CHANGED"}:
-                if cleanup_revision is None:
-                    touched = False
-                else:
-                    cleanup_error = ProbeError(
-                        f"{exc.code}: an earlier probe keyframe may remain; refusing cleanup")
+            if isinstance(exc, ProbeError):
+                if exc.code == "KEYFRAME_RECEIPT_MISMATCH":
+                    # A conflicting acknowledgement cannot authorize another write.
+                    cleanup_error = exc
+                elif exc.code in {"REVISION_CONFLICT", "KEYFRAME_TIMELINE_CHANGED"}:
+                    if cleanup_revision is None:
+                        touched = False
+                    else:
+                        cleanup_error = ProbeError(
+                            f"{exc.code}: an earlier probe keyframe may remain; refusing cleanup")
         finally:
             if touched and cleanup_error is None:
                 try:

@@ -102,6 +102,7 @@ class FakeYmm4:
             return httpx.Response(200, json={"success": False,
                                               "error_code": "KEYFRAME_TIMELINE_CHANGED"})
         prop, at, action = body["prop"], body["at"], body["action"]
+        receipt = {"success": True, "item_id": ITEM_ID, "prop": prop, "at": at, "action": action}
         if body["expected_revision"] != f"r{self.revision}":
             return httpx.Response(200, json={"success": False,
                                               "error_code": "REVISION_CONFLICT"})
@@ -125,7 +126,7 @@ class FakeYmm4:
                 return httpx.Response(200, json={"success": False,
                                                   "error_code": "KEYFRAME_METHOD_UNAVAILABLE"})
             if is_reedit and prop == self.unversioned_reedit:
-                return httpx.Response(200, json={"success": True})
+                return httpx.Response(200, json=receipt)
             if prop == self.fail_set:
                 # The host can mutate and then report failure. Another editor
                 # may also modify this item before the probe can read it back.
@@ -149,7 +150,7 @@ class FakeYmm4:
                 if self.external_replace_after_unversioned_set:
                     self.frames[prop][-1]["value"] += 50
                     self.revision += 1
-                return httpx.Response(200, json={"success": True})
+                return httpx.Response(200, json=receipt)
         elif action == "remove":
             if prop != self.fail_remove:
                 self.frames[prop] = [f for f in self.frames[prop] if f["at"] != at]
@@ -163,8 +164,7 @@ class FakeYmm4:
             if prop == self.corrupt_unrelated_on_remove:
                 self.frames["Opacity"][0]["value"] += 1
             self.revision += 1
-        return httpx.Response(200, json={"success": True,
-                                          "revision": f"r{self.revision}"})
+        return httpx.Response(200, json={**receipt, "revision": f"r{self.revision}"})
 
 
 def probe(fake, at=24):
@@ -749,6 +749,31 @@ class LiveProbeProtocolTests(unittest.TestCase):
             probe(fake)
         self.assertEqual(len(fake.frames["Zoom"]), 2)
 
+    def test_mismatched_mutation_receipt_stops_without_more_writes(self):
+        for step, at, mismatch in (
+                (1, 24, {"item_id": "native:another-item"}),
+                (1, 24, {"prop": "Opacity"}),
+                (1, 24, {"at": None}),
+                (2, 24, {"at": 25}),
+                (2, 24, {"at": 24.0}),
+                (2, 1, {"at": True}),
+                (3, 24, {"action": "set"})):
+            with self.subTest(step=step, at=at, mismatch=mismatch):
+                fake = FakeYmm4()
+
+                def handler(request):
+                    response = fake(request)
+                    if request.method == "POST" and len(fake.posts) == step:
+                        return httpx.Response(200, json={**response.json(), **mismatch})
+                    return response
+
+                with self.assertRaisesRegex(ProbeError, "CLEANUP FAILED.*receipt"):
+                    probe(handler, at=at)
+                self.assertEqual(len(fake.posts), step)
+                self.assertTrue(all(post["prop"] == "Zoom" for post in fake.posts))
+                self.assertEqual([frame["at"] for frame in fake.frames["Zoom"]],
+                                 [0, at] if step < 3 else [0])
+
     def test_cleanup_requires_the_revision_acknowledged_by_remove(self):
         for remove_response in ("missing revision", "changed revision"):
             with self.subTest(remove_response=remove_response):
@@ -758,7 +783,9 @@ class LiveProbeProtocolTests(unittest.TestCase):
                     response = fake(request)
                     if request.method == "POST" and json.loads(request.content)["action"] == "remove":
                         if remove_response == "missing revision":
-                            return httpx.Response(200, json={"success": True})
+                            receipt = response.json()
+                            receipt.pop("revision")
+                            return httpx.Response(200, json=receipt)
                         fake.revision += 1  # An edit outside the animation readback.
                     return response
 
