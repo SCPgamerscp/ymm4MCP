@@ -10,11 +10,15 @@ PROJECT = {"success": True, "isSaved": True, "projectPath": "C:/project.ymmp",
            "timeline_id": TIMELINE}
 CHECKPOINT = {"success": True, "project_path": PROJECT["projectPath"], "backup_path": "C:/backup.ymmp"}
 ITEMS = {"success": True, "timeline_id": TIMELINE, "items": [{"item_id": "tachie:1", "type": "TachieItem",
-                                      "revision": "r1", "length": 100}]}
+                                      "revision": "r1", "frame": 100, "length": 100}]}
 Y = {"success": True, "timeline_id": TIMELINE, "supports_expected_timeline_id": True,
      "supports_tachie_voice_anchor": True,
      "revision": "r1", "item_id": "tachie:1", "animations": [
-    {"prop": "Y", "keyframes": [{"at": 0, "value": 100}]}]}
+    {"prop": "Y", "keyframes": [{"at": 0, "absolute_frame": 100, "value": 100}]}]}
+
+
+def absolute_keys(points):
+    return [{**point, "absolute_frame": 100 + point["at"]} for point in points]
 
 
 def write_response(revision, prop, point):
@@ -54,7 +58,7 @@ class JumpTests(unittest.IsolatedAsyncioTestCase):
     async def test_final_curve_cannot_certify_reaction_when_voice_timing_changed(self):
         points = [{"at": 20, "value": 100}, {"at": 26, "value": 60}, {"at": 32, "value": 100}]
         checked = {**Y, "revision": "r4", "animations": [
-            {"prop": "Y", "keyframes": [{"at": 0, "value": 100}, *points]}]}
+            {"prop": "Y", "keyframes": absolute_keys([{"at": 0, "value": 100}, *points])}]}
         initial = voice_items(120)
 
         async def get(path):
@@ -159,7 +163,7 @@ class JumpTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_shake_rejects_existing_x_animation(self):
         x = {**Y, "animations": [
-            {"prop": "X", "keyframes": [{"at": 0, "value": 100}, {"at": 3, "value": 120}]}]}
+            {"prop": "X", "keyframes": absolute_keys([{"at": 0, "value": 100}, {"at": 3, "value": 120}])}]}
         with patch.object(server, "ymm4_get", AsyncMock(side_effect=[ITEMS, x])), \
              patch.object(server, "ymm4_post", new_callable=AsyncMock) as post:
             result = await server.dispatch({"action": "shake_tachie", "item_id": "tachie:1",
@@ -169,11 +173,11 @@ class JumpTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_shake_applies_five_x_keys_with_revision_chain(self):
         x = {**Y, "animations": [
-            {"prop": "X", "keyframes": [{"at": 0, "value": 100}]}]}
+            {"prop": "X", "keyframes": absolute_keys([{"at": 0, "value": 100}])}]}
         points = [{"at": at, "value": value} for at, value in
                   [(20, 100), (22, 125), (24, 75), (26, 125), (28, 100)]]
         checked = {**Y, "revision": "r6", "animations": [
-            {"prop": "X", "keyframes": [{"at": 0, "value": 100}, *points]}]}
+            {"prop": "X", "keyframes": absolute_keys([{"at": 0, "value": 100}, *points])}]}
         with patch.object(server, "ymm4_get", AsyncMock(side_effect=[
                 ITEMS, x, PROJECT, checked])), \
              patch.object(server, "ymm4_post", AsyncMock(side_effect=[
@@ -203,8 +207,8 @@ class JumpTests(unittest.IsolatedAsyncioTestCase):
         post.assert_not_awaited()
 
     async def test_existing_y_animation_stops_before_mutation(self):
-        existing = {**Y, "animations": [{"prop": "Y", "keyframes": [
-            {"at": 0, "value": 100}, {"at": 5, "value": 50}]}]}
+        existing = {**Y, "animations": [{"prop": "Y", "keyframes":
+            absolute_keys([{"at": 0, "value": 100}, {"at": 5, "value": 50}])}]}
         with patch.object(server, "ymm4_get", AsyncMock(side_effect=[ITEMS, existing])), \
              patch.object(server, "ymm4_post", new_callable=AsyncMock) as post:
             result = await server.dispatch({"action": "jump_tachie", "item_id": "tachie:1",
@@ -215,7 +219,7 @@ class JumpTests(unittest.IsolatedAsyncioTestCase):
     async def test_applies_with_backup_revision_chain_and_verification(self):
         points = [{"at": 20, "value": 100}, {"at": 26, "value": 60}, {"at": 32, "value": 100}]
         checked = {**Y, "revision": "r4", "animations": [
-            {"prop": "Y", "keyframes": [{"at": 0, "value": 100}, *points]}]}
+            {"prop": "Y", "keyframes": absolute_keys([{"at": 0, "value": 100}, *points])}]}
         with patch.object(server, "ymm4_get", AsyncMock(side_effect=[ITEMS, Y, PROJECT, checked])), \
              patch.object(server, "ymm4_post", AsyncMock(side_effect=[
                  CHECKPOINT,
@@ -274,6 +278,7 @@ class JumpTests(unittest.IsolatedAsyncioTestCase):
         items = {name: value for name, value in ITEMS.items() if name != "timeline_id"}
         keys = {name: value for name, value in Y.items()
                 if name not in ("timeline_id", "supports_expected_timeline_id")}
+        keys["animations"] = [{"prop": "Y", "keyframes": [{"at": 0, "value": 100}]}]
         request = {"action": "jump_tachie", "item_id": "tachie:1", "at": 20}
         with patch.object(server, "ymm4_get", AsyncMock(side_effect=[items, keys, items])), \
              patch.object(server, "ymm4_post", new_callable=AsyncMock) as post:
@@ -285,18 +290,24 @@ class JumpTests(unittest.IsolatedAsyncioTestCase):
     async def test_final_readback_must_match_exactly_one_complete_axis_on_the_target(self):
         points = [{"at": 0, "value": 100}, {"at": 20, "value": 100},
                   {"at": 26, "value": 60}, {"at": 32, "value": 100}]
+        keys = absolute_keys(points)
         correct = {**Y, "item_id": "tachie:1", "revision": "r4",
-                   "animations": [{"prop": "Y", "keyframes": points}]}
+                   "animations": [{"prop": "Y", "keyframes": keys}]}
         variants = (
             {**correct, "item_id": "tachie:other"},
             {**correct, "timeline_id": OTHER_TIMELINE},
             {**correct, "outcome_unknown": True},
             {**correct, "animations": correct["animations"] * 2},
             {**correct, "animations": [{"prop": "Y", "keyframes": [
-                *points, {"at": 28, "value": 75}]}]},
-            {**correct, "animations": [{"prop": "Y", "keyframes": [*points, points[1]]}]},
+                *keys, *absolute_keys([{"at": 28, "value": 75}])]}]},
+            {**correct, "animations": [{"prop": "Y", "keyframes": [*keys, keys[1]]}]},
             {**correct, "animations": [{"prop": "Y", "keyframes": [
-                {**points[0], "at": False}, *points[1:]]}]},
+                {**keys[0], "at": False}, *keys[1:]]}]},
+            {**correct, "animations": [{"prop": "Y", "keyframes": [
+                {**key, "absolute_frame": key["absolute_frame"] + 5} for key in keys]}]},
+            {**correct, "animations": [{"prop": "Y", "keyframes": [points[0], *keys[1:]]}]},
+            {**correct, "animations": [{"prop": "Y", "keyframes": [
+                *keys[:1], {**keys[1], "absolute_frame": 120.0}, *keys[2:]]}]},
         )
         for checked in variants:
             receipts = [write_response(f"r{i}", "Y", point) for i, point in enumerate(points[1:], 2)]
@@ -311,6 +322,16 @@ class JumpTests(unittest.IsolatedAsyncioTestCase):
                 self.assertTrue(result["outcome_unknown"])
                 self.assertEqual(result["applied"], points[1:])
                 self.assertEqual(result["backup_path"], "C:/backup.ymmp")
+
+    async def test_reaction_rejects_keyframes_at_a_different_absolute_origin_before_backup(self):
+        shifted = {**Y, "animations": [{"prop": "Y", "keyframes": [
+            {"at": 0, "value": 100, "absolute_frame": 105}]}]}
+        with patch.object(server, "ymm4_get", AsyncMock(side_effect=[ITEMS, shifted, PROJECT])), \
+             patch.object(server, "ymm4_post", new_callable=AsyncMock) as post:
+            result = await server.dispatch({"action": "jump_tachie", "item_id": "tachie:1",
+                                            "at": 20, "dry_run": False})
+        self.assertEqual(result.get("error_code"), "TACHIE_KEYFRAMES_UNAVAILABLE", result)
+        post.assert_not_awaited()
 
     async def test_wrong_write_reply_stops_before_the_next_tachie_key(self):
         first_point = {"at": 20, "value": 100}

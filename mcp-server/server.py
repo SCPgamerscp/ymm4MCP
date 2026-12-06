@@ -933,7 +933,7 @@ async def shake_tachie(args: dict) -> dict:
     return await _tachie_reaction(args, shake=True)
 
 
-def _tachie_axis_keys(report, item_id, revision, prop, timeline_id):
+def _tachie_axis_keys(report, item_id, revision, prop, timeline_id, item_start, *, require_absolute):
     if (not isinstance(report, dict) or report.get("success") is not True or
             "error" in report or "error_code" in report or
             report.get("outcome_unknown", False) is not False or
@@ -945,7 +945,16 @@ def _tachie_axis_keys(report, item_id, revision, prop, timeline_id):
                   if isinstance(animation, dict) and animation.get("prop") == prop]
     if len(animations) != 1 or not isinstance(animations[0].get("keyframes"), list):
         return None
-    return animations[0]["keyframes"]
+    keys = animations[0]["keyframes"]
+    for key in keys:
+        if (not isinstance(key, dict) or type(key.get("at")) is not int or
+                not 0 <= key["at"] <= MAX_FRAME - item_start):
+            return None
+        if require_absolute or "absolute_frame" in key:
+            absolute = key.get("absolute_frame")
+            if type(absolute) is not int or absolute != item_start + key["at"]:
+                return None
+    return keys
 
 
 def _tachie_inventory(snapshot):
@@ -1023,24 +1032,26 @@ async def _tachie_reaction(args: dict, *, shake: bool) -> dict:
     if expected_timeline is not None and expected_timeline != timeline_id:
         return {"success": False, "error_code": "TACHIE_TIMELINE_CHANGED"}
     item = matches[0]
+    item_start = integer(item.get("frame"), "tachie frame")
     voice_frame = None
     if voice_id is not None:
         voice = _tachie_voice_item(items, voice_id)
         if voice is None:
             return {"success": False, "error_code": "VOICE_ITEM_NOT_FOUND"}
         voice_frame = integer(voice.get("frame"), "voice frame")
-        at = integer(voice_frame - integer(item.get("frame"), "tachie frame") + at, "reaction at")
+        at = integer(voice_frame - item_start + at, "reaction at")
     revision = item.get("revision")
     if not isinstance(revision, str) or not revision:
         return {"success": False, "error_code": "TACHIE_REVISION_UNAVAILABLE"}
     if expected is not None and expected != revision:
         return {"success": False, "error_code": "REVISION_CONFLICT"}
     length = integer(item.get("length"), "tachie length", 1)
-    if at + duration >= length:
+    if at + duration >= length or item_start + at + duration > MAX_FRAME:
         return {"success": False, "error_code": "JUMP_OUTSIDE_ITEM"}
     key_path = f"/items/keyframes?item_id={quote(item_id, safe='')}&prop={prop}"
     state = await ymm4_get(key_path)
-    keys = _tachie_axis_keys(state, item_id, revision, prop, timeline_id)
+    keys = _tachie_axis_keys(state, item_id, revision, prop, timeline_id, item_start,
+                             require_absolute=not dry_run)
     if keys is None:
         return {"success": False, "error_code": "TACHIE_KEYFRAMES_UNAVAILABLE", "details": state}
     if (len(keys) != 1 or not isinstance(keys[0], dict) or
@@ -1132,7 +1143,8 @@ async def _tachie_reaction(args: dict, *, shake: bool) -> dict:
     except (httpx.HTTPError, ValueError) as exc:
         return {"success": False, "error_code": "TACHIE_JUMP_VERIFY_UNKNOWN", "error": str(exc),
                 "applied": applied, "backup_path": backup, "outcome_unknown": True}
-    found = _tachie_axis_keys(checked, item_id, revision, prop, timeline_id)
+    found = _tachie_axis_keys(checked, item_id, revision, prop, timeline_id, item_start,
+                              require_absolute=True)
     expected_curve = {0: baseline}
     expected_curve.update((point["at"], point["value"]) for point in points)
     try:
