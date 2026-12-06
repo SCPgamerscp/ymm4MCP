@@ -114,7 +114,7 @@ class ScriptSnapshotTests(unittest.IsolatedAsyncioTestCase):
                 ({"frame": 1, "revision": "moved"}, "APPEND_OVERLAP"),
                 ({"frame": 25, "revision": "moved"}, "APPEND_OVERLAP"),
                 ({"frame": 25, "layer": 1}, None),
-                ({"frame": 30, "revision": "moved"}, None),
+                ({"frame": 30, "revision": "moved"}, "APPEND_ORDER_CHANGED"),
                 ({}, None),
                 ({"length": None}, "APPEND_TIMING_UNAVAILABLE")):
             readback = {"items": [voice, {**existing, **changes}],
@@ -136,6 +136,37 @@ class ScriptSnapshotTests(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual(result["verification_failures"][0]["item_id"], "native:existing")
                     self.assertEqual(result["details"], [receipt])
                     self.assertNotIn("verified", result)
+
+    async def test_append_readback_preserves_gap_for_preexisting_items(self):
+        existing = {"item_id": "native:existing", "revision": "r0", "frame": 0,
+                    "layer": 1, "length": 20}
+        receipt = {"success": True, "item_id": "native:voice", "revision": "r1",
+                   "frame": 25, "layer": 0, "length": 5}
+        second = {**receipt, "item_id": "native:second", "layer": 1, "frame": 35}
+        voices = [{**receipt, "type": "VoiceItem", "text": "hello"},
+                  {**second, "type": "VoiceItem", "text": "world"}]
+        for other, should_pass in (
+            (existing, True),
+            ({**existing, "length": 22}, False),
+            ({**existing, "item_id": "native:concurrent", "frame": 40}, True),
+        ):
+            with (self.subTest(other=other),
+                  patch.object(server, "ymm4_get", AsyncMock(side_effect=[
+                      {"characters": [{"name": "A"}]}, {"items": [existing]},
+                      {"items": [*voices, other]},
+                  ])), patch.object(server, "ymm4_post", AsyncMock(side_effect=[receipt, second])) as post):
+                result = await server.dispatch({
+                    "action": "add_script", "append_after_existing": True, "gap": 5,
+                    "lines": [{"text": "hello", "character": "A", "layer": 0},
+                              {"text": "world", "character": "A", "layer": 1}],
+                })
+                self.assertEqual(post.await_count, 2)
+                if should_pass:
+                    self.assertTrue(result["verified"], result)
+                else:
+                    self.assertEqual(result.get("error_code"), "SCRIPT_VERIFY_FAILED", result)
+                    self.assertEqual(result["verification_failures"][0]["reason"], "APPEND_ORDER_CHANGED")
+                    self.assertEqual(result["details"], [receipt, second])
 
     async def test_append_rejects_readback_from_a_different_timeline_even_with_the_same_item(self):
         original = {"items": [], "count": 0, "timeline_id": "timeline:" + "a" * 32}

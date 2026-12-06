@@ -45,17 +45,7 @@ try {
     function Invoke-RestMethod {
         [CmdletBinding()]
         param([string]$Uri, [int]$TimeoutSec)
-        if ($Uri -cne 'https://api.github.com/repos/manju-summoner/YukkuriMovieMaker4/releases/tags/v4.57.0.1' -or
-            $TimeoutSec -ne 30) {
-            throw 'Downloader must resolve a pinned official YMM4 release with a timeout'
-        }
-        return @{
-            tag_name = 'v4.57.0.1'
-            assets = @(
-                @{ name = 'YukkuriMovieMaker_v4.57.0.1.zip' }
-                @{ name = 'YukkuriMovieMaker_v4.57.0.1_Lite.zip' }
-            )
-        }
+        throw "Unexpected GitHub REST API request: $Uri"
     }
 
     # Function shadowing deliberately replaces the HTTP transport only. The

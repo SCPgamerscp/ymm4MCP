@@ -35,9 +35,10 @@ def verify_added_lines(receipts, lines, items):
     return failures
 
 
-def verify_append_placement(receipts, items):
-    """Check confirmed, sequential additions against other items on their layers."""
+def verify_append_placement(receipts, items, *, existing_item_ids, gap):
+    """Check the append boundary and overlaps on the requested layers."""
     added_ids = {receipt["item_id"] for receipt in receipts}
+    first_frame = receipts[0]["frame"]
     spans_by_layer = {}
     for receipt in receipts:
         start = receipt["frame"]
@@ -69,6 +70,9 @@ def verify_append_placement(receipts, items):
         if insertion and spans[insertion - 1][1] > start:
             return {"reason": "APPEND_OVERLAP", "item_id": item_id, "layer": layer,
                     "voice_item_id": spans[insertion - 1][2]}
+        if isinstance(item_id, str) and item_id in existing_item_ids and end + gap > first_frame:
+            return {"reason": "APPEND_ORDER_CHANGED", "item_id": item_id, "layer": layer,
+                    "end_frame": end, "required_gap": gap, "first_voice_frame": first_frame}
     return None
 
 

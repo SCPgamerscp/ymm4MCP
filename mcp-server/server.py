@@ -1784,8 +1784,9 @@ async def add_script(args: dict, *, expected_snapshot: str | None = None,
         return failure
     timeline_id = snapshot.get("timeline_id")
     items = snapshot["items"]
-    seen_item_ids = {item["item_id"] for item in items
-                     if isinstance(item, dict) and isinstance(item.get("item_id"), str)}
+    existing_item_ids = {item["item_id"] for item in items
+                         if isinstance(item, dict) and isinstance(item.get("item_id"), str)}
+    seen_item_ids = existing_item_ids.copy()
     if append:
         start = _script_append_start(plan, args, items)
         if isinstance(start, dict):
@@ -1850,7 +1851,8 @@ async def add_script(args: dict, *, expected_snapshot: str | None = None,
                 "outcome_unknown": True, "rolled_back": False}
     failures = script_guard.verify_added_lines(results, plan["details"], snapshot["items"])
     if append and not failures:
-        conflict = script_guard.verify_append_placement(results, snapshot["items"])
+        conflict = script_guard.verify_append_placement(
+            results, snapshot["items"], existing_item_ids=existing_item_ids, gap=gap)
         if conflict is not None:
             failures.append(conflict)
     if failures:
