@@ -1849,6 +1849,10 @@ async def add_script(args: dict, *, expected_snapshot: str | None = None,
                 "added": len(results), "details": results, "verification": snapshot,
                 "outcome_unknown": True, "rolled_back": False}
     failures = script_guard.verify_added_lines(results, plan["details"], snapshot["items"])
+    if append and not failures:
+        conflict = script_guard.verify_append_placement(results, snapshot["items"])
+        if conflict is not None:
+            failures.append(conflict)
     if failures:
         return {"success": False, "error_code": "SCRIPT_VERIFY_FAILED",
                 "error": "追加結果と現在のタイムラインが一致しません。itemsを確認してください",

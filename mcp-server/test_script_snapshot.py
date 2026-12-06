@@ -102,6 +102,41 @@ class ScriptSnapshotTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([entry.args[1]["expected_timeline_id"] for entry in post.await_args_list],
                          [timeline_id, timeline_id])
 
+    async def test_append_readback_checks_for_overlaps_with_other_items(self):
+        timeline_id = "timeline:" + "a" * 32
+        existing = {"item_id": "native:existing", "revision": "before",
+                    "frame": 0, "layer": 0, "length": 20}
+        original = {"items": [existing], "count": 1, "timeline_id": timeline_id}
+        receipt = {"success": True, "item_id": "native:voice", "revision": "r1",
+                   "frame": 20, "layer": 0, "length": 10}
+        voice = {**receipt, "type": "VoiceItem", "text": "hello"}
+        for changes, expected_failure in (
+                ({"frame": 1, "revision": "moved"}, "APPEND_OVERLAP"),
+                ({"frame": 25, "revision": "moved"}, "APPEND_OVERLAP"),
+                ({"frame": 25, "layer": 1}, None),
+                ({"frame": 30, "revision": "moved"}, None),
+                ({}, None),
+                ({"length": None}, "APPEND_TIMING_UNAVAILABLE")):
+            readback = {"items": [voice, {**existing, **changes}],
+                        "count": 2, "timeline_id": timeline_id}
+            with (self.subTest(changes=changes),
+                  patch.object(server, "ymm4_get", AsyncMock(side_effect=[
+                      {"characters": [{"name": "A"}]}, original, readback])),
+                  patch.object(server, "ymm4_post", AsyncMock(return_value=receipt)) as post):
+                result = await server.dispatch({
+                    "action": "add_script", "append_after_existing": True,
+                    "lines": [{"text": "hello", "character": "A"}],
+                })
+                post.assert_awaited_once()
+                if expected_failure is None:
+                    self.assertTrue(result["verified"], result)
+                else:
+                    self.assertEqual(result["error_code"], "SCRIPT_VERIFY_FAILED")
+                    self.assertEqual(result["verification_failures"][0]["reason"], expected_failure)
+                    self.assertEqual(result["verification_failures"][0]["item_id"], "native:existing")
+                    self.assertEqual(result["details"], [receipt])
+                    self.assertNotIn("verified", result)
+
     async def test_append_rejects_readback_from_a_different_timeline_even_with_the_same_item(self):
         original = {"items": [], "count": 0, "timeline_id": "timeline:" + "a" * 32}
         added = {"success": True, "item_id": "native:one", "revision": "r1",

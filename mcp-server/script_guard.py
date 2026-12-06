@@ -1,10 +1,11 @@
 """Optional optimistic snapshot check for script placement."""
+from bisect import bisect_left
 import hashlib
 import re
 
 import editplan
 import quality_guard
-from editing import plan_script
+from editing import integer, plan_script
 from scene_media import is_known_item_type
 
 
@@ -32,6 +33,43 @@ def verify_added_lines(receipts, lines, items):
             failures.append({"id": detail["id"], "item_id": detail["item_id"],
                              "reason": "STATE_MISMATCH", "fields": mismatches})
     return failures
+
+
+def verify_append_placement(receipts, items):
+    """Check confirmed, sequential additions against other items on their layers."""
+    added_ids = {receipt["item_id"] for receipt in receipts}
+    spans_by_layer = {}
+    for receipt in receipts:
+        start = receipt["frame"]
+        spans_by_layer.setdefault(receipt["layer"], []).append(
+            (start, start + receipt["length"], receipt["item_id"]))
+
+    for index, item in enumerate(items):
+        if not isinstance(item, dict):
+            return {"reason": "APPEND_TIMING_UNAVAILABLE", "item_index": index}
+        item_id = item.get("item_id")
+        if isinstance(item_id, str) and item_id in added_ids:
+            continue
+        try:
+            layer = integer(item.get("layer"), "item layer")
+            spans = spans_by_layer.get(layer)
+            if spans is None:
+                continue
+            start = integer(item.get("frame"), "item frame")
+            length = integer(item.get("length"), "item length", 1)
+            end = integer(start + length, "item end")
+            quality_guard.validate_reported_end_frame(item, f"items[{index}]")
+        except ValueError:
+            return {"reason": "APPEND_TIMING_UNAVAILABLE", "item_id": item_id,
+                    "item_index": index}
+
+        # Voice writes advance by their actual lengths, so their spans are
+        # sorted and disjoint. Only the last span starting before end matters.
+        insertion = bisect_left(spans, end, key=lambda span: span[0])
+        if insertion and spans[insertion - 1][1] > start:
+            return {"reason": "APPEND_OVERLAP", "item_id": item_id, "layer": layer,
+                    "voice_item_id": spans[insertion - 1][2]}
+    return None
 
 
 async def read_snapshot(get, expected=None, *, expected_timeline_id=None):
