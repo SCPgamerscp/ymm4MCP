@@ -1888,7 +1888,7 @@ async def _partial_edit_result(plan, *, error_code, error, failed_id, failed_ind
     return result
 
 
-async def _edit_plan_project_problem(expected: dict) -> dict | None:
+async def _edit_plan_project_problem(expected: dict, expected_timeline_id: str | None) -> dict | None:
     try:
         project = await ymm4_get("/project")
     except (httpx.HTTPError, ValueError):
@@ -1898,6 +1898,13 @@ async def _edit_plan_project_problem(expected: dict) -> dict | None:
             "error" not in project and "error_code" not in project and
             project.get("outcome_unknown", False) is False and
             all(type(value) is int and value == expected[key] for key, value in actual.items())):
+        timeline_id = project.get("timeline_id")
+        if (expected_timeline_id is not None or "timeline_id" in project) and (
+                not isinstance(timeline_id, str) or re.fullmatch(r"timeline:[0-9a-f]{32}", timeline_id) is None
+                or timeline_id != expected_timeline_id):
+            return {"code": "PROJECT_TIMELINE_MISMATCH", "severity": "error",
+                    "expected_timeline_id": expected_timeline_id, "actual_timeline_id": timeline_id,
+                    "message": "プロジェクト設定を取得したタイムラインが編集対象と一致しません"}
         return None
     return {"code": "PROJECT_SETTINGS_MISMATCH", "severity": "error",
             "expected": expected, "actual": actual,
@@ -1995,7 +2002,7 @@ async def _run_edit_plan(
         replay = editplan.replay_record(plan, items, record)
         if replay:
             if replay["success"] and check_project:
-                problem = await _edit_plan_project_problem(plan["project"])
+                problem = await _edit_plan_project_problem(plan["project"], snapshot.get("timeline_id"))
                 if problem is not None:
                     return {"success": False, "error_code": problem["code"], "details": problem,
                             "rolled_back": False}
@@ -2022,7 +2029,7 @@ async def _run_edit_plan(
                                     "message": "YMM4側で素材ファイルの存在を確認できません"})
     preview["passed"] = not any(w.get("severity") == "error" for w in preview["warnings"])
     if check_project:
-        problem = await _edit_plan_project_problem(plan["project"])
+        problem = await _edit_plan_project_problem(plan["project"], snapshot.get("timeline_id"))
         if problem is not None:
             preview["warnings"].append(problem)
             preview["passed"] = False

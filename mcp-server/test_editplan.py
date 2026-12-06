@@ -658,6 +658,28 @@ class EditPlanDispatchTests(unittest.IsolatedAsyncioTestCase):
                 else:
                     self.assertEqual(result["error_code"], "PROJECT_SETTINGS_MISMATCH")
 
+    async def test_checked_replay_requires_the_same_live_timeline(self):
+        args = {**one_text_plan(), "check_project_settings": True}
+        timeline = "timeline:" + "a" * 32
+        project = editplan.parse_plan(args)["project"]
+        current = {"timeline_id": timeline, "count": 1, "items": [
+            {"item_id": "native:caption", "revision": "r1", "type": "TextItem",
+             "frame": 0, "layer": 1, "length": 10, "text": "hello"},
+        ]}
+        for expected, matches in ((timeline, True), ("timeline:" + "b" * 32, False)):
+            with (self.subTest(expected=expected),
+                  patch.object(server, "ymm4_get", AsyncMock(side_effect=[
+                      {"characters": []}, current, {"bindings": [one_text_record()]},
+                      {"success": True, **project, "timeline_id": expected},
+                  ])), patch.object(server, "ymm4_post", new_callable=AsyncMock) as post):
+                result = await server.dispatch({"action": "reconcile_edit", **args})
+                self.assertIs(result["success"], matches, result)
+                if matches:
+                    self.assertTrue(result["replayed"])
+                else:
+                    self.assertEqual(result["error_code"], "PROJECT_TIMELINE_MISMATCH")
+                post.assert_not_awaited()
+
     async def test_missing_host_source_is_reported_before_any_mutation(self):
         async def get(path):
             if path == "/characters":
@@ -1104,6 +1126,20 @@ class EditPlanDispatchTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("control/checkpoint", prompt.messages[0].content.text)
         self.assertIn("control/rollback", prompt.messages[0].content.text)
 
+    async def test_project_settings_cannot_verify_another_live_timeline(self):
+        args = {**one_text_plan(), "check_project_settings": True}
+        project = editplan.parse_plan(args)["project"]
+        timeline = "timeline:" + "a" * 32
+        current = {"items": [], "count": 0, "timeline_id": timeline}
+        for variant in ({}, {"timeline_id": "timeline:" + "b" * 32}, {"timeline_id": None}):
+            with (self.subTest(variant=variant),
+                  patch.object(server, "ymm4_get", AsyncMock(side_effect=[
+                      {"characters": []}, current, {"bindings": []},
+                      {"success": True, **project, **variant},
+                  ])), patch.object(server, "ymm4_post", new_callable=AsyncMock) as post):
+                result = await server.dispatch({"action": "apply_edit", **args})
+                self.assertEqual(result.get("error_code"), "PROJECT_TIMELINE_MISMATCH", result)
+                post.assert_not_awaited()
 
 if __name__ == "__main__":
     unittest.main()
