@@ -303,6 +303,28 @@ class RealFfmpegExportQaTests(unittest.TestCase):
         self.assertEqual(scanned["full_audio_peaks"],
                          [{"stream_ordinal": 0, "peak_dbfs": failures[0]["peak_dbfs"]}])
 
+    def test_sample_audio_peak_excludes_samples_past_the_window_end(self):
+        video = Path(self.directory.name) / "peak-just-after-sample.mov"
+        subprocess.run([
+            "ffmpeg", "-hide_banner", "-loglevel", "error", "-nostdin", "-y",
+            "-f", "lavfi", "-i", "testsrc2=s=64x64:r=10:d=6",
+            "-f", "lavfi", "-i",
+            "aevalsrc='0.02*sin(2*PI*440*t)+0.8*between(t,1.001,1.007)':s=48000:d=6",
+            "-c:v", "mpeg4", "-c:a", "pcm_s16le", str(video),
+        ], check=True, capture_output=True, timeout=30)
+        options = dict(sample_seconds=1, max_audio_peak_dbfs=-15)
+        sampled = qa.inspect(str(video), **options)
+        self.assertEqual(sampled["samples"][0],
+                         {"start_seconds": 0.0, "duration_seconds": 1.0})
+        self.assertTrue(sampled["passed"], sampled)
+        self.assertLess(sampled["audio_peak_db"], -30)
+
+        scanned = qa.inspect(str(video), full_decode=True, full_signal_scan=True, **options)
+        self.assertFalse(scanned["passed"], scanned)
+        issue_codes = {issue["code"] for issue in scanned["issues"]}
+        self.assertIn("EXPORT_FULL_AUDIO_PEAK_TOO_HIGH", issue_codes)
+        self.assertNotIn("EXPORT_SAMPLE_AUDIO_PEAK_TOO_HIGH", issue_codes)
+
     def test_full_signal_scan_accepts_silence_under_a_peak_ceiling(self):
         report = self.inspect(full_decode=True, full_signal_scan=True, max_audio_peak_dbfs=-6)
         self.assertTrue(report["passed"], report)

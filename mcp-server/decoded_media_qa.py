@@ -1532,6 +1532,7 @@ def inspect(path, *, require_audio=True, sample_seconds=8, full_decode=False,
         if length <= 0:
             continue
         seek_seconds = format(start, ".6f")
+        sample_length = format(length, ".6f")
         samples.append({"start_seconds": round(start, 6), "duration_seconds": round(length, 6)})
         # A successful first track cannot certify another broken track.
         for kind, ordinal, stream in (
@@ -1586,8 +1587,12 @@ def inspect(path, *, require_audio=True, sample_seconds=8, full_decode=False,
                                  f"asetpts=PTS-{seek_seconds}/TB,{signal_filter}")
             else:
                 command.extend(("-ss", seek_seconds))
+                if kind == "audio":
+                    # Output -t cuts after filters have seen the final decoded
+                    # packet. Trim its samples before measuring peaks or silence.
+                    signal_filter = f"atrim=end={sample_length},{signal_filter}"
             command.extend([
-                "-i", str(target), "-t", format(length, ".6f"),
+                "-i", str(target), "-t", sample_length,
                 "-map", (f"0:{stream['index']}" if kind == "video" and has_cover_art
                          else f"0:v:{ordinal}" if kind == "video"
                          else f"0:a:{ordinal}"),
