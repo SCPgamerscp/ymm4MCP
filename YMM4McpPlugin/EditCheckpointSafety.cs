@@ -161,6 +161,8 @@ namespace YMM4McpPlugin
         internal static string ComputeBackupSha256(string path)
         {
             using var stream = File.OpenRead(path);
+            if (stream.Length == 0)
+                throw new InvalidDataException("Cannot create a checkpoint backup from an empty project.");
             return Convert.ToHexString(SHA256.HashData(stream));
         }
 

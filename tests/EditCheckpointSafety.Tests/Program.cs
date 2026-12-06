@@ -1,3 +1,4 @@
+using System.Security.Cryptography;
 using YMM4McpPlugin;
 
 static void Check(bool condition, string message)
@@ -290,8 +291,9 @@ if (OperatingSystem.IsWindows())
         Check(!IsRestorable(backup, checkpointId, project, project, hash),
             "modified backup with identical length and timestamp must fail");
         File.WriteAllText(backup, "");
-        Check(!IsRestorable(backup, checkpointId, project, project, hash),
-            "empty backups must not be opened");
+        string emptyHash = Convert.ToHexString(SHA256.HashData(Array.Empty<byte>()));
+        Check(!IsRestorable(backup, checkpointId, project, project, emptyHash),
+            "legacy empty backups must not be opened even when their expected digest matches");
         File.Delete(backup);
         Check(!IsRestorable(backup, checkpointId, project, project, hash),
             "missing backups must not be opened");
@@ -360,6 +362,15 @@ try
     catch (FileNotFoundException) { }
     Check(!File.Exists(failed), "failed copy published a backup file");
     Check(!Directory.EnumerateFiles(root, "*.tmp").Any(), "temporary file leaked after failure");
+
+    File.WriteAllBytes(source, Array.Empty<byte>());
+    string empty = Path.Combine(root, "empty-backup.ymmp");
+    bool emptyRejected = false;
+    try { EditCheckpointSafety.CopyBackupVerified(source, empty); }
+    catch (InvalidDataException) { emptyRejected = true; }
+    Check(emptyRejected, "an empty saved project must not be published as a restorable checkpoint");
+    Check(!File.Exists(empty), "an empty project left a published backup");
+    Check(!Directory.EnumerateFiles(root, "*.tmp").Any(), "temporary file leaked after rejecting an empty project");
 }
 finally
 {
