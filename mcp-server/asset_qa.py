@@ -148,15 +148,18 @@ async def inspect_timeline_assets(snapshot: object, get) -> dict:
     unknown = []
     for index, item in enumerate(snapshot["items"]):
         kind = item.get("type")
-        if not scene_media.is_valid_item_type_name(kind):
+        if not scene_media._safe_item_type(kind):
             return {"success": False, "error_code": "ASSET_ITEM_TYPE_UNAVAILABLE", "index": index}
-        if not scene_media.is_known_item_type(kind, ("videoitem", "audioitem", "imageitem")):
+        classifiable = scene_media.is_valid_item_type_name(kind)
+        if classifiable and not scene_media.is_known_item_type(kind, ("videoitem", "audioitem", "imageitem")):
             continue
         item_id = item.get("item_id")
         if not _valid_item_id(item_id):
             return {"success": False, "error_code": "ASSET_ITEM_ID_UNAVAILABLE", "index": index}
         path = item.get("source_path")
-        if not _valid_source_path(path):
+        # A readable custom type may still use media. Keep checking the known
+        # sources and leave this item's contribution to the report unverified.
+        if not classifiable or not _valid_source_path(path):
             unknown.append(item_id)
             continue
         sources.setdefault(source_path_key(path),

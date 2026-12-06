@@ -167,7 +167,7 @@ class MissingAssetTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(host.await_count, 4)
 
     async def test_unreadable_type_cannot_certify_timeline_assets(self):
-        for fields in ({}, {"type": None}, {"type": 2}, {"type": "Other..VideoItem"},
+        for fields in ({}, {"type": None}, {"type": 2},
                        {"type": " VideoItem "}, {"type": "Video\u200bItem"}):
             with self.subTest(fields=fields):
                 snapshot = {"count": 2, "items": [
@@ -180,6 +180,30 @@ class MissingAssetTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(result["error_code"], "ASSET_ITEM_TYPE_UNAVAILABLE")
                 self.assertEqual(result["index"], 1)
                 get.assert_awaited_once_with("/items")
+
+    async def test_unclassifiable_type_preserves_other_asset_checks(self):
+        source = "C:/Media/missing.mp4"
+        unknown_types = ("MarkerItem`1", "字幕Item", "Other..VideoItem")
+        snapshot = {"count": 1 + len(unknown_types), "items": [
+            {"item_id": "video", "type": "VideoItem", "source_path": source},
+            *({"item_id": f"custom:{index}", "type": kind}
+              for index, kind in enumerate(unknown_types)),
+        ]}
+        with patch.object(server, "ymm4_get", AsyncMock(side_effect=[
+            snapshot, {"success": True, "exists": False, "path": source},
+        ])) as get:
+            result = await server.dispatch({"action": "get_info", "sub_action": "missing_assets"})
+
+        self.assertTrue(result["success"], result)
+        self.assertFalse(result["complete"])
+        self.assertEqual(result["checked_count"], 1)
+        self.assertEqual(result["missing"], [{"path": source, "item_ids": ["video"]}])
+        self.assertEqual(result["unknown_source_item_ids"], ["custom:0", "custom:1", "custom:2"])
+        self.assertEqual(get.await_count, 2)
+        report = server.asset_qa.report(result)
+        self.assertFalse(report["passed"])
+        self.assertEqual([issue["code"] for issue in report["issues"]],
+                         ["ASSET_MISSING", "ASSET_SOURCE_UNKNOWN"])
 
     async def test_unknown_suffix_type_does_not_create_false_missing_asset(self):
         snapshot = {"success": True, "items": [
