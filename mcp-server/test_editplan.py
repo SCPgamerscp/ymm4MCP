@@ -1525,6 +1525,33 @@ class EditPlanDispatchTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result["conflicts"][0]["reason"], "MEDIA_TYPE_UNVERIFIED")
         post.assert_not_awaited()
 
+    async def test_replay_rejects_bound_text_and_voice_at_different_placements(self):
+        text = {"item_id": "native:caption", "type": "TextItem", "text": "hello",
+                "frame": 0, "layer": 1, "length": 10, "revision": "r1"}
+        voice_plan = {**one_voice_plan(frame=0, length=15), "idempotency_key": "bound-voice"}
+        for args, current, changed_fields in (
+            (one_text_plan(), text, ("frame", "layer", "length")),
+            (voice_plan, voice_item(), ("frame", "layer")),
+        ):
+            planned = editplan.flatten_items(editplan.parse_plan(args))[0]
+            record = {"idempotency_key": args["idempotency_key"],
+                      "plan_hash": editplan.plan_hash(editplan.parse_plan(args)),
+                      "items": [{"id": planned["id"], "item_id": current["item_id"], "revision": "r1"}]}
+            for action in ("apply_edit", "reconcile_edit"):
+                for field in (None, *changed_fields):
+                    observed = {**current, field: current[field] + 1} if field else current
+                    get, writes = self._patches([observed], [{"name": "ゆっくり霊夢"}],
+                                                {"success": True}, [record])
+                    with self.subTest(kind=planned["kind"], action=action, field=field), get, writes as post:
+                        result = await server.dispatch({"action": action, **args})
+                        post.assert_not_awaited()
+                        if field is None:
+                            self.assertTrue(result["replayed"], result)
+                        else:
+                            self.assertEqual(result.get("error_code"), "EDIT_STATE_CONFLICT", result)
+                            self.assertEqual(result["conflicts"][0]["reason"], "TEXT_PLACEMENT_MISMATCH")
+                            self.assertEqual(result["conflicts"][0]["fields"], [field])
+
     async def test_retry_after_mismatch_stops_without_adding(self):
         current = [{"item_id": "native:caption", "revision": "r1", "type": "TextItem",
                     "text": "hello", "frame": 5, "layer": 1, "length": 10}]

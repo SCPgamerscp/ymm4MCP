@@ -462,6 +462,22 @@ def binding_conflict(plan, current_items, record):
         elif fields := text_item_mismatches(item["kind"], item.get("text"), current):
             changed.append({"id": item["id"], "item_id": bound["item_id"],
                             "reason": "TEXT_CONTENT_UNVERIFIED", "fields": fields})
+        elif "text" in item:
+            try:
+                observed_next_frame(current, plan["gap"])
+                layer = integer(current.get("layer"), "actual layer")
+            except ValueError:
+                # Keep the existing diagnostics for unavailable timing.
+                continue
+            fields = _placement_mismatches(item, current)
+            if item["kind"] == "voice" and "length" in fields:
+                # The host chooses the duration of synthesized dialogue.
+                fields.remove("length")
+            if layer != item["layer"]:
+                fields.append("layer")
+            if fields:
+                changed.append({"id": item["id"], "item_id": bound["item_id"],
+                                "reason": "TEXT_PLACEMENT_MISMATCH", "fields": fields})
     if changed:
         return {
             "success": False, "error_code": "EDIT_STATE_CONFLICT",
