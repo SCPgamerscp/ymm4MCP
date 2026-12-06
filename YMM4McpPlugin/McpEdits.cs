@@ -114,6 +114,7 @@ namespace YMM4McpPlugin
                         endFrame = (long)info.frame + info.length,
                         type = info.type,
                         text = info.text,
+                        source = GetPropObj(info.item, "FilePath")?.ToString(),
                     });
                 }
                 return items;
