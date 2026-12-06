@@ -123,6 +123,12 @@ if ($CheckConnection -and -not $ConfigureClaudeDesktop) {
     }
 }
 
+function Get-ClaudeConfigHash([string]$path) {
+    if (Test-Path -LiteralPath $path) {
+        return (Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash
+    }
+}
+
 if ($ConfigureClaudeDesktop) {
     if (-not $env:APPDATA) { throw 'APPDATA が見つかりません。Claude Desktop の設定場所を確認してください。' }
     $configPaths = @((Join-Path $env:APPDATA 'Claude\claude_desktop_config.json'))
@@ -143,11 +149,26 @@ if ($ConfigureClaudeDesktop) {
     # Store install must not silently leave the classic install half-updated.
     $updates = New-Object System.Collections.ArrayList
     $committed = New-Object System.Collections.ArrayList
+    $originalHashes = @{}
     try {
         foreach ($configPath in $configPaths) {
             $exists = Test-Path -LiteralPath $configPath
+            $originalHashes[$configPath] = $null
             if ($exists) {
-                $config = Get-Content -LiteralPath $configPath -Raw -Encoding UTF8 | ConvertFrom-Json
+                # Hash the same bytes used to parse the configuration.
+                $source = [IO.MemoryStream]::new([IO.File]::ReadAllBytes($configPath))
+                try {
+                    $originalHashes[$configPath] = (Get-FileHash -InputStream $source -Algorithm SHA256).Hash
+                    $source.Position = 0
+                    $reader = [IO.StreamReader]::new($source)
+                    try {
+                        $config = $reader.ReadToEnd() | ConvertFrom-Json
+                    } finally {
+                        $reader.Dispose()
+                    }
+                } finally {
+                    $source.Dispose()
+                }
                 if ($null -eq $config -or $config -isnot [pscustomobject] -or
                     ($null -ne $config.mcpServers -and $config.mcpServers -isnot [pscustomobject])) {
                     throw "Claude Desktop の設定は JSON オブジェクトである必要があります: $configPath"
@@ -223,6 +244,15 @@ if ($ConfigureClaudeDesktop) {
             [void]$updates.Add($update)
             $json = $config | ConvertTo-Json -Depth 100
             [IO.File]::WriteAllText($tempPath, $json, [System.Text.UTF8Encoding]::new($false))
+            $update | Add-Member -NotePropertyName UpdatedHash -NotePropertyValue (Get-ClaudeConfigHash $tempPath)
+        }
+
+        # Connection probes can take time. Recheck even the profiles that
+        # appeared up to date before claiming the verified configuration.
+        foreach ($configPath in $configPaths) {
+            if ((Get-ClaudeConfigHash $configPath) -cne $originalHashes[$configPath]) {
+                throw "確認中に Claude Desktop の設定が変更されました: $configPath"
+            }
         }
 
         try {
@@ -234,6 +264,12 @@ if ($ConfigureClaudeDesktop) {
                     [IO.File]::Move($update.Temp, $update.Path)
                 }
                 [void]$committed.Add($update)
+                # Replace saved the actual displaced file. Use it to detect
+                # an edit that landed between the earlier check and Replace.
+                if ($update.Existed -and
+                    (Get-ClaudeConfigHash $update.Backup) -cne $originalHashes[$update.Path]) {
+                    throw "更新直前に Claude Desktop の設定が変更されました: $($update.Path)"
+                }
 
                 # CI-only fault injection verifies rollback across both configs.
                 if ($env:CI -eq 'true' -and
@@ -248,6 +284,9 @@ if ($ConfigureClaudeDesktop) {
             for ($i = $committed.Count - 1; $i -ge 0; $i--) {
                 $update = $committed[$i]
                 try {
+                    if ((Get-ClaudeConfigHash $update.Path) -cne $update.UpdatedHash) {
+                        throw '更新後に別の変更があったため、現在の設定を保持しました。'
+                    }
                     if ($update.Existed) {
                         $restoreTemp = "$($update.Path).restore.$([guid]::NewGuid().ToString('N'))"
                         try {
