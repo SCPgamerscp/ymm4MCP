@@ -269,7 +269,7 @@ class DuckingDispatchTests(unittest.IsolatedAsyncioTestCase):
                     "animations": [{"prop": "Volume", "keyframes": receipts[-1]["keyframes"]}]}
         final_items = {**ITEMS, "items": [{**ITEMS["items"][0], "revision": "r5"}, ITEMS["items"][1]]}
         gets = [ITEMS, KEYS, {"success": True, "isSaved": True, "projectPath": "C:/Projects/episode.ymmp"},
-                ITEMS, KEYS, verified, final_items]
+                ITEMS, KEYS, {**verified, "ducking_inventory": final_items}]
         posts = [{"success": True, "backup_path": "C:/backup/cp.ymmp", "project_path": "C:/Projects/episode.ymmp"},
                  *receipts]
         with patch.object(server, "ymm4_get", AsyncMock(side_effect=gets)), \
@@ -300,7 +300,7 @@ class DuckingDispatchTests(unittest.IsolatedAsyncioTestCase):
         final_items = {**ITEMS, "items": [{**ITEMS["items"][0], "revision": "r5"}, ITEMS["items"][1]]}
         project_path = "C:/Projects/episode.ymmp"
         gets = [ITEMS, KEYS, {"success": True, "isSaved": True, "projectPath": project_path},
-                ITEMS, KEYS, verified, final_items]
+                ITEMS, KEYS, {**verified, "ducking_inventory": final_items}]
         posts = [{"success": True, "backup_path": "C:/backup/cp.ymmp", "project_path": project_path},
                  *receipts]
         with (patch.object(server, "ymm4_get", AsyncMock(side_effect=gets)),

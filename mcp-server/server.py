@@ -984,7 +984,7 @@ async def run_bgm_ducking(args: dict) -> dict:
         revision = changed["revision"]
         volume_revision = next_volume_revision
     try:
-        checked = await ymm4_get(key_path)
+        checked = await ymm4_get(key_path + "&include_ducking_inventory=1")
     except Exception as exc:
         return {"success": False, "error_code": "BGM_DUCKING_VERIFY_UNKNOWN",
                 "error": str(exc), "applied": applied, "backup_path": backup,
@@ -1005,12 +1005,8 @@ async def run_bgm_ducking(args: dict) -> dict:
         if verified_project != expected_project:
             return {"success": False, "error_code": "BGM_DUCKING_VERIFY_FAILED", "check": "project",
                     "applied": applied, "backup_path": backup, "outcome_unknown": True}
-    try:
-        final_inventory = await ymm4_get("/items")
-    except (httpx.HTTPError, ValueError) as exc:
-        return {"success": False, "error_code": "BGM_DUCKING_VERIFY_UNKNOWN", "check": "timeline",
-                "error": str(exc), "applied": applied, "backup_path": backup, "outcome_unknown": True}
-    inventory_issue = _ducking_final_inventory_issue(final_inventory, bgm, revision, timeline_id, voice_timing)
+    inventory_issue = _ducking_final_inventory_issue(
+        checked.get("ducking_inventory"), bgm, revision, timeline_id, voice_timing)
     if inventory_issue is not None:
         code, check = inventory_issue
         return {"success": False, "error_code": code, "check": check, "applied": applied,

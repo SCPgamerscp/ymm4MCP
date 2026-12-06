@@ -247,7 +247,7 @@ class DuckingHostIdentityTests(unittest.IsolatedAsyncioTestCase):
             project = {"success": True, "isSaved": True, "projectPath": BACKUP["project_path"]}
         gets = [ITEMS, KEYS, project, KEYS]
         if final_readback is not None:
-            gets.extend([final_readback, final_inventory])
+            gets.append({**final_readback, "ducking_inventory": final_inventory})
         args = {"action": "duck_bgm", "bgm_item_id": "bgm:1", "dry_run": False}
         if selection is not None:
             args["voice_item_ids"] = selection
@@ -397,6 +397,33 @@ class DuckingHostIdentityTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(result["success"])
         self.assertTrue(result["verified"])
         self.assertEqual(len(calls), len(replies) + 1)
+
+    async def test_final_check_reads_volume_and_voice_inventory_in_one_host_request(self):
+        project = {"success": True, "isSaved": True, "projectPath": BACKUP["project_path"]}
+        # The separate inventory request would report the same items and
+        # revisions even if a manual Volume edit occurred after the key read.
+        gets = [ITEMS, KEYS, project, KEYS,
+                {**readback(), "ducking_inventory": FINAL_ITEMS}, FINAL_ITEMS]
+        with (patch.object(server, "ymm4_get", AsyncMock(side_effect=gets)) as get,
+              patch.object(server, "ymm4_post",
+                           AsyncMock(side_effect=[BACKUP, *mutation_receipts()])),
+              patch.object(server.quality_guard, "verify_snapshot",
+                           AsyncMock(return_value=None))):
+            result = await server.dispatch({"action": "duck_bgm", "bgm_item_id": "bgm:1",
+                                            "dry_run": False})
+        self.assertTrue(result["verified"])
+        self.assertEqual(get.await_count, 5)
+        self.assertEqual(get.await_args.args,
+                         ("/items/keyframes?item_id=bgm%3A1&prop=Volume&include_ducking_inventory=1",))
+
+    async def test_separate_inventory_cannot_certify_a_legacy_volume_receipt(self):
+        result, _ = await self._apply(mutation_receipts(), final_readback=readback(),
+                                      final_inventory=None)
+        self.assertEqual(result["error_code"], "BGM_DUCKING_VERIFY_UNKNOWN")
+        self.assertEqual(result["check"], "timeline")
+        self.assertEqual(len(result["applied"]), 4)
+        self.assertEqual(result["backup_path"], BACKUP["backup_path"])
+        self.assertNotIn("verified", result)
 
     async def test_final_inventory_cannot_certify_ducking_after_the_voice_plan_changes(self):
         bgm = FINAL_ITEMS["items"][0]

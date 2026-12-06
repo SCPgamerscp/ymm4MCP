@@ -30,6 +30,8 @@ namespace YMM4McpPlugin
             }
             var (itemId, tf, tl) = selector;
             string prop = req.QueryString["prop"] ?? "";
+            bool includeDuckingInventory = prop == "Volume"
+                && req.QueryString["include_ducking_inventory"] == "1";
             return Application.Current.Dispatcher.Invoke(() =>
             {
                 var vm = GetMainViewModel();
@@ -94,10 +96,15 @@ namespace YMM4McpPlugin
                         continue;
                     }
                 }
+                // Capture the Volume curve and voice timing in the same UI callback.
+                // GetTimelineItems uses Dispatcher.Invoke at Send priority,
+                // which runs inline when already on the dispatcher thread.
+                var duckingInventory = includeDuckingInventory ? GetTimelineItems() : null;
                 return (object)new
                 {
                     success = true,
                     project_path = prop == "Volume" ? CurrentProjectPath() : null,
+                    ducking_inventory = duckingInventory,
                     item_id = identity.id,
                     revision = GetItemRevision(item),
                     identity_persistent = identity.persistent,
