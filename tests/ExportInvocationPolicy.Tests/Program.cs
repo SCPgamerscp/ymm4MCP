@@ -122,19 +122,34 @@ string outputDirectory = Directory.CreateTempSubdirectory("ymm4-export-destinati
 try
 {
     string output = Path.Combine(outputDirectory, "episode.mp4");
-    Check(ExportInvocationPolicy.TryCaptureOutputBaseline(output, false, out var missing) && missing is null,
+    Check(ExportInvocationPolicy.CaptureOutputBaseline(output, false, out var missing) is null && missing is null,
         "A new destination may be used without overwrite");
     File.WriteAllBytes(output, [1, 2, 3]);
-    Check(!ExportInvocationPolicy.TryCaptureOutputBaseline(output, false, out var blocked) && blocked is null,
+    Check(ExportInvocationPolicy.CaptureOutputBaseline(output, false, out var blocked) == "FILE_EXISTS" && blocked is null,
         "A destination created while the job waited or was interrupted must block export");
     Check(File.ReadAllBytes(output).SequenceEqual(new byte[] { 1, 2, 3 }),
         "The no-overwrite check must leave the existing file as-is");
-    Check(ExportInvocationPolicy.TryCaptureOutputBaseline(output, true, out var baseline) &&
+    Check(ExportInvocationPolicy.CaptureOutputBaseline(output, true, out var baseline) is null &&
         baseline == (3L, File.GetLastWriteTimeUtc(output)),
         "An allowed overwrite must retain the previous file's length and timestamp for verification");
     string folder = Directory.CreateDirectory(Path.Combine(outputDirectory, "folder.mp4")).FullName;
-    Check(!ExportInvocationPolicy.TryCaptureOutputBaseline(folder, true, out _),
+    Check(ExportInvocationPolicy.CaptureOutputBaseline(folder, true, out _) == "FILE_EXISTS",
         "An existing directory cannot serve as an export file even with overwrite enabled");
+    string queuedParent = Directory.CreateDirectory(Path.Combine(outputDirectory, "queued")).FullName;
+    string queuedOutput = Path.Combine(queuedParent, "episode.mp4");
+    Check(ExportInvocationPolicy.CaptureOutputBaseline(queuedOutput, false, out _) is null,
+        "A destination under the existing queue folder is initially ready");
+    Directory.Delete(queuedParent);
+    Check(ExportInvocationPolicy.CaptureOutputBaseline(queuedOutput, false, out var unavailable) == "DIRECTORY_NOT_FOUND"
+          && unavailable is null,
+        "An export must not start after its destination folder disappears while queued");
+    File.WriteAllBytes(queuedParent, [0]);
+    Check(ExportInvocationPolicy.CaptureOutputBaseline(queuedOutput, true, out _) == "DIRECTORY_NOT_FOUND",
+        "Replacing the destination parent with a file must block even an allowed overwrite");
+    File.Delete(queuedParent);
+    Directory.CreateDirectory(queuedParent);
+    Check(ExportInvocationPolicy.CaptureOutputBaseline(queuedOutput, false, out _) is null,
+        "An export may proceed again once the destination folder is restored");
 }
 finally { Directory.Delete(outputDirectory, recursive: true); }
 

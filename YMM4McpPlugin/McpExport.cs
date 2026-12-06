@@ -82,11 +82,8 @@ namespace YMM4McpPlugin
                 return SameJobRequest(existing, "export", request, source)
                     ? DescribeJob(existing)
                     : Failure("IDEMPOTENCY_KEY_CONFLICT", "idempotency_key は別の書き出し要求に使用されています");
-            if (File.Exists(parsed.path) && !parsed.overwrite)
-                return Failure("FILE_EXISTS", "出力先が既に存在します。overwrite=true で上書きしてください");
-            var parent = Path.GetDirectoryName(parsed.path);
-            if (string.IsNullOrEmpty(parent) || !Directory.Exists(parent))
-                return Failure("DIRECTORY_NOT_FOUND", "出力先フォルダがありません: " + parent);
+            if (ExportInvocationPolicy.CaptureOutputBaseline(parsed.path, parsed.overwrite, out _) is { } destinationError)
+                return Failure(destinationError, ExportDestinationFailureMessage(destinationError, parsed.path));
 
             var job = CreateJob("export", request, parsed.key, source, out bool created, out string? errorCode);
             if (errorCode == "IDEMPOTENCY_KEY_CONFLICT")
@@ -136,6 +133,11 @@ namespace YMM4McpPlugin
             finally { finished.SetResult(); }
         }
 
+        private static string ExportDestinationFailureMessage(string? code, string path) =>
+            code == "DIRECTORY_NOT_FOUND"
+                ? "出力先フォルダがありません: " + Path.GetDirectoryName(path)
+                : "出力先に既存のファイルまたはフォルダがあります";
+
         private async Task RunExportAndVerify(McpJob job, string outputPath, string format, int timeoutSeconds,
             Task finished, CancellationToken token)
         {
@@ -163,11 +165,9 @@ namespace YMM4McpPlugin
                 }
                 // A queued or resumed job may have missed the enqueue-time
                 // check. Read the path before invoking the native exporter.
-                if (!ExportInvocationPolicy.TryCaptureOutputBaseline(outputPath, overwrite, out previousOutput))
-                {
-                    startErrorCode = "FILE_EXISTS";
+                startErrorCode = ExportInvocationPolicy.CaptureOutputBaseline(outputPath, overwrite, out previousOutput);
+                if (startErrorCode != null)
                     return null;
-                }
                 if (DateTime.UtcNow >= deadline)
                 {
                     startErrorCode = "EXPORT_TIMEOUT";
@@ -189,7 +189,7 @@ namespace YMM4McpPlugin
                     "EXPORT_NATIVE_BUSY" => "前回のYMM4書き出しまたは出力検証が進行中です。完了後に再開してください",
                     "EXPORT_COMPLETION_UNAVAILABLE" => "前回のYMM4書き出しの終了を確認できません",
                     "EXPORT_TIMEOUT" => "制限時間内に書き出しを開始できませんでした",
-                    _ => "出力先が既に存在するため書き出しを開始しませんでした"
+                    _ => ExportDestinationFailureMessage(startErrorCode, outputPath)
                 };
                 UpdateJob(job, "failed", phase: startErrorCode == "EXPORT_TIMEOUT" ? "timeout" : "failed",
                     progress: 0, message: message, error: message,

@@ -12,16 +12,17 @@ namespace YMM4McpPlugin
     {
         private static readonly string[] FormatNames = { "Exo", "Mp4", "Wav", "Avi", "Mov", "Mkv", "Webm" };
 
-        internal static bool TryCaptureOutputBaseline(string path, bool overwrite,
+        internal static string? CaptureOutputBaseline(string path, bool overwrite,
             out (long length, DateTime lastWriteUtc)? previousOutput)
         {
             previousOutput = null;
-            if (Directory.Exists(path)) return false;
+            if (!Directory.Exists(Path.GetDirectoryName(path))) return "DIRECTORY_NOT_FOUND";
+            if (Directory.Exists(path)) return "FILE_EXISTS";
             var file = new FileInfo(path);
-            if (!file.Exists) return true;
-            if (!overwrite) return false;
+            if (!file.Exists) return null;
+            if (!overwrite) return "FILE_EXISTS";
             previousOutput = (file.Length, file.LastWriteTimeUtc);
-            return true;
+            return null;
         }
 
         internal static (long length, DateTime lastWriteUtc)? ReadOutputSnapshot(string path)
