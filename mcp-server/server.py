@@ -580,28 +580,34 @@ def _template_media_matches(receipt: object, path: str, exists: bool) -> bool:
 
 def _template_project_is_saved(state: object, path: str | None = None) -> bool:
     return (isinstance(state, dict) and _template_receipt_outcome(state) is True and
-            state.get("isSaved") is True and
+            state.get("isSaved") is True and state.get("hasUnsavedChanges", False) is False and
             (path is None or isinstance(state.get("projectPath"), str) and
              _same_project_path(path, state["projectPath"])))
 
 
-async def _verify_template_destination_project(destination: str, video_settings: dict) -> dict | None:
+async def _verify_template_destination_project(
+        destination: str, video_settings: dict) -> tuple[str | None, dict | None]:
     try:
         verified = await ymm4_get("/project")
     except Exception as exc:
-        return {"success": False, "error_code": "TEMPLATE_VERIFY_OUTCOME_UNKNOWN",
+        return None, {"success": False, "error_code": "TEMPLATE_VERIFY_OUTCOME_UNKNOWN",
                 "outcome_unknown": True, "error": str(exc), "destination_path": destination}
     if not _template_project_is_saved(verified, destination):
-        return {"success": False, "error_code": "TEMPLATE_VERIFY_FAILED", "outcome_unknown": True,
+        return None, {"success": False, "error_code": "TEMPLATE_VERIFY_FAILED", "outcome_unknown": True,
                 "details": verified, "destination_path": destination}
     mismatches = [field for field, expected in video_settings.items()
                   if type(verified.get(field)) is not int or verified[field] != expected]
     if mismatches:
-        return {"success": False, "error_code": "TEMPLATE_VERIFY_FAILED", "outcome_unknown": True,
+        return None, {"success": False, "error_code": "TEMPLATE_VERIFY_FAILED", "outcome_unknown": True,
                 "check": "video_settings", "mismatched_fields": mismatches,
                 "expected_video_settings": video_settings, "details": verified,
                 "destination_path": destination}
-    return None
+    timeline_id = verified.get("timeline_id")
+    if "timeline_id" in verified and (not isinstance(timeline_id, str) or
+                                      re.fullmatch(r"timeline:[0-9a-f]{32}", timeline_id) is None):
+        return None, {"success": False, "error_code": "TEMPLATE_VERIFY_FAILED", "outcome_unknown": True,
+                      "check": "timeline", "details": verified, "destination_path": destination}
+    return timeline_id, None
 
 
 def _same_project_path(a: str, b: str) -> bool:
@@ -730,11 +736,11 @@ async def create_from_template(args: dict) -> dict:
                 "opened_template_path": template}
     # Recheck both observations: the project can switch during the file query,
     # and the file can disappear or change during the project query.
+    initial_timeline, failed = await _verify_template_destination_project(destination, video_settings)
+    if failed is not None:
+        return failed
     prior_file_state = None
     for _ in range(2):
-        failed = await _verify_template_destination_project(destination, video_settings)
-        if failed is not None:
-            return failed
         try:
             written = await ymm4_get(destination_info_path)
         except (httpx.HTTPError, ValueError) as exc:
@@ -752,9 +758,13 @@ async def create_from_template(args: dict) -> dict:
             return {"success": False, "error_code": "TEMPLATE_VERIFY_FAILED", "outcome_unknown": True,
                     "check": "destination_file", "details": written, "destination_path": destination}
         prior_file_state = file_state
-    failed = await _verify_template_destination_project(destination, video_settings)
-    if failed is not None:
-        return failed
+        observed_timeline, failed = await _verify_template_destination_project(destination, video_settings)
+        if failed is not None:
+            return failed
+        if observed_timeline != initial_timeline:
+            return {"success": False, "error_code": "TEMPLATE_VERIFY_FAILED", "outcome_unknown": True,
+                    "check": "timeline", "expected_timeline_id": initial_timeline,
+                    "actual_timeline_id": observed_timeline, "destination_path": destination}
     return {"success": True, "dry_run": False, "template_path": template,
             "destination_path": destination, "verified": True,
             "verified_video_settings": video_settings}

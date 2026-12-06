@@ -285,6 +285,33 @@ class TemplateProjectTests(unittest.IsolatedAsyncioTestCase):
                 self.assertTrue(result["outcome_unknown"])
                 self.assertEqual(post.await_count, 2)
 
+    async def test_destination_readbacks_require_the_same_live_timeline(self):
+        opened = {**SAVED_PROJECT, "projectPath": ARGS["template_path"]}
+        saved = {**SAVED_PROJECT, "projectPath": ARGS["path"]}
+        timeline = "timeline:" + "1" * 32
+        active = {**saved, "timeline_id": timeline}
+        written = {"success": True, "exists": True, "bytes": 123, "path": ARGS["path"]}
+        for first, last, failed in (
+                (saved, saved, False),
+                (active, active, False),
+                (active, {**saved, "timeline_id": "timeline:" + "2" * 32}, True),
+                (active, saved, True),
+                (saved, active, True),
+                (active, {**saved, "timeline_id": None}, True),
+                (active, {**active, "hasUnsavedChanges": True}, True)):
+            with (self.subTest(first=first, last=last),
+                  patch.object(server, "ymm4_get", AsyncMock(side_effect=[
+                      TEMPLATE_FOUND, DESTINATION_AVAILABLE, SAVED_PROJECT, CAPABILITIES,
+                      opened, first, written, first, written, last])),
+                  patch.object(server, "ymm4_post", AsyncMock(side_effect=[OPENED, SAVED])) as post):
+                result = await server.dispatch(ARGS)
+                self.assertEqual(post.await_count, 2)
+                if failed:
+                    self.assertEqual(result.get("error_code"), "TEMPLATE_VERIFY_FAILED", result)
+                    self.assertTrue(result["outcome_unknown"])
+                else:
+                    self.assertTrue(result["verified"])
+
     async def test_saved_ui_state_requires_nonempty_file_at_the_destination(self):
         found = {"success": True, "exists": True, "bytes": 123, "path": ARGS["path"]}
         for receipt in ({"success": True, "exists": False, "path": ARGS["path"]},
