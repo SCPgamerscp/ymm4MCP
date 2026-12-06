@@ -123,9 +123,23 @@ if ($CheckConnection -and -not $ConfigureClaudeDesktop) {
     }
 }
 
-function Get-ClaudeConfigHash([string]$path) {
+function Get-ClaudeConfigHash([IO.Stream]$stream) {
+    $sha256 = [Security.Cryptography.SHA256]::Create()
+    try {
+        return [Convert]::ToBase64String($sha256.ComputeHash($stream))
+    } finally {
+        $sha256.Dispose()
+    }
+}
+
+function Get-ClaudeConfigFileHash([string]$path) {
     if (Test-Path -LiteralPath $path) {
-        return (Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash
+        $stream = [IO.File]::OpenRead($path)
+        try {
+            return (Get-ClaudeConfigHash $stream)
+        } finally {
+            $stream.Dispose()
+        }
     }
 }
 
@@ -158,7 +172,7 @@ if ($ConfigureClaudeDesktop) {
                 # Hash the same bytes used to parse the configuration.
                 $source = [IO.MemoryStream]::new([IO.File]::ReadAllBytes($configPath))
                 try {
-                    $originalHashes[$configPath] = (Get-FileHash -InputStream $source -Algorithm SHA256).Hash
+                    $originalHashes[$configPath] = Get-ClaudeConfigHash $source
                     $source.Position = 0
                     $reader = [IO.StreamReader]::new($source)
                     try {
@@ -244,13 +258,13 @@ if ($ConfigureClaudeDesktop) {
             [void]$updates.Add($update)
             $json = $config | ConvertTo-Json -Depth 100
             [IO.File]::WriteAllText($tempPath, $json, [System.Text.UTF8Encoding]::new($false))
-            $update | Add-Member -NotePropertyName UpdatedHash -NotePropertyValue (Get-ClaudeConfigHash $tempPath)
+            $update | Add-Member -NotePropertyName UpdatedHash -NotePropertyValue (Get-ClaudeConfigFileHash $tempPath)
         }
 
         # Connection probes can take time. Recheck even the profiles that
         # appeared up to date before claiming the verified configuration.
         foreach ($configPath in $configPaths) {
-            if ((Get-ClaudeConfigHash $configPath) -cne $originalHashes[$configPath]) {
+            if ((Get-ClaudeConfigFileHash $configPath) -cne $originalHashes[$configPath]) {
                 throw "確認中に Claude Desktop の設定が変更されました: $configPath"
             }
         }
@@ -267,7 +281,7 @@ if ($ConfigureClaudeDesktop) {
                 # Replace saved the actual displaced file. Use it to detect
                 # an edit that landed between the earlier check and Replace.
                 if ($update.Existed -and
-                    (Get-ClaudeConfigHash $update.Backup) -cne $originalHashes[$update.Path]) {
+                    (Get-ClaudeConfigFileHash $update.Backup) -cne $originalHashes[$update.Path]) {
                     throw "更新直前に Claude Desktop の設定が変更されました: $($update.Path)"
                 }
 
@@ -284,7 +298,7 @@ if ($ConfigureClaudeDesktop) {
             for ($i = $committed.Count - 1; $i -ge 0; $i--) {
                 $update = $committed[$i]
                 try {
-                    if ((Get-ClaudeConfigHash $update.Path) -cne $update.UpdatedHash) {
+                    if ((Get-ClaudeConfigFileHash $update.Path) -cne $update.UpdatedHash) {
                         throw '更新後に別の変更があったため、現在の設定を保持しました。'
                     }
                     if ($update.Existed) {
