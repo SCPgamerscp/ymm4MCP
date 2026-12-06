@@ -202,6 +202,7 @@ def check() -> dict:
     _reject_unpaired_surrogates(status)
     if (not isinstance(status, dict) or status.get("status") != "running"
             or "error" in status or "error_code" in status
+            or status.get("outcome_unknown", False) is not False
             or ("success" in status and status["success"] is not True)):
         raise ValueError("YMM4のステータスを確認できません")
     port = status.get("port")

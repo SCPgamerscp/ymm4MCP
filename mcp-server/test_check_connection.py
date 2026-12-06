@@ -78,6 +78,14 @@ class ConnectionCheckTests(unittest.TestCase):
             with self.subTest(payload=payload), self.assertRaisesRegex(ValueError, "ステータス"):
                 self.run_check(payload)
 
+    def test_running_status_requires_a_known_outcome_when_reported(self):
+        status = {"status": "running", "port": 8765, "success": True}
+        for uncertain in (True, None, 0, "false"):
+            with self.subTest(uncertain=uncertain), self.assertRaisesRegex(ValueError, "ステータス"):
+                self.run_check({**status, "outcome_unknown": uncertain})
+        result, _ = self.run_check({**status, "outcome_unknown": False})
+        self.assertEqual(result["port"], 8765)
+
     def test_invalid_status_ports_are_rejected(self):
         for port in (None, True, False, "8765", 0, -1, 65536, 1.5):
             with self.subTest(port=port), self.assertRaisesRegex(ValueError, "ポート"):
