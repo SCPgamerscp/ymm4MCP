@@ -10,6 +10,26 @@ namespace YMM4McpPlugin
     {
         internal const int MaxBindings = 5000;
 
+        internal static Dictionary<string, string> ParseRollbackRevisions(
+            System.Text.Json.JsonElement revisions, IReadOnlyCollection<string> itemIds)
+        {
+            if (itemIds.Count == 0 || revisions.ValueKind != System.Text.Json.JsonValueKind.Object)
+                throw new ArgumentException("Rollback requires expected_revisions for every item ID");
+            var expected = new Dictionary<string, string>(StringComparer.Ordinal);
+            foreach (var property in revisions.EnumerateObject())
+            {
+                string? revision = property.Value.ValueKind == System.Text.Json.JsonValueKind.String
+                    ? property.Value.GetString() : null;
+                if (string.IsNullOrWhiteSpace(revision) || revision.Length > 256 ||
+                    revision.Trim() != revision || revision.Any(char.IsControl) ||
+                    !expected.TryAdd(property.Name, revision))
+                    throw new ArgumentException("Rollback revisions must be unambiguous nonempty strings");
+            }
+            if (expected.Count != itemIds.Count || !itemIds.All(expected.ContainsKey))
+                throw new ArgumentException("Rollback revision keys must match the requested item IDs");
+            return expected;
+        }
+
         internal static void ValidateBinding(string logicalId, string itemId, HashSet<string> seenLogicalIds)
         {
             static bool Invalid(string value) =>

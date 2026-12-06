@@ -25,6 +25,31 @@ ExpectInvalid(" scene-2", "native:other");
 ExpectInvalid("scene\n3", "native:other");
 ExpectInvalid("scene-4", "native:\0bad");
 ExpectInvalid(new string('x', 513), "native:other");
+var rollbackItems = new[] { "first", "second" };
+using (var validRevisions = System.Text.Json.JsonDocument.Parse("""{"second":"r2","first":"r1"}"""))
+{
+    var revisions = EditCheckpointSafety.ParseRollbackRevisions(validRevisions.RootElement, rollbackItems);
+    Check(revisions["first"] == "r1" && revisions["second"] == "r2",
+        "Rollback must take the expected revision for each target independently of order");
+}
+foreach (var invalid in new[]
+{
+    """null""",
+    """{"first":"r1"}""",
+    """{"first":"r1","unrelated":"r2"}""",
+    """{"first":"r1","second":" "}""",
+    """{"first":"r1","first":"r2","second":"r3"}"""
+})
+{
+    using var invalidRevisions = System.Text.Json.JsonDocument.Parse(invalid);
+    try
+    {
+        EditCheckpointSafety.ParseRollbackRevisions(invalidRevisions.RootElement, rollbackItems);
+        throw new Exception("An incomplete or ambiguous rollback revision map was accepted");
+    }
+    catch (ArgumentException) { }
+}
+
 Check(EditCheckpointSafety.MaxBindings == 5000, "binding limit changed unexpectedly");
 
 // A corrupt or legacy edits.json must not bypass validation during restart.

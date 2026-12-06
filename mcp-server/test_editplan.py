@@ -514,7 +514,7 @@ class EditPlanDispatchTests(unittest.IsolatedAsyncioTestCase):
                 return {"success": True, "item_id": "native:bg", "revision": "r", "frame": 0, "length": 300}
             if path == "/items/voice":
                 return {"success": False, "error": "character missing"}
-            if path == "/items/delete":
+            if path == "/items/rollback":
                 return {"success": True, "removed": 1, "item_ids": body["item_ids"]}
             raise AssertionError(path)
 
@@ -527,8 +527,9 @@ class EditPlanDispatchTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result["added"], 0)
         self.assertEqual(result["failed_scene"], "intro")
         self.assertEqual(result["committed_scenes"], [])
-        self.assertEqual(calls[-1], ("/items/delete", {"item_ids": ["native:bg"],
-                                                       "expected_timeline_id": ROLLBACK_TIMELINE_ID}))
+        self.assertEqual(calls[-1], ("/items/rollback", {"item_ids": ["native:bg"],
+                                                       "expected_timeline_id": ROLLBACK_TIMELINE_ID,
+                                                       "expected_revisions": {"native:bg": "r"}}))
 
     async def test_unknown_add_outcome_does_not_delete(self):
         calls = []
@@ -546,7 +547,7 @@ class EditPlanDispatchTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result["error_code"], "EDIT_REQUEST_FAILED")
         self.assertTrue(result["outcome_unknown"])
         self.assertFalse(result["rolled_back"])
-        self.assertNotIn("/items/delete", calls)
+        self.assertNotIn("/items/rollback", calls)
 
     async def test_unverified_add_id_stops_editing_without_deleting_or_saving(self):
         args = {"plan": {"scenes": [{"id": "intro", "items": [
@@ -622,8 +623,9 @@ class EditPlanDispatchTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(result["added"], expected_added)
                 self.assertEqual(result.get("outcome_unknown", False), unknown)
                 self.assertEqual(result["rollback"]["error_code"], "ROLLBACK_VERIFY_FAILED")
-                self.assertIn(call("/items/delete", {"item_ids": ["native:a", "native:b"],
-                                                     "expected_timeline_id": ROLLBACK_TIMELINE_ID}),
+                self.assertIn(call("/items/rollback", {"item_ids": ["native:a", "native:b"],
+                                                     "expected_timeline_id": ROLLBACK_TIMELINE_ID,
+                                                     "expected_revisions": {"native:a": "r1", "native:b": "r1"}}),
                               post.await_args_list)
                 binding_posts = [call.args[1] for call in post.await_args_list
                                  if call.args[0] == "/edits/bindings"]
@@ -671,19 +673,54 @@ class EditPlanDispatchTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_rollback_skips_delete_without_original_timeline(self):
         with patch.object(server, "ymm4_post", new_callable=AsyncMock) as post:
-            result = await server._delete_item_ids(["native:a"], None)
+            result = await server._delete_item_ids(["native:a"], None, expected_revisions={"native:a": "r1"})
         post.assert_not_awaited()
         self.assertTrue(result["outcome_unknown"])
         self.assertEqual(result["verification"]["error_code"], "ROLLBACK_TIMELINE_UNAVAILABLE")
+
+    async def test_rollback_requires_a_revision_for_every_target(self):
+        for revisions in ({}, {"native:a": " "}, {"native:a": "r1", "unexpected": "r2"}):
+            with self.subTest(revisions=revisions), patch.object(
+                    server, "ymm4_post", new_callable=AsyncMock) as post:
+                result = await server._delete_item_ids(
+                    ["native:a"], ROLLBACK_TIMELINE_ID, expected_revisions=revisions)
+            post.assert_not_awaited()
+            self.assertEqual(result["verification"]["error_code"], "ROLLBACK_REVISION_UNAVAILABLE")
 
     async def test_rollback_stops_when_delete_reports_a_timeline_switch(self):
         refused = {"success": False, "error_code": "ROLLBACK_TIMELINE_CHANGED"}
         with patch.object(server, "ymm4_post", AsyncMock(return_value=refused)), \
              patch.object(server, "ymm4_get", new_callable=AsyncMock) as get:
-            result = await server._delete_item_ids(["native:a"], ROLLBACK_TIMELINE_ID)
+            result = await server._delete_item_ids(
+                ["native:a"], ROLLBACK_TIMELINE_ID, expected_revisions={"native:a": "r1"})
         get.assert_not_awaited()
         self.assertTrue(result["outcome_unknown"])
         self.assertEqual(result["verification"], refused)
+
+    async def test_failed_scene_preserves_an_item_edited_before_rollback(self):
+        added = {"success": True, "item_id": "native:bg", "revision": "r1",
+                 "frame": 0, "length": 300}
+        refused = {"success": False, "error_code": "REVISION_CONFLICT"}
+
+        async def post(path, body, **kwargs):
+            if path == "/items/video":
+                return added
+            if path == "/items/voice":
+                return {"success": False, "error": "add failed"}
+            if path == "/items/rollback":
+                self.assertEqual(body, {"item_ids": ["native:bg"],
+                                        "expected_timeline_id": ROLLBACK_TIMELINE_ID,
+                                        "expected_revisions": {"native:bg": "r1"}})
+                return refused
+            self.fail(f"unexpected write {path}")
+
+        get, posted = self._patches([], [{"name": "ゆっくり霊夢"}], post)
+        with get, posted:
+            result = await server.dispatch({"action": "apply_edit", **sample_plan()})
+        self.assertFalse(result["rolled_back"])
+        self.assertEqual(result["added"], 1)
+        self.assertEqual(result["details"][0]["item_id"], "native:bg")
+        self.assertEqual(result["rollback"]["verification"], refused)
 
     async def test_rollback_rejects_contradictory_success_receipts(self):
         for marker in ({"error_code": "DELETE_FAILED"}, {"outcome_unknown": True}):
@@ -692,7 +729,8 @@ class EditPlanDispatchTests(unittest.IsolatedAsyncioTestCase):
                 snapshot = {"count": 0, "items": [], "timeline_id": ROLLBACK_TIMELINE_ID}
                 with patch.object(server, "ymm4_post", AsyncMock(return_value=receipt)) as post, \
                      patch.object(server, "ymm4_get", AsyncMock(return_value=snapshot)) as get:
-                    result = await server._delete_item_ids(["native:a"], ROLLBACK_TIMELINE_ID)
+                    result = await server._delete_item_ids(
+                        ["native:a"], ROLLBACK_TIMELINE_ID, expected_revisions={"native:a": "r1"})
                 self.assertFalse(result["success"])
                 self.assertTrue(result["outcome_unknown"])
                 self.assertEqual(result["verification"]["error_code"], "ROLLBACK_RECEIPT_INVALID")
@@ -712,8 +750,9 @@ class EditPlanDispatchTests(unittest.IsolatedAsyncioTestCase):
                 self.assertFalse(result["rolled_back"])
                 self.assertEqual(result.get("outcome_unknown", False), unknown)
                 self.assertEqual(result["rollback"]["failure"], refusal)
-                self.assertIn(call("/items/delete", {"item_ids": ["native:bg"],
-                                                     "expected_timeline_id": ROLLBACK_TIMELINE_ID}),
+                self.assertIn(call("/items/rollback", {"item_ids": ["native:bg"],
+                                                     "expected_timeline_id": ROLLBACK_TIMELINE_ID,
+                                                     "expected_revisions": {"native:bg": "r1"}}),
                               post.await_args_list)
                 binding_posts = [entry.args[1] for entry in post.await_args_list
                                  if entry.args[0] == "/edits/bindings"]
@@ -754,7 +793,7 @@ class EditPlanDispatchTests(unittest.IsolatedAsyncioTestCase):
                 return {"success": False, "error": "boom"}
             if path == "/edits/bindings":
                 return {"success": True, "idempotency_key": body["idempotency_key"]}
-            if path == "/items/delete":
+            if path == "/items/rollback":
                 return {"success": True, "removed": 1, "item_ids": body["item_ids"]}
             raise AssertionError(path)
 
@@ -776,9 +815,10 @@ class EditPlanDispatchTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result["failed_scene"], "body")
         self.assertEqual(result["added"], 1)
         self.assertEqual(result["details"][0]["item_id"], "native:intro")
-        deletes = [body for path, body in calls if path == "/items/delete"]
+        deletes = [body for path, body in calls if path == "/items/rollback"]
         self.assertEqual(deletes, [{"item_ids": ["native:body"],
-                                   "expected_timeline_id": ROLLBACK_TIMELINE_ID}])
+                                   "expected_timeline_id": ROLLBACK_TIMELINE_ID,
+                                   "expected_revisions": {"native:body": "r"}}])
         bindings = [body for path, body in calls if path == "/edits/bindings"]
         self.assertEqual(bindings[0]["items"][0]["item_id"], "native:intro")
 
@@ -812,7 +852,7 @@ class EditPlanDispatchTests(unittest.IsolatedAsyncioTestCase):
             ):
                 result = await server.dispatch({"action": "apply_edit", **plan})
                 self.assertEqual([entry.args[0] for entry in post.await_args_list],
-                                 ["/items/text", "/items/text", "/items/text", "/items/delete"])
+                                 ["/items/text", "/items/text", "/items/text", "/items/rollback"])
                 self.assertTrue(result["outcome_unknown"])
                 self.assertFalse(result["rolled_back"])
                 self.assertEqual(result["committed_scenes"], ["intro"])

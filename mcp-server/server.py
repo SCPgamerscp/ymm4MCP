@@ -1805,19 +1805,28 @@ def _edit_receipt_succeeded(receipt):
 
 
 async def _delete_item_ids(item_ids: list[str], timeline_id: str | None, *,
+                           expected_revisions: dict[str, str | None],
                            retained_revisions: dict[str, str | None] | None = None) -> dict:
     ids = [item_id for item_id in item_ids if isinstance(item_id, str) and item_id]
     if not ids:
         return {"success": True, "removed": 0, "item_ids": []}
     if not _valid_timeline_id(timeline_id):
         return _rollback_unverified(ids, {"error_code": "ROLLBACK_TIMELINE_UNAVAILABLE"})
+    if (set(expected_revisions) != set(ids) or
+            any(not isinstance(revision, str) or not revision.strip()
+                for revision in expected_revisions.values())):
+        return _rollback_unverified(ids, {"error_code": "ROLLBACK_REVISION_UNAVAILABLE"})
+    # A separate route ensures older plugins cannot silently ignore revision checks.
     try:
-        res = await ymm4_post("/items/delete", {"item_ids": ids, "expected_timeline_id": timeline_id})
+        res = await ymm4_post("/items/rollback", {"item_ids": ids,
+                                                 "expected_timeline_id": timeline_id,
+                                                 "expected_revisions": expected_revisions})
     except (httpx.HTTPError, ValueError):
         return {"success": False, "error_code": "ROLLBACK_REQUEST_FAILED",
                 "error": "ロールバック削除の通信に失敗しました。itemsで確認してください。",
                 "outcome_unknown": True, "item_ids": ids}
-    if isinstance(res, dict) and res.get("error_code") in ("ROLLBACK_TIMELINE_CHANGED", "ITEMS_UNAVAILABLE"):
+    if isinstance(res, dict) and res.get("error_code") in (
+            "ROLLBACK_TIMELINE_CHANGED", "REVISION_CONFLICT", "ITEMS_UNAVAILABLE"):
         return _rollback_unverified(ids, res)
     if not _edit_receipt_succeeded(res):
         if isinstance(res, dict) and res.get("success") is True:
@@ -1892,14 +1901,19 @@ async def _partial_edit_result(plan, *, error_code, error, failed_id, failed_ind
     if atomic and scene_added_ids and not outcome_unknown:
         retained_revisions = {item_id: item.get("revision") for item_id, item in initial_items.items()}
         retained_revisions.update({row["item_id"]: row.get("revision") for row in bindings})
+        rollback_targets = set(scene_added_ids)
+        added_revisions = {row["item_id"]: row["revision"] for row in scene_bindings
+                           if row["item_id"] in rollback_targets}
         rollback = await _delete_item_ids(scene_added_ids, timeline_id,
+                                          expected_revisions=added_revisions,
                                           retained_revisions=retained_revisions)
         rolled_back = rollback.get("success") is True
         outcome_unknown = rollback.get("outcome_unknown") is True
         timeline_error = rollback.get("verification", {}).get("error_code")
         if timeline_error == "ROLLBACK_TIMELINE_CHANGED":
             binding_timeline_error = "TIMELINE_CHANGED"
-        elif timeline_error in ("ROLLBACK_RETAINED_ITEMS_MISSING", "ROLLBACK_RETAINED_ITEMS_CHANGED"):
+        elif timeline_error in ("REVISION_CONFLICT", "ROLLBACK_REVISION_UNAVAILABLE",
+                                "ROLLBACK_RETAINED_ITEMS_MISSING", "ROLLBACK_RETAINED_ITEMS_CHANGED"):
             binding_timeline_error = timeline_error
         elif outcome_unknown and timeline_id is not None:
             # Binding writes target the currently open project. An uncertain rollback

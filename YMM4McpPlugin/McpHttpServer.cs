@@ -215,6 +215,7 @@ namespace YMM4McpPlugin
                     ("GET", "/api/effects/list") => ListEffects(),
                     ("GET", "/api/effects/describe") => DescribeEffect(req),
                     ("POST", "/api/items/delete") => await DeleteItems(req),
+                    ("POST", "/api/items/rollback") => await DeleteItems(req, guardedRollback: true),
 #if DEBUG
                     ("GET", "/api/debug/tachie") => DebugTachie(),
                     ("GET", "/api/debug/tachie/props") => DebugTachieItemProps(),
@@ -922,7 +923,7 @@ namespace YMM4McpPlugin
         }
 
         // アイテム削除（item_id / item_ids / layer指定 / frame+layer指定）
-        private async Task<object> DeleteItems(HttpListenerRequest req)
+        private async Task<object> DeleteItems(HttpListenerRequest req, bool guardedRollback = false)
         {
             var b = await ReadBody(req);
             int[]? layers = TimelineInputValidation.GetLayers(b);
@@ -948,6 +949,14 @@ namespace YMM4McpPlugin
                 return Failure("REVISION_REQUIRES_ITEM_ID", "expected_revision を使う場合は item_id を1件指定してください");
             if (expectedTimelineId != null && requestedIds.Count == 0)
                 throw new ArgumentException("expected_timeline_id requires item IDs");
+            Dictionary<string, string>? rollbackRevisions = null;
+            if (guardedRollback)
+            {
+                if (expectedTimelineId == null || expectedRevision.Length > 0 ||
+                    !b.TryGetValue("expected_revisions", out var revisions))
+                    throw new ArgumentException("Rollback requires expected_timeline_id and expected_revisions");
+                rollbackRevisions = EditCheckpointSafety.ParseRollbackRevisions(revisions, requestedIds);
+            }
 
             return Application.Current.Dispatcher.Invoke(() =>
             {
@@ -972,11 +981,12 @@ namespace YMM4McpPlugin
                             missing.Add(id);
                             continue;
                         }
-                        var conflict = RevisionConflict(target, expectedRevision);
+                        var conflict = RevisionConflict(target,
+                            rollbackRevisions == null ? expectedRevision : rollbackRevisions[id]);
                         if (conflict != null) return conflict;
                         toRemove.Add(target);
                     }
-                    if (toRemove.Count == 0 && requestedIds.Count == 1)
+                    if (toRemove.Count == 0 && requestedIds.Count == 1 && !guardedRollback)
                         return Failure("ITEM_NOT_FOUND", "item_id に一致するアイテムがありません");
                 }
                 else
