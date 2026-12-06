@@ -600,6 +600,7 @@ namespace YMM4McpPlugin
                     backup_path = record.BackupPath,
                     backup_sha256 = record.BackupSha256,
                     backup_bytes = backup.ByteLength,
+                    backup_last_write_utc = backup.LastWriteUtc.ToString("O"),
                     original_project_path = record.ProjectPath,
                     note = "バックアップを別プロジェクトとして開きました。元のプロジェクトは上書きしていません。チェックポイント領域のコピーは将来整理されるため、編集を続ける前に別の場所へ名前を付けて保存してください。"
                 };

@@ -27,6 +27,7 @@ import os
 import ntpath
 import re
 import sys
+from datetime import datetime
 from typing import Any
 from urllib.parse import quote
 import httpx
@@ -620,6 +621,20 @@ async def restore_checkpoint_backup(checkpoint_id: str) -> dict:
     if not filename_matches:
         return {**unknown, "details": restored}
     file_unknown = {**unknown, "backup_path": backup, "check": "backup_file"}
+
+    def valid_write_timestamp(value):
+        if not isinstance(value, str) or re.fullmatch(
+                r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}\.[0-9]{7}Z", value) is None:
+            return False
+        try:
+            datetime.fromisoformat(value[:26])
+        except ValueError:
+            return False
+        return True
+
+    verified_modified = restored.get("backup_last_write_utc")
+    if "backup_last_write_utc" in restored and not valid_write_timestamp(verified_modified):
+        return {**file_unknown, "verification": restored}
     try:
         expected_project = project_identity({"success": True, "projectPath": backup})
     except ValueError as exc:
@@ -637,7 +652,8 @@ async def restore_checkpoint_backup(checkpoint_id: str) -> dict:
                 "error" in info or "error_code" in info or
                 info.get("outcome_unknown", False) is not False or info.get("exists") is not True or
                 type(info.get("bytes")) is not int or info["bytes"] != size or
-                (modified is not None and (not isinstance(modified, str) or not modified.strip()))):
+                ("last_write_utc" in info and not valid_write_timestamp(modified)) or
+                (verified_modified is not None and modified != verified_modified)):
             return None, {**file_unknown, "verification": info}
         return info, None
 

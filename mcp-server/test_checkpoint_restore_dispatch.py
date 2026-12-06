@@ -24,6 +24,7 @@ RESTORED = {
 OPENED = {"success": True, "projectPath": "C:/CHECKPOINTS/cp_12345678.ymmp", "isSaved": True}
 BACKUP_FILE = {"success": True, "exists": True, "path": OPENED["projectPath"], "bytes": 128}
 BACKUP_QUERY = f"/media/info?path={quote(RESTORED['backup_path'], safe='')}"
+VERIFIED_MODIFIED = "2026-12-05T05:00:00.0000000Z"
 
 
 class CheckpointRestoreDispatchTests(unittest.IsolatedAsyncioTestCase):
@@ -117,6 +118,48 @@ class CheckpointRestoreDispatchTests(unittest.IsolatedAsyncioTestCase):
                 post.assert_awaited_once()
                 self.assertEqual(get.await_args_list, [
                     call(BACKUP_QUERY), call("/project"), call(BACKUP_QUERY)])
+
+    async def test_restore_matches_the_timestamp_of_the_native_verified_backup(self):
+        receipt = {**RESTORED, "backup_last_write_utc": VERIFIED_MODIFIED}
+        for fields, verified in (
+            ({"last_write_utc": VERIFIED_MODIFIED}, True),
+            ({"last_write_utc": "2026-12-05T05:00:00.0000001Z"}, False),
+            ({"last_write_utc": None}, False),
+            ({}, False),
+        ):
+            observed = {**BACKUP_FILE, **fields}
+            with (self.subTest(fields=fields),
+                  patch.object(server, "ymm4_post", AsyncMock(return_value=receipt)) as post,
+                  patch.object(server, "ymm4_get", AsyncMock(
+                      side_effect=[observed, OPENED, observed, OPENED])) as get):
+                result = await server.dispatch(RESTORE)
+                self.assertIs(result["success"], verified, result)
+                if verified:
+                    self.assertEqual(result, receipt)
+                    self.assertEqual(get.await_count, 4)
+                else:
+                    self.assertEqual(result["error_code"], "RESTORE_OUTCOME_UNKNOWN")
+                    self.assertEqual(result["check"], "backup_file")
+                    get.assert_awaited_once_with(BACKUP_QUERY)
+                post.assert_awaited_once()
+
+    async def test_restore_rejects_invalid_native_and_legacy_backup_timestamps(self):
+        for invalid in (None, "no timestamp", "2026-02-30T05:00:00.0000000Z"):
+            with (self.subTest(invalid=invalid),
+                  patch.object(server, "ymm4_post", AsyncMock(return_value={
+                      **RESTORED, "backup_last_write_utc": invalid})),
+                  patch.object(server, "ymm4_get", new_callable=AsyncMock) as get):
+                result = await server.dispatch(RESTORE)
+                self.assertEqual(result.get("error_code"), "RESTORE_OUTCOME_UNKNOWN", result)
+                get.assert_not_awaited()
+            with (self.subTest(invalid=invalid, legacy=True),
+                  patch.object(server, "ymm4_post", AsyncMock(return_value=RESTORED)),
+                  patch.object(server, "ymm4_get", AsyncMock(side_effect=[
+                      {**BACKUP_FILE, "last_write_utc": invalid}, OPENED,
+                      {**BACKUP_FILE, "last_write_utc": invalid}, OPENED])) as get):
+                result = await server.dispatch(RESTORE)
+                self.assertEqual(result.get("error_code"), "RESTORE_OUTCOME_UNKNOWN", result)
+                get.assert_awaited_once_with(BACKUP_QUERY)
 
     async def test_restore_rechecks_active_project_after_last_backup_observation(self):
         opened = {**OPENED, "timeline_id": "timeline:" + "a" * 32}

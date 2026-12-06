@@ -180,6 +180,7 @@ namespace YMM4McpPlugin
 
             internal string BackupPath { get; } = path;
             internal long ByteLength { get; private set; }
+            internal DateTime LastWriteUtc { get; private set; }
 
             internal bool LockDirectories()
             {
@@ -237,6 +238,7 @@ namespace YMM4McpPlugin
                         expectedSha256, StringComparison.OrdinalIgnoreCase))
                     return false;
                 ByteLength = length;
+                LastWriteUtc = File.GetLastWriteTimeUtc(handle);
                 return true;
             }
 

@@ -240,6 +240,8 @@ if (OperatingSystem.IsWindows())
         const string project = "C:\\video\\project.ymmp";
         string backup = Path.Combine(restoreDir, checkpointId + ".ymmp");
         File.WriteAllText(backup, "original backup payload");
+        File.SetLastWriteTimeUtc(backup, new DateTime(2026, 12, 5, 5, 0, 0, DateTimeKind.Utc));
+        var verifiedTimestamp = File.GetLastWriteTimeUtc(backup);
         string hash = EditCheckpointSafety.ComputeBackupSha256(backup);
         bool IsRestorable(string path, string id, string? source, string active, string? digest)
         {
@@ -256,6 +258,9 @@ if (OperatingSystem.IsWindows())
             Check(verified?.BackupPath == backup, "the verified path must be the owned backup");
             Check(verified?.ByteLength == new FileInfo(backup).Length,
                 "the restore receipt must use the byte count of the verified file");
+            Check(verified is not null && verified.LastWriteUtc == verifiedTimestamp &&
+                verified.LastWriteUtc.Kind == DateTimeKind.Utc,
+                "the restore receipt must use the verified file's UTC write time");
             Check(File.ReadAllText(backup) == "original backup payload",
                 "the host must be able to open a second read handle");
             bool writeBlocked = false;
