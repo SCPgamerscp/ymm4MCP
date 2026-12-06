@@ -500,8 +500,7 @@ def verify_applied_items(details, current_items):
         current = matches[0]
         expected = detail.get("result", detail)
         source = detail.get("requested_source_path")
-        fields = (("revision", "frame", "layer", "length")
-                  if detail["op"] == "add" or source is not None else ("revision",))
+        fields = ("revision", "frame", "layer", "length")
         if not isinstance(expected, dict):
             failures.append({"id": detail["id"], "item_id": item_id,
                              "reason": "STATE_MISMATCH", "fields": list(fields)})
@@ -729,8 +728,7 @@ def diff_plan(plan, current_items=None, bindings=None, character_names=None):
         current = current_by_id[op["item_id"]]
         try:
             observed_next_frame(current, plan["gap"])
-            if "source" in op:
-                integer(current.get("layer"), "actual layer")
+            integer(current.get("layer"), "actual layer")
         except ValueError:
             reason = "ITEM_TIMING_UNVERIFIED"
             if op["kind"] == "voice":
@@ -740,7 +738,7 @@ def diff_plan(plan, current_items=None, bindings=None, character_names=None):
             warnings.append({"code": "CONTENT_STATE_CONFLICT", "severity": "error",
                              "reason": reason, "id": op["id"],
                              "item_id": op["item_id"],
-                             "message": "再利用するアイテムの開始位置または実尺を確認できません"})
+                             "message": "再利用するアイテムのレイヤー、開始位置、実尺を確認できません"})
 
     for current in current_items:
         if isinstance(current, dict) and current.get("item_id") not in claimed:

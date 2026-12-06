@@ -2036,11 +2036,11 @@ async def run_edit_plan(args: dict, dry_run: bool) -> dict:
                 next_frame = editplan.observed_next_frame(current, gap)
                 cursor[scene_id] = max(cursor[scene_id], next_frame)
                 row = {"id": op["id"], "op": "keep", "item_id": op.get("item_id"),
-                       "revision": op.get("revision"), "scene_id": scene_id}
+                       "revision": op.get("revision"), "scene_id": scene_id,
+                       "frame": current["frame"], "layer": current["layer"], "length": current["length"]}
                 if "source" in op:
                     row["requested_source_path"] = op["source"]
                     row["kind"] = op["kind"]
-                    row.update({field: current.get(field) for field in ("frame", "layer", "length")})
                 if "text" in op:
                     row["requested_text"] = op["text"]
                     row["kind"] = op["kind"]

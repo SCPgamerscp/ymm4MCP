@@ -667,7 +667,8 @@ class EditPlanDispatchTests(unittest.IsolatedAsyncioTestCase):
         record = {"idempotency_key": request["idempotency_key"],
                   "plan_hash": editplan.plan_hash(editplan.parse_plan(request)),
                   "items": [{"id": "caption", "item_id": original["item_id"], "revision": "r1"}]}
-        for timing in ({}, {"length": False}, {"length": 0}, {"length": 2_147_483_647}):
+        for timing in ({}, {"length": False}, {"length": 0}, {"length": 2_147_483_647},
+                       {"length": 40, "layer": True}):
             current = {**original, **timing}
             for bindings in ([], [record]):
                 for action in ("plan_edit", "apply_edit", "reconcile_edit"):
@@ -709,6 +710,40 @@ class EditPlanDispatchTests(unittest.IsolatedAsyncioTestCase):
             result = await server.dispatch({"action": "apply_edit", **request})
         self.assertTrue(result["success"], result)
         self.assertEqual((result["kept"], result["added"]), (1, 1))
+
+    async def test_reused_text_timing_drift_cannot_be_saved_as_a_binding(self):
+        for action in ("apply_edit", "reconcile_edit"):
+            for field, value in (("frame", 31), ("layer", 2), ("length", 45), ("length", None)):
+                with self.subTest(action=action, field=field, value=value):
+                    request = one_text_plan()
+                    planned = request["plan"]["scenes"][0]["items"]
+                    del planned[0]["frame"]
+                    del planned[0]["length"]
+                    planned.append({"id": "next", "type": "text", "text": "next line",
+                                    "layer": 1, "length": 10})
+                    current = [{"item_id": "native:caption", "type": "TextItem", "text": "hello",
+                                "layer": 1, "frame": 30, "length": 40, "revision": "r1"}]
+
+                    async def post(path, body, **unused):
+                        if path == "/edits/bindings":
+                            return {"success": True}
+                        self.assertEqual(path, "/items/text")
+                        self.assertEqual(body["frame"], 70)
+                        current[0] = {**current[0], field: value}
+                        added = {**body, "item_id": "native:next", "revision": "r2", "type": "TextItem"}
+                        current.append(added)
+                        return {"success": True, **added}
+
+                    get, writes = self._patches(current, [], post)
+                    with get, writes as posted:
+                        result = await server.dispatch({"action": action, **request})
+                    self.assertEqual(result.get("error_code"), "EDIT_VERIFY_FAILED", result)
+                    self.assertEqual(result["verification_failures"], [{
+                        "id": "caption", "item_id": "native:caption",
+                        "reason": "STATE_MISMATCH", "fields": [field],
+                    }])
+                    self.assertTrue(result["outcome_unknown"])
+                    posted.assert_awaited_once()
 
     async def test_ambiguous_media_prevents_new_writes_in_apply_and_reconcile(self):
         current = [video_item(), video_item("native:duplicate")]
