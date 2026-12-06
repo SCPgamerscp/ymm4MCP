@@ -164,8 +164,8 @@ namespace YMM4McpPlugin
                         FinishChannelSilence(channel, frame);
                 }
 
-                long longestClipLength = 0, longestClipEnd = 0;
-                long firstOverRangeFrame = -1;
+                var longestClipRuns = new (long Start, long End)[channels];
+                var firstOverRangeFrames = Enumerable.Repeat(-1L, channels).ToArray();
                 double peak = 0;
                 file.Position = dataStart;
                 var buffer = new byte[8192];
@@ -205,17 +205,15 @@ namespace YMM4McpPlugin
                             double amplitude = Math.Abs(normalized);
                             peak = Math.Max(peak, amplitude);
                             peaksByChannel[ch] = Math.Max(peaksByChannel[ch], amplitude);
-                            if (ieeeFloat && amplitude > 1 && firstOverRangeFrame < 0)
-                                firstOverRangeFrame = frame;
+                            if (ieeeFloat && amplitude > 1 && firstOverRangeFrames[ch] < 0)
+                                firstOverRangeFrames[ch] = frame;
                             if (normalized <= -NearFullScale || normalized >= positiveClipThreshold)
                             {
                                 clippedSamples[ch]++;
                                 long runLength = ++clipRuns[ch];
-                                if (runLength > longestClipLength)
-                                {
-                                    longestClipLength = runLength;
-                                    longestClipEnd = frame + 1;
-                                }
+                                var longest = longestClipRuns[ch];
+                                if (runLength > longest.End - longest.Start)
+                                    longestClipRuns[ch] = (frame + 1 - runLength, frame + 1);
                             }
                             else
                                 clipRuns[ch] = 0;
@@ -245,25 +243,25 @@ namespace YMM4McpPlugin
                 if (peak <= SilenceAmplitude && !issues.Any(i => i.Code == "LONG_SILENCE"))
                     issues.Add(new("AUDIO_SILENT", "error", 0, (double)frames / rate,
                         "音声全体が無音または極めて小さい音量です"));
-                if (longestClipLength >= minClipFrames)
-                    issues.Add(new("AUDIO_CLIPPING", "error",
-                        (double)(longestClipEnd - longestClipLength) / rate, (double)longestClipEnd / rate,
-                        "フルスケール付近のサンプルが続いた最長区間です"));
-                else if (firstOverRangeFrame >= 0)
-                    issues.Add(new("AUDIO_CLIPPING", "error",
-                        (double)firstOverRangeFrame / rate, (double)(firstOverRangeFrame + 1) / rate,
-                        "浮動小数点 WAV でフルスケールを超えた最初のフレームです"));
-                else
+                var sparselyClippedChannels = new List<int>(channels);
+                for (int ch = 0; ch < channels; ch++)
                 {
-                    // Check the 0.1% limit per channel so a clean channel cannot
-                    // dilute the clipped-sample fraction of the other channel.
-                    var clippedChannels = Enumerable.Range(0, channels)
-                        .Where(ch => clippedSamples[ch] > frames / 1000)
-                        .Select(ch => ch + 1).ToArray();
-                    if (clippedChannels.Length > 0)
-                        issues.Add(new("AUDIO_CLIPPING", "error", null, null,
-                            $"チャンネル {string.Join("、", clippedChannels)} でフルスケール付近のサンプルが0.1%を超えています"));
+                    var run = longestClipRuns[ch];
+                    var firstOverRange = firstOverRangeFrames[ch];
+                    bool continuous = run.End - run.Start >= minClipFrames;
+                    if (continuous)
+                        issues.Add(new("AUDIO_CLIPPING", "error", (double)run.Start / rate, (double)run.End / rate,
+                            $"チャンネル {ch + 1} でフルスケール付近のサンプルが続いた最長区間です"));
+                    if (firstOverRange >= 0 && (!continuous || firstOverRange < run.Start || firstOverRange >= run.End))
+                        issues.Add(new("AUDIO_CLIPPING", "error",
+                            (double)firstOverRange / rate, (double)(firstOverRange + 1) / rate,
+                            $"チャンネル {ch + 1} の浮動小数点 WAV でフルスケールを超えた最初のフレームです"));
+                    if (!continuous && firstOverRange < 0 && clippedSamples[ch] > frames / 1000)
+                        sparselyClippedChannels.Add(ch + 1);
                 }
+                if (sparselyClippedChannels.Count > 0)
+                    issues.Add(new("AUDIO_CLIPPING", "error", null, null,
+                        $"チャンネル {string.Join("、", sparselyClippedChannels)} でフルスケール付近のサンプルが0.1%を超えています"));
                 var rmsByChannel = sumSquares.Select(sum => Math.Sqrt(sum / frames)).ToArray();
                 var means = sumSamples.Select(sum => sum / frames).ToArray();
                 for (int ch = 0; ch < channels; ch++)

@@ -442,6 +442,22 @@ try
     floatSamples[0] = float.NaN;
     File.WriteAllBytes(path, FloatWave(floatSamples));
     Check(WavAudioInspector.Inspect(path).ErrorCode == "AUDIO_FILE_INVALID", "NaN float accepted");
+
+    var separateClips = Enumerable.Repeat(0.25f, 8000 * 2).ToArray();
+    separateClips[10 * 2] = 1.1f;
+    for (int frame = 50; frame < 90; frame++) separateClips[frame * 2] = 1f;
+    for (int frame = 4500; frame < 4560; frame++) separateClips[frame * 2 + 1] = -1.1f;
+    File.WriteAllBytes(path, FloatWave(separateClips));
+    var bothClipped = WavAudioInspector.Inspect(path);
+    var clipIssues = bothClipped.Issues.Where(i => i.Code == "AUDIO_CLIPPING").ToArray();
+    Check(bothClipped.Success && !bothClipped.Passed && clipIssues.Length == 3 &&
+        clipIssues.Any(i => i.StartSeconds == 10 / 8000.0 && i.EndSeconds == 11 / 8000.0 &&
+            i.Message.Contains("チャンネル 1 ", StringComparison.Ordinal)) &&
+        clipIssues.Any(i => i.StartSeconds == 50 / 8000.0 && i.EndSeconds == 90 / 8000.0 &&
+            i.Message.Contains("チャンネル 1 ", StringComparison.Ordinal)) &&
+        clipIssues.Any(i => i.StartSeconds == 4500 / 8000.0 && i.EndSeconds == 4560 / 8000.0 &&
+            i.Message.Contains("チャンネル 2 ", StringComparison.Ordinal)),
+        "separate clipping intervals on each channel must survive reporting without duplicate intervals");
 }
 finally { File.Delete(path); }
 
