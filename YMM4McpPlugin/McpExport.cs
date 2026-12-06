@@ -418,6 +418,14 @@ namespace YMM4McpPlugin
             path = Path.GetFullPath(path);
             var file = new FileInfo(path);
             string extension = file.Extension.ToLowerInvariant();
+            if (req.QueryString["check_save_destination"] == "true")
+            {
+                if (extension != ".ymmp")
+                    throw new ArgumentException("save destination path must end with .ymmp");
+                if (!ProjectBackup.IsNewSaveDestinationAvailable(path))
+                    return Failure("SAVE_DESTINATION_UNAVAILABLE", "保存先が使用済みか、親フォルダを確認できません");
+                return new { success = true, exists = false, path, extension, save_destination_available = true };
+            }
             if (!file.Exists)
                 return new { success = true, exists = false, path, extension };
             return new

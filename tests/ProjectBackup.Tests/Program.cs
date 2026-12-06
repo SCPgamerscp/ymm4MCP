@@ -58,7 +58,14 @@ try
     }
     Check(ProjectBackup.CanUseSaveDestination(source, overwrite: false),
         "a new destination must pass the initial save check");
+    Check(ProjectBackup.IsNewSaveDestinationAvailable(source),
+        "template preflight must accept a new destination in an existing folder");
+    Check(!ProjectBackup.IsNewSaveDestinationAvailable(Path.Combine(root, "missing", "project.ymmp")),
+        "template preflight must reject a missing destination parent");
     File.WriteAllText(source, "created while the save waits for the UI");
+    Check(!ProjectBackup.IsNewSaveDestinationAvailable(source) &&
+          !ProjectBackup.IsNewSaveDestinationAvailable(Path.Combine(source, "project.ymmp")),
+        "template preflight must reject a file as the destination or its parent");
     Check(!ProjectBackup.CanUseSaveDestination(source, overwrite: false),
         "a file created while the save waited must block a no-overwrite save");
     Check(ProjectBackup.CanUseSaveDestination(source, overwrite: true) &&
@@ -66,6 +73,8 @@ try
         "an explicit overwrite may proceed without modifying the file during validation");
     File.Delete(source);
     Directory.CreateDirectory(source);
+    Check(!ProjectBackup.IsNewSaveDestinationAvailable(source),
+        "template preflight must reject a directory at the destination");
     Check(!ProjectBackup.CanUseSaveDestination(source, overwrite: false) &&
           !ProjectBackup.CanUseSaveDestination(source, overwrite: true),
         "an existing directory cannot be used as a save file");

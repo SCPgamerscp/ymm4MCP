@@ -620,7 +620,7 @@ async def create_from_template(args: dict) -> dict:
         raise ValueError("dry_run must be boolean")
     source = await ymm4_get(f"/media/info?path={quote(template, safe='')}")
     destination_info_path = f"/media/info?path={quote(destination, safe='')}"
-    target = await ymm4_get(destination_info_path)
+    target = await ymm4_get(f"{destination_info_path}&check_save_destination=true")
     if not _template_media_matches(source, template, True):
         return {"success": False, "error_code": "TEMPLATE_NOT_FOUND", "details": source}
     size, modified = source.get("bytes"), source.get("last_write_utc")
@@ -633,7 +633,8 @@ async def create_from_template(args: dict) -> dict:
         datetime.fromisoformat(modified[:26])
     except ValueError:
         return {"success": False, "error_code": "TEMPLATE_SOURCE_FILE_UNVERIFIED", "details": source}
-    if not _template_media_matches(target, destination, False):
+    if (not _template_media_matches(target, destination, False) or
+            target.get("save_destination_available") is not True):
         return {"success": False, "error_code": "TEMPLATE_DESTINATION_UNAVAILABLE", "details": target}
     current = await ymm4_get("/project")
     if not _template_project_is_saved(current):

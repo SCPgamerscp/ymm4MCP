@@ -19,7 +19,8 @@ SAVED_PROJECT = {"success": True, "isSaved": True, "projectPath": "C:/projects/o
 
 SOURCE_FILE = {"bytes": 512, "last_write_utc": "2026-12-02T14:00:00.1234567Z"}
 TEMPLATE_FOUND = {"success": True, "exists": True, "path": ARGS["template_path"], **SOURCE_FILE}
-DESTINATION_AVAILABLE = {"success": True, "exists": False, "path": ARGS["path"]}
+DESTINATION_AVAILABLE = {"success": True, "exists": False, "path": ARGS["path"],
+                         "save_destination_available": True}
 OPENED = {"success": True, "action": "open", "path": r"c:\PROJECTS\template.ymmp"}
 SAVED = {"success": True, "action": "save-as", "path": r"c:\PROJECTS\new.ymmp"}
 VIDEO_SETTINGS = {"fps": 60, "width": 1920, "height": 1080}
@@ -110,6 +111,8 @@ class TemplateProjectTests(unittest.IsolatedAsyncioTestCase):
             result = await server.dispatch({**ARGS, "dry_run": True})
         self.assertTrue(result["dry_run"])
         self.assertEqual(get.await_count, 3)
+        self.assertEqual(get.await_args_list[1].args, (
+            f"/media/info?path={quote(ARGS['path'], safe='')}&check_save_destination=true",))
         post.assert_not_awaited()
 
     async def test_incomplete_source_file_info_stops_before_open(self):
@@ -198,7 +201,7 @@ class TemplateProjectTests(unittest.IsolatedAsyncioTestCase):
     async def test_open_save_as_then_verify(self):
         with patch.object(server, "ymm4_get", AsyncMock(side_effect=[
                 {**TEMPLATE_FOUND, "path": "c:\\PROJECTS\\template.ymmp"},
-                {"success": True, "exists": False, "path": "c:\\PROJECTS\\new.ymmp"},
+                {**DESTINATION_AVAILABLE, "path": "c:\\PROJECTS\\new.ymmp"},
                 SAVED_PROJECT, CAPABILITIES,
                 {"success": True, "isSaved": True, "projectPath": "C:/projects/template.ymmp"},
                 {"success": True, "isSaved": True, "projectPath": "c:\\projects\\new.ymmp"},
@@ -367,6 +370,21 @@ class TemplateProjectTests(unittest.IsolatedAsyncioTestCase):
                 result = await server.dispatch(ARGS)
             self.assertEqual(result["error_code"], expected)
             post.assert_not_awaited()
+
+    async def test_destination_without_explicit_host_preflight_does_not_open(self):
+        for dry_run in (False, True):
+            for destination in (
+                    {"success": True, "exists": False, "path": ARGS["path"]},
+                    {"success": True, "exists": False, "path": ARGS["path"], "save_destination_available": False},
+                    {"success": True, "exists": False, "path": ARGS["path"], "save_destination_available": 1},
+                    {"success": False, "error_code": "SAVE_DESTINATION_UNAVAILABLE"}):
+                with (self.subTest(dry_run=dry_run, destination=destination),
+                      patch.object(server, "ymm4_get", AsyncMock(side_effect=[
+                          TEMPLATE_FOUND, destination, SAVED_PROJECT, CAPABILITIES])),
+                      patch.object(server, "ymm4_post", new_callable=AsyncMock) as post):
+                    result = await server.dispatch({**ARGS, "dry_run": dry_run})
+                self.assertEqual(result["error_code"], "TEMPLATE_DESTINATION_UNAVAILABLE")
+                post.assert_not_awaited()
 
     async def test_wrong_media_path_cannot_authorize_opening_template(self):
         current = SAVED_PROJECT
