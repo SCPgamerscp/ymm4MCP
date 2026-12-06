@@ -134,6 +134,60 @@ try
                 Box("minf")))));
     Check(!Mp4FileInspector.Inspect(path).Verified, "duplicate minf accepted");
 
+    bool Matches(string format, params byte[][] parts)
+    {
+        Write(parts);
+        return ExportContainerInspector.Matches(path, format);
+    }
+
+    foreach (var format in new[] { "avi", "mov", "mkv", "webm" })
+        Check(!Matches(format, new byte[128]), $"{format} accepted arbitrary bytes as an export");
+
+    static byte[] RiffChunk(string type, params byte[][] parts)
+    {
+        int size = parts.Sum(part => part.Length);
+        var chunk = new byte[8 + size + (size & 1)];
+        Encoding.ASCII.GetBytes(type).CopyTo(chunk, 0);
+        BinaryPrimitives.WriteInt32LittleEndian(chunk.AsSpan(4), size);
+        int offset = 8;
+        foreach (var part in parts)
+        {
+            part.CopyTo(chunk, offset);
+            offset += part.Length;
+        }
+        return chunk;
+    }
+
+    var aviHeader = RiffChunk("LIST", "hdrl"u8.ToArray(), RiffChunk("avih", new byte[56]));
+    var aviMedia = RiffChunk("LIST", "movi"u8.ToArray(), RiffChunk("00dc", new byte[3]));
+    var avi = RiffChunk("RIFF", "AVI "u8.ToArray(), aviHeader, aviMedia);
+    Check(Matches("avi", avi), "AVI with a padded media chunk was rejected");
+    Check(!Matches("avi", avi[..^1]), "truncated AVI RIFF accepted");
+    Check(!Matches("avi", RiffChunk("RIFF", "WAVE"u8.ToArray(), aviHeader, aviMedia)), "WAV accepted as AVI");
+    Check(!Matches("avi", RiffChunk("RIFF", "AVI "u8.ToArray(), aviHeader)), "AVI without movi accepted");
+
+    var qt = Box("ftyp", "qt  "u8.ToArray(), new byte[4]);
+    Check(Matches("mov", qt, mdat, moov), "QuickTime file with trailing movie metadata was rejected");
+    Check(Matches("mov", mdat, moov), "legacy QuickTime file without ftyp was rejected");
+    Check(!Matches("mov", ftyp, mdat, moov), "MP4 without a QuickTime brand accepted as MOV");
+    Check(!Matches("mov", qt, moov), "QuickTime without mdat accepted");
+    Check(!Matches("mov", qt, moov, mdat[..^1]), "truncated QuickTime atom accepted");
+
+    static byte[] EbmlHeader(params byte[][] children) =>
+        [0x1A, 0x45, 0xDF, 0xA3, (byte)(0x80 | children.Sum(child => child.Length)), ..children.SelectMany(child => child)];
+
+    byte[] matroska = [0x42, 0x82, 0x88, .. "matroska"u8];
+    byte[] webm = [0x42, 0x82, 0x84, .. "webm"u8];
+    byte[] segment = [0x18, 0x53, 0x80, 0x67, 0x83, 0xEC, 0x81, 0x00];
+    byte[] streamingSegment = [0x18, 0x53, 0x80, 0x67, 0xFF, 0xEC, 0x81, 0x00];
+    Check(Matches("MKV", EbmlHeader(matroska), segment), "valid Matroska container rejected");
+    Check(Matches("webm", EbmlHeader(webm), streamingSegment), "streaming WebM container rejected");
+    Check(!Matches("webm", EbmlHeader(matroska), segment), "Matroska DocType accepted as WebM");
+    Check(!Matches("mkv", EbmlHeader(matroska), segment[..^1]), "truncated Matroska Segment accepted");
+    Check(!Matches("webm", EbmlHeader(webm)), "WebM without a Segment accepted");
+    Check(!Matches("webm", EbmlHeader(webm, webm), segment), "duplicate EBML DocType accepted");
+    byte[] voidWithDocType = [0xEC, 0x87, .. webm];
+    Check(!Matches("webm", EbmlHeader(voidWithDocType), segment), "DocType bytes inside a Void were accepted");
 }
 finally { File.Delete(path); }
 

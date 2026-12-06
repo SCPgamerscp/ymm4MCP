@@ -12,7 +12,7 @@ namespace YMM4McpPlugin
 
     internal static class Mp4FileInspector
     {
-        private readonly record struct Box(string Type, long End, long PayloadLength);
+        internal readonly record struct Box(string Type, long End, long PayloadLength);
 
         public static Mp4Inspection Inspect(string path)
         {
@@ -264,7 +264,7 @@ namespace YMM4McpPlugin
             }
         }
 
-        private static Box ReadBox(Stream file, long parentEnd)
+        internal static Box ReadBox(Stream file, long parentEnd)
         {
             if (parentEnd - file.Position < 8) throw new InvalidDataException("Incomplete box header");
             var header = Read(file, 8);

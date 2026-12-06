@@ -738,13 +738,6 @@ namespace YMM4McpPlugin
                         new { output_path = path, bytes = info.Length, format });
                 return (true, "", "", new { output_path = path, bytes = info.Length, format = "wav", has_audio = true, verified = true });
             }
-            Span<byte> header = stackalloc byte[12];
-            using (var fs = File.OpenRead(path))
-            {
-                int read = fs.Read(header);
-                if (read < 12)
-                    return (false, "EXPORT_FILE_EMPTY", "出力ファイルが小さすぎます", new { output_path = path, bytes = info.Length, format });
-            }
             if (format.Equals("mp4", StringComparison.OrdinalIgnoreCase))
             {
                 var inspected = Mp4FileInspector.Inspect(path);
@@ -758,7 +751,11 @@ namespace YMM4McpPlugin
                     audio_channels = inspected.AudioChannels,
                     verified = true });
             }
-            return (true, "", "", new { output_path = path, bytes = info.Length, format, verified = true });
+            if (!ExportContainerInspector.Matches(path, format))
+                return (false, "EXPORT_VERIFY_FAILED", "出力ファイルのコンテナ構造が指定形式と一致しません",
+                    new { output_path = path, bytes = info.Length, format, verified = false });
+            return (true, "", "", new { output_path = path, bytes = info.Length, format, verified = true,
+                verification_scope = "container_structure_only", streams_verified = false });
         }
 
         private sealed class ExportDiscovery
