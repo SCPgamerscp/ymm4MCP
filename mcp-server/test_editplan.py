@@ -357,7 +357,7 @@ class EditPlanDispatchTests(unittest.IsolatedAsyncioTestCase):
                 # implementation it reaches YMM4 and starts another add.
                 concurrent = await asyncio.wait_for(server.dispatch(reconcile), timeout=5)
                 self.assertEqual(concurrent.get("error_code"), "EDIT_PLAN_IN_PROGRESS", concurrent)
-                worker = server._active_edit_plans["edit-1"]
+                worker = server._active_edit_plan
             finally:
                 finish_add.set()
             applied = await asyncio.wait_for(worker, timeout=5)
@@ -366,6 +366,57 @@ class EditPlanDispatchTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(applied["success"], applied)
         self.assertTrue(replay["replayed"], replay)
         self.assertEqual(len(additions), 1)
+
+    async def test_concurrent_plans_with_different_or_missing_keys_cannot_add_duplicates(self):
+        for initial_key, competing_key in (("edit-1", "other"), ("edit-1", None), (None, "other"), (None, None)):
+            with self.subTest(initial_key=initial_key, competing_key=competing_key):
+                add_started = asyncio.Event()
+                finish_add = asyncio.Event()
+                native_items = []
+                first_request = {"action": "apply_edit", "plan": one_text_plan()["plan"]}
+                competing_request = {"action": "reconcile_edit", "plan": one_text_plan()["plan"]}
+                if initial_key is not None:
+                    first_request["idempotency_key"] = initial_key
+                if competing_key is not None:
+                    competing_request["idempotency_key"] = competing_key
+
+                async def get(path):
+                    if path == "/characters":
+                        return {"success": True, "characters": []}
+                    if path == "/items":
+                        return {"success": True, "items": list(native_items)}
+                    if path == "/edits/state":
+                        return {"success": True, "bindings": []}
+                    raise AssertionError(path)
+
+                async def post(path, body, **unused):
+                    if path == "/edits/bindings":
+                        return {"success": True}
+                    self.assertEqual(path, "/items/text")
+                    self.assertFalse(add_started.is_set(), "a second plan reached the native add")
+                    add_started.set()
+                    await finish_add.wait()
+                    item = {"item_id": "native:caption", "revision": "r1", "type": "TextItem", **body}
+                    native_items.append(item)
+                    return {"success": True, **item}
+
+                with (patch.object(server, "ymm4_get", AsyncMock(side_effect=get)) as reads,
+                      patch.object(server, "ymm4_post", AsyncMock(side_effect=post)) as writes):
+                    first = asyncio.create_task(server.dispatch(first_request))
+                    try:
+                        await asyncio.wait_for(add_started.wait(), timeout=5)
+                        read_count = reads.await_count
+                        concurrent = await asyncio.wait_for(server.dispatch(competing_request), timeout=5)
+                        self.assertEqual(concurrent["error_code"], "EDIT_PLAN_IN_PROGRESS")
+                        self.assertEqual(reads.await_count, read_count)
+                    finally:
+                        finish_add.set()
+                        applied = await first
+                    recovered = await server.dispatch(competing_request)
+                self.assertTrue(applied["success"], applied)
+                self.assertTrue(recovered["success"], recovered)
+                self.assertEqual((recovered["added"], recovered["kept"]), (0, 1))
+                self.assertEqual([call.args[0] for call in writes.await_args_list].count("/items/text"), 1)
 
     async def test_cancelled_edit_before_the_first_write_releases_the_key(self):
         host_started = asyncio.Event()
