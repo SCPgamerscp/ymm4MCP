@@ -394,6 +394,33 @@ class KeyframePersistenceTests(unittest.TestCase):
         with self.assertRaisesRegex(ProbeError, "inventory differs"):
             verify(self.client, BASE, HEADERS, self.snapshot)
 
+    def test_capture_rejects_other_animation_changes_during_readback(self):
+        def change_opacity_after_key_read(request):
+            response = self.fake(request)
+            if request.url.params.get("prop") == "X":
+                self.fake.frames["Opacity"] = [{"at": 0, "value": 50.0}]
+            return response
+
+        with httpx.Client(transport=httpx.MockTransport(change_opacity_after_key_read), trust_env=False) as client:
+            with self.assertRaisesRegex(ProbeError, "Animation inventory changed during snapshot"):
+                capture(client, BASE, HEADERS, "native:test", 24,
+                        {"Zoom": 1.25, "X": 80.0}, self.snapshot)
+        self.assertFalse(self.snapshot.exists())
+
+    def test_verify_rejects_other_animation_changes_during_readback(self):
+        self.capture()
+        self.save()
+
+        def change_opacity_after_key_read(request):
+            response = self.fake(request)
+            if request.url.params.get("prop") == "X":
+                self.fake.frames["Opacity"] = [{"at": 0, "value": 50.0}]
+            return response
+
+        with httpx.Client(transport=httpx.MockTransport(change_opacity_after_key_read), trust_env=False) as client:
+            with self.assertRaisesRegex(ProbeError, "Animation inventory changed during snapshot"):
+                verify(client, BASE, HEADERS, self.snapshot)
+
     def test_verify_detects_changed_project_path(self):
         self.capture()
         other = Path(self.tmp.name) / "different.ymmp"

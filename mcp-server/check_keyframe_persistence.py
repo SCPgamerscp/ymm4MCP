@@ -96,6 +96,10 @@ def _state(client: httpx.Client, base: str, headers: dict,
             raise ProbeError(f"{prop}: expected {expected}, got {actual!r}")
     if validate_test_item(client, base, headers, item_id, at, require_persistent=True) != initial:
         raise ProbeError("Image or live timeline changed during snapshot")
+    final_animations, final_revision = snapshot_all_animations(
+        client, base, headers, item_id, item_start_frame=item_start, expected_timeline_id=initial.timeline_id)
+    if final_revision != revision or final_animations != animations:
+        raise ProbeError("Animation inventory changed during snapshot")
     return animations, initial
 
 
