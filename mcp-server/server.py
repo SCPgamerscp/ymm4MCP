@@ -1823,12 +1823,13 @@ async def add_script(args: dict, *, expected_snapshot: str | None = None,
             length = integer(res.get("length"), "actual voice length", 1)
             actual_frame = integer(res.get("frame"), "actual frame")
             actual_layer = integer(res.get("layer"), "actual layer")
+            quality_guard.validate_reported_end_frame(res, "added voice")
             frame = integer(actual_frame + length + gap, "next frame")
         except ValueError:
             return {"success": False, "error_code": "VOICE_LENGTH_UNKNOWN",
                     "error": "追加結果の実長を確定できません。推定尺で続行せずitemsで確認してください。",
                     "added": len(results), "failed_line": index, "details": results,
-                    "rolled_back": False}
+                    "outcome_unknown": True, "rolled_back": False}
         if actual_frame != requested_frame or \
                 actual_layer != line["layer"] or \
                 not isinstance(item_id, str) or not item_id or \

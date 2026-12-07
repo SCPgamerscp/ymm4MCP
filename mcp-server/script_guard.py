@@ -29,6 +29,10 @@ def verify_added_lines(receipts, lines, items):
         if (not isinstance(observed, str) or
                 observed.replace("\r\n", "\n") != line["text"].replace("\r\n", "\n")):
             mismatches.append("text")
+        try:
+            quality_guard.validate_reported_end_frame(item, "observed voice")
+        except ValueError:
+            mismatches.append("endFrame")
         if mismatches:
             failures.append({"id": detail["id"], "item_id": detail["item_id"],
                              "reason": "STATE_MISMATCH", "fields": mismatches})

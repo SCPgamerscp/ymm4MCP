@@ -354,6 +354,39 @@ class ScriptSnapshotTests(unittest.IsolatedAsyncioTestCase):
                 else:
                     self.assertTrue(result["verified"])
 
+    async def test_conflicting_voice_end_frame_stops_before_sending_next_line(self):
+        added = {"success": True, "item_id": "native:one", "revision": "r1",
+                 "frame": 40, "layer": 0, "length": 10}
+        for end in (49, 50.0, True):
+            with (self.subTest(end=end),
+                  patch.object(server, "ymm4_get", AsyncMock(side_effect=[
+                      {"characters": [{"name": "A"}]}, {"items": [], "count": 0}])),
+                  patch.object(server, "ymm4_post", AsyncMock(
+                      return_value={**added, "endFrame": end})) as post):
+                result = await server.dispatch({"action": "add_script", "start_frame": 40, "lines": [
+                    {"text": text, "character": "A"} for text in ("one", "two")]})
+                self.assertEqual(result.get("error_code"), "VOICE_LENGTH_UNKNOWN", result)
+                self.assertTrue(result["outcome_unknown"])
+                post.assert_awaited_once()
+
+    async def test_conflicting_final_voice_end_frame_cannot_verify_script(self):
+        added = {"success": True, "item_id": "native:one", "revision": "r1",
+                 "frame": 40, "layer": 0, "length": 10, "endFrame": 50}
+        for end, verified in ((50, True), (51, False), (50.0, False)):
+            observed = {**added, "endFrame": end, "type": "VoiceItem", "text": "one"}
+            with (self.subTest(end=end),
+                  patch.object(server, "ymm4_get", AsyncMock(side_effect=[
+                      {"characters": [{"name": "A"}]}, {"items": [], "count": 0},
+                      {"items": [observed], "count": 1}])),
+                  patch.object(server, "ymm4_post", AsyncMock(return_value=added)) as post):
+                result = await server.dispatch({"action": "add_script", "start_frame": 40,
+                                                "lines": [{"text": "one", "character": "A"}]})
+                self.assertEqual(result.get("verified", False), verified, result)
+                if not verified:
+                    self.assertEqual(result["error_code"], "SCRIPT_VERIFY_FAILED")
+                    self.assertEqual(result["verification_failures"][0]["fields"], ["endFrame"])
+                post.assert_awaited_once()
+
     async def test_append_stops_on_a_reused_item_id_or_unverified_receipt(self):
         prior = {"item_id": "native:one", "revision": "r1", "frame": 0, "layer": 0, "length": 10}
         for receipt in (
