@@ -1838,6 +1838,13 @@ async def add_script(args: dict, *, expected_snapshot: str | None = None,
                     "error": "追加結果の位置またはIDを確認できません。itemsを確認してください",
                     "added": len(results), "failed_line": index, "details": results,
                     "outcome_unknown": True, "rolled_back": False}
+        mismatches = script_guard.voice_content_mismatches(res, line)
+        if mismatches:
+            return {"success": False, "error_code": "VOICE_CONTENT_UNVERIFIED",
+                    "error": "追加したセリフの内容が要求と一致しないため、次の行を追加せず停止しました",
+                    "added": len(results), "failed_line": index, "details": results,
+                    "content": {"item_id": item_id, "fields": mismatches},
+                    "outcome_unknown": True, "rolled_back": False}
         seen_item_ids.add(item_id)
     try:
         snapshot = await ymm4_get("/items")

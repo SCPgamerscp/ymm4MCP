@@ -9,6 +9,22 @@ from editing import integer, plan_script
 from scene_media import is_known_item_type
 
 
+def voice_content_mismatches(item, line, *, require_type_and_text=False):
+    """Compare dialogue evidence from a write receipt or a live timeline item."""
+    mismatches = []
+    if (require_type_and_text or "type" in item) and not is_known_item_type(item.get("type"), ("voiceitem",)):
+        mismatches.append("type")
+    if require_type_and_text or "text" in item:
+        observed = item.get("text")
+        # Preserve dialogue and whitespace except for the host's CRLF conversion.
+        if (not isinstance(observed, str) or
+                observed.replace("\r\n", "\n") != line["text"].replace("\r\n", "\n")):
+            mismatches.append("text")
+    if "character" in item and item["character"] != line["character"]:
+        mismatches.append("character")
+    return mismatches
+
+
 def verify_added_lines(receipts, lines, items):
     """Check native voice items against the accepted placement and requested text."""
     details = [{"id": str(index), "op": "add", "item_id": receipt["item_id"], "result": receipt}
@@ -21,14 +37,7 @@ def verify_added_lines(receipts, lines, items):
         if detail["id"] in failed_ids:
             continue
         item = items_by_id[detail["item_id"]]
-        mismatches = []
-        if not is_known_item_type(item.get("type"), ("voiceitem",)):
-            mismatches.append("type")
-        observed = item.get("text")
-        # Preserve dialogue content and whitespace. Windows can store LF as CRLF.
-        if (not isinstance(observed, str) or
-                observed.replace("\r\n", "\n") != line["text"].replace("\r\n", "\n")):
-            mismatches.append("text")
+        mismatches = voice_content_mismatches(item, line, require_type_and_text=True)
         try:
             quality_guard.validate_reported_end_frame(item, "observed voice")
         except ValueError:

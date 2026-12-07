@@ -337,6 +337,9 @@ class ScriptSnapshotTests(unittest.IsolatedAsyncioTestCase):
                 ({"type": "FakeVoiceItem", "text": line}, ["type"]),
                 ({"type": "VoiceItem", "text": "別のセリフ"}, ["text"]),
                 ({"type": "VoiceItem", "text": line + " "}, ["text"]),
+                ({"type": "VoiceItem", "text": line, "character": "A"}, []),
+                ({"type": "VoiceItem", "text": line, "character": "B"}, ["character"]),
+                ({"type": "VoiceItem", "text": line, "character": None}, ["character"]),
                 ({}, ["type", "text"])):
             readback = {**original, "count": 1, "items": [{**added, **metadata}]}
             with (self.subTest(metadata=metadata),
@@ -353,6 +356,38 @@ class ScriptSnapshotTests(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual(result["added"], 1)
                 else:
                     self.assertTrue(result["verified"])
+
+    async def test_wrong_voice_content_stops_before_sending_next_line(self):
+        first = {"success": True, "item_id": "native:one", "revision": "r1",
+                 "frame": 4, "layer": 0, "length": 10}
+        following = {**first, "item_id": "native:two", "revision": "r2",
+                     "frame": 14, "type": "VoiceItem", "text": "two"}
+        request = {"action": "add_script", "start_frame": 4, "lines": [
+            {"text": "one\nline", "character": "A"}, {"text": "two", "character": "A"}]}
+        for native, fields in (
+                ({"type": "TextItem", "text": "one\nline"}, ["type"]),
+                ({"type": "VoiceItem", "text": "different"}, ["text"]),
+                ({"type": "VoiceItem", "text": "", "character": "B"}, ["text", "character"]),
+                ({"type": "VoiceItem", "text": "one\r\nline", "character": "A"}, [])):
+            readback = {"items": [{**first, "type": "VoiceItem", "text": "one\nline"}, following]}
+            with (
+                self.subTest(native=native),
+                patch.object(server, "ymm4_get", AsyncMock(side_effect=[
+                    {"characters": [{"name": "A"}]}, {"items": []}, readback])) as get,
+                patch.object(server, "ymm4_post", AsyncMock(side_effect=[
+                    {**first, **native}, following])) as post,
+            ):
+                result = await server.dispatch(request)
+                if fields:
+                    self.assertEqual(result.get("error_code"), "VOICE_CONTENT_UNVERIFIED", result)
+                    self.assertEqual(result["content"]["fields"], fields)
+                    self.assertEqual((result["added"], result["failed_line"]), (1, 0))
+                    self.assertTrue(result["outcome_unknown"])
+                    post.assert_awaited_once()
+                    self.assertEqual(get.await_count, 2)
+                else:
+                    self.assertTrue(result["verified"], result)
+                    self.assertEqual(post.await_count, 2)
 
     async def test_conflicting_voice_end_frame_stops_before_sending_next_line(self):
         added = {"success": True, "item_id": "native:one", "revision": "r1",
