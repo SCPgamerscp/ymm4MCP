@@ -711,6 +711,39 @@ class EditPlanDispatchTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(result["success"], result)
         self.assertEqual((result["kept"], result["added"]), (1, 1))
 
+    async def test_inconsistent_reused_end_frame_blocks_planning_and_replay(self):
+        request = one_text_plan()
+        original = {"item_id": "native:caption", "type": "TextItem", "text": "hello",
+                    "layer": 1, "frame": 0, "length": 10, "revision": "r1"}
+        for fields, expected_field in (
+                ({"endFrame": 9}, "endFrame"),
+                ({"end_frame": 10, "endFrame": 10.0}, "endFrame"),
+                ({"endFrame": 10, "end_frame": None}, "end_frame"),
+                ({"endFrame": 10, "end_frame": 10}, None)):
+            for bindings in ([], [one_text_record()]):
+                for action in ("plan_edit", "apply_edit", "reconcile_edit"):
+                    with self.subTest(fields=fields, binding=bool(bindings), action=action):
+                        get, writes = self._patches([{**original, **fields}], [], {"success": True}, bindings)
+                        with get, writes as post:
+                            result = await server.dispatch({"action": action, **request})
+                        if expected_field:
+                            post.assert_not_awaited()
+                            if action == "plan_edit" and not bindings:
+                                self.assertFalse(result["passed"], result)
+                                self.assertIn("ITEM_TIMING_UNVERIFIED",
+                                              {row.get("reason") for row in result["warnings"]})
+                            else:
+                                self.assertEqual(result.get("error_code"), "EDIT_STATE_CONFLICT", result)
+                        elif action == "plan_edit":
+                            post.assert_not_awaited()
+                            self.assertTrue(result["passed"], result)
+                        elif bindings:
+                            post.assert_not_awaited()
+                            self.assertTrue(result["replayed"], result)
+                        else:
+                            self.assertTrue(result["success"], result)
+                            self.assertEqual(result["added"], 0)
+
     async def test_reused_text_timing_drift_cannot_be_saved_as_a_binding(self):
         for action in ("apply_edit", "reconcile_edit"):
             for field, value in (("frame", 31), ("layer", 2), ("length", 45), ("length", None)):
@@ -1053,7 +1086,8 @@ class EditPlanDispatchTests(unittest.IsolatedAsyncioTestCase):
         planned = {"item_id": "native:caption", "revision": "r1", "type": "TextItem",
                    "frame": 0, "layer": 1, "length": 10, "text": "hello"}
         for field, unexpected in (("frame", 5), ("layer", 2), ("length", 12),
-                                  ("verified", False), ("layer", None)):
+                                  ("verified", False), ("layer", None),
+                                  ("endFrame", 11), ("end_frame", 10.0)):
             with self.subTest(field=field):
                 changed = {**planned, field: unexpected}
                 if unexpected is None:
@@ -1367,6 +1401,23 @@ class EditPlanDispatchTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(posted.await_count, 1)
         self.assertEqual(result["error_code"], "EDIT_VERIFY_FAILED")
         self.assertEqual(result["verification_failures"][0]["fields"], ["frame"])
+
+    async def test_post_apply_requires_consistent_live_end_before_saving_binding(self):
+        native = {"item_id": "native:caption", "revision": "r1", "frame": 0, "layer": 1,
+                  "length": 10, "type": "TextItem", "text": "hello"}
+        current = []
+
+        async def post(path, body, **unused):
+            self.assertEqual(path, "/items/text")
+            current.append({**native, "end_frame": 9, "endFrame": 10})
+            return {"success": True, **native, "endFrame": 10}
+
+        get, writes = self._patches(current, [], post)
+        with get, writes as posted:
+            result = await server.dispatch({"action": "apply_edit", **one_text_plan()})
+        self.assertEqual(result.get("error_code"), "EDIT_VERIFY_FAILED", result)
+        self.assertEqual(result["verification_failures"][0]["fields"], ["end_frame"])
+        posted.assert_awaited_once()
 
     async def test_post_apply_checks_live_media_source_before_saving_binding(self):
         args = {**one_video_plan(), "idempotency_key": "edit-clip"}

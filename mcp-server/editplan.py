@@ -443,6 +443,9 @@ def binding_conflict(plan, current_items, record):
             changed.append({"id": item["id"], "item_id": bound["item_id"],
                             "expected_revision": expected_revision,
                             "actual_revision": actual_revision})
+        elif end_fields := inconsistent_item_end_fields(current):
+            changed.append({"id": item["id"], "item_id": bound["item_id"],
+                            "reason": "ITEM_TIMING_UNVERIFIED", "fields": end_fields})
         elif "source" in item:
             reason = None
             if not is_known_item_type(current.get("type"), (item["kind"] + "item",)):
@@ -534,6 +537,7 @@ def verify_applied_items(details, current_items):
                       if not valid(field, expected.get(field))
                       or not valid(field, current.get(field))
                       or current[field] != expected[field]]
+        mismatches.extend(inconsistent_item_end_fields(current))
         if source is not None:
             if not is_known_item_type(current.get("type"), (detail["kind"] + "item",)):
                 mismatches.append("type")
@@ -582,10 +586,26 @@ def _placement_mismatches(item, current):
             (type(current.get(field)) is not int or current[field] != item[field])]
 
 
+def inconsistent_item_end_fields(item):
+    """Find invalid end-frame evidence while accepting legacy replies that omit it."""
+    fields = [field for field in ("endFrame", "end_frame") if field in item]
+    if not fields:
+        return fields
+    try:
+        frame = integer(item.get("frame"), "actual frame")
+        length = integer(item.get("length"), "actual length", 1)
+        end = integer(frame + length, "actual end frame", 1)
+    except ValueError:
+        return fields
+    return [field for field in fields if type(item[field]) is not int or item[field] != end]
+
+
 def observed_next_frame(item, gap):
     """Return the placement cursor using only the host's actual item timing."""
     frame = integer(item.get("frame"), "actual frame")
     length = integer(item.get("length"), "actual length", 1)
+    if inconsistent_item_end_fields(item):
+        raise ValueError("reported end frame disagrees with frame and length")
     return integer(frame + length + gap, "next frame")
 
 

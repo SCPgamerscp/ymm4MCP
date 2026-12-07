@@ -2080,6 +2080,7 @@ async def run_edit_plan(args: dict, dry_run: bool) -> dict:
             mismatches = [field for field in ("frame", "layer", "length")
                           if field in payload and (field in res or "verified" in res) and
                           (type(res.get(field)) is not int or res[field] != payload[field])]
+            mismatches.extend(editplan.inconsistent_item_end_fields(res))
             try:
                 next_frame = editplan.observed_next_frame(res, gap)
             except ValueError:
