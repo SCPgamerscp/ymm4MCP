@@ -1011,7 +1011,7 @@ async def _tachie_reaction(args: dict, *, shake: bool) -> dict:
 async def _read_ripple_host_state(path: str) -> dict | None:
     try:
         return await ymm4_get(path)
-    except (httpx.HTTPError, ValueError):
+    except (httpx.HTTPError, ValueError, RecursionError):
         return None
 
 

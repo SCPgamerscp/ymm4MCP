@@ -113,6 +113,8 @@ class RippleEvidenceDispatchTests(unittest.IsolatedAsyncioTestCase):
         for reads, code in (
             ([httpx.ConnectError("project disconnected")], "RIPPLE_PROJECT_UNAVAILABLE"),
             ([PROJECT, ValueError("malformed inventory JSON")], "RIPPLE_SNAPSHOT_UNAVAILABLE"),
+            ([PROJECT, RecursionError("inventory JSON could not be decoded")],
+             "RIPPLE_SNAPSHOT_UNAVAILABLE"),
             ([PROJECT, BEFORE, httpx.ReadTimeout("project timed out")], "RIPPLE_PROJECT_UNAVAILABLE"),
         ):
             with self.subTest(code=code, reads=len(reads)), patch.object(
@@ -128,6 +130,8 @@ class RippleEvidenceDispatchTests(unittest.IsolatedAsyncioTestCase):
         for reads, code in (
             ([httpx.ConnectError("project disconnected")], "RIPPLE_PROJECT_UNAVAILABLE"),
             ([PROJECT, ValueError("malformed inventory JSON")], "RIPPLE_AFTER_SNAPSHOT_INVALID"),
+            ([PROJECT, RecursionError("inventory JSON could not be decoded")],
+             "RIPPLE_AFTER_SNAPSHOT_INVALID"),
             ([PROJECT, AFTER, httpx.ReadTimeout("project timed out")], "RIPPLE_PROJECT_UNAVAILABLE"),
         ):
             with self.subTest(code=code, reads=len(reads)), patch.object(server, "ymm4_get", AsyncMock(

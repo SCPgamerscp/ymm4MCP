@@ -64,7 +64,7 @@ def _inventory(snapshot):
                         type(item[end_key]) is not int or
                         item[end_key] != frame + length):
                     return None
-        except (ValueError, TypeError, OverflowError, UnicodeError):
+        except (ValueError, TypeError, OverflowError, RecursionError):
             return None
         by_id[identity] = item
     return by_id

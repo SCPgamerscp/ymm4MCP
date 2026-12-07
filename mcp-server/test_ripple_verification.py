@@ -1,6 +1,7 @@
 """Post-edit ripple acceptance tests (#61); no YMM4 host is mutated."""
 import unittest
-from ripple_verification import verify_ripple_result as verify
+from unittest.mock import patch
+from ripple_verification import _canonical, verify_ripple_result as verify
 
 
 def item(name, frame, length=10, layer=1, revision="r1", **extra):
@@ -93,6 +94,24 @@ class RippleVerificationTests(unittest.TestCase):
     def test_before_invalid_rejected(self):
         before = {"items": self.before["items"], "count": True}
         self.assertEqual(self.check(before=before)["error_code"], "RIPPLE_BEFORE_SNAPSHOT_INVALID")
+
+    def test_item_metadata_encoding_failure_invalidates_snapshot(self):
+        def encode(value):
+            if isinstance(value, dict) and "effect" in value:
+                raise RecursionError("nested metadata could not be encoded")
+            return _canonical(value)
+
+        with patch("ripple_verification._canonical", side_effect=encode):
+            for snapshot, side, code in (
+                    (self.before, "before", "RIPPLE_BEFORE_SNAPSHOT_INVALID"),
+                    (self.after, "after", "RIPPLE_AFTER_SNAPSHOT_INVALID")):
+                with self.subTest(side=side):
+                    first, *rest = snapshot["items"]
+                    invalid = snap({**first, "effect": {"enabled": True}}, *rest)
+                    result = self.check(**{side: invalid})
+                    self.assertFalse(result["passed"])
+                    self.assertEqual(result["error_code"], code)
+        self.assertTrue(self.check()["passed"])
 
     def test_stale_revision_preflight_fails(self):
         result = verify(self.before, self.after, start_frame=10, end_frame=20,
