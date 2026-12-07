@@ -218,6 +218,13 @@ try
             layoutQa.Issues.Any(i => i.Code == "CHANNEL_PHASE_INVERSION") == (mask != 0xC),
             "front-center and LFE must not be reported as an imbalanced or inverted stereo pair");
     }
+    foreach (uint mask in new uint[] { 0x1, 0x7 })
+    {
+        File.WriteAllBytes(path, FloatWave(oppositeWithImbalance, extensible: true, speakerMask: mask));
+        var invalidLayout = WavAudioInspector.Inspect(path);
+        Check(!invalidLayout.Success && invalidLayout.ErrorCode == "AUDIO_FILE_INVALID",
+            "a speaker mask that disagrees with the interleaved channel count was accepted");
+    }
     const int dropoutRate = 8000;
     const double dropoutSeconds = 0.75;
     var alternatingStereo = new short[dropoutRate * 2 * 2];

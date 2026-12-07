@@ -3,6 +3,7 @@ using System.Buffers.Binary;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
+using System.Numerics;
 using System.Text;
 
 namespace YMM4McpPlugin
@@ -110,6 +111,8 @@ namespace YMM4McpPlugin
                     return Fail("AUDIO_FILE_INVALID", "WAV の byte rate と sample rate/block align が一致しません");
                 if (dataStart < 0 || dataSize == 0 || dataSize % align != 0)
                     return Fail("AUDIO_FILE_INVALID", "PCM データが不完全です");
+                if (channelMask != 0 && BitOperations.PopCount(channelMask) != channels)
+                    return Fail("AUDIO_FILE_INVALID", "WAV のチャンネル数とスピーカー配置が一致しません");
 
                 // WAVs without speaker positions keep the conventional stereo interpretation.
                 bool hasStereoPair = channels == 2 &&
