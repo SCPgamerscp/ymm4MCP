@@ -186,7 +186,7 @@ TOOLS = [
                 "release_frames": {"type": "integer", "minimum": 1, "maximum": 300, "description": "duck_bgm: 発話後の復帰フレーム。既定10"},
                 "template_path": {"type": "string", "description": "create_from_template: YMM4側で開ける既存の .ymmp 絶対パス"},
                 "plan": {"type": "object", "description": "plan_edit/apply_edit/reconcile_edit: 完成状態のEditPlan（scenesとitems）"},
-                "expected_plan_hash": {"type": "string", "pattern": "^[0-9a-f]{64}$", "description": "apply_edit/reconcile_edit: 確認済みplan_editのplan_hash。異なる場合は編集前に停止"},
+                "expected_plan_hash": {"type": "string", "pattern": "^[0-9a-f]{64}$", "description": "apply_edit/reconcile_edit/duck_bgm: プレビューで返したplan_hash。異なる場合は編集前に停止"},
                 "expected_snapshot_hash": {"type": "string", "pattern": "^[0-9a-f]{64}$", "description": "apply_edit/reconcile_edit/add_script/duck_bgm: 確認済みタイムラインハッシュ。不一致なら編集前に停止"},
                 "atomic_scenes": {"type": "boolean", "description": "apply_edit: シーン途中の失敗でそのシーンの追加分を削除する。既定true"},
                 "check_project_settings": {"type": "boolean", "description": "plan_edit/apply_edit: 計画のFPS・解像度が現在のYMM4プロジェクトと一致することを確認する"},
@@ -719,6 +719,10 @@ async def run_bgm_ducking(args: dict) -> dict:
     if expected_snapshot is not None and (not isinstance(expected_snapshot, str) or
             re.fullmatch(r"[0-9a-f]{64}", expected_snapshot) is None):
         raise ValueError("expected_snapshot_hash must be a lowercase SHA-256 hex digest")
+    expected_plan = args.get("expected_plan_hash")
+    if expected_plan is not None and (not isinstance(expected_plan, str) or
+            re.fullmatch(r"[0-9a-f]{64}", expected_plan) is None):
+        raise ValueError("expected_plan_hash must be a lowercase SHA-256 hex digest")
     expected_baseline = args.get("expected_base_volume")
     if expected_baseline is not None:
         if isinstance(expected_baseline, bool) or not isinstance(expected_baseline, (int, float)):
@@ -830,9 +834,19 @@ async def run_bgm_ducking(args: dict) -> dict:
                           ratio=args.get("duck_ratio", .3),
                           attack_frames=args.get("attack_frames", 5),
                           release_frames=args.get("release_frames", 10))
+    # Bind the exact reviewed curve, the baseline, and which voices the
+    # guarded writes track. Different voice selections can yield the same curve.
+    plan_data = {"snapshot_hash": snapshot_hash, "bgm_item_id": item_id,
+                 "voice_item_ids": None if selected is None else sorted(selected),
+                 "base_volume": baseline, "keyframes": points}
+    encoded = json.dumps(plan_data, sort_keys=True, separators=(",", ":"), allow_nan=False)
+    plan_hash = hashlib.sha256(encoded.encode("utf-8")).hexdigest()
+    if expected_plan is not None and expected_plan != plan_hash:
+        return {"success": False, "error_code": "BGM_DUCKING_PLAN_CONFLICT",
+                "expected_plan_hash": expected_plan, "actual_plan_hash": plan_hash, "applied": []}
     result = {"success": True, "dry_run": dry_run, "bgm_item_id": item_id,
               "voice_count": len(voices), "keyframes": points, "base_volume": baseline,
-              "snapshot_hash": snapshot_hash}
+              "snapshot_hash": snapshot_hash, "plan_hash": plan_hash}
     if dry_run or not points:
         return result
     project = await ymm4_get("/project")

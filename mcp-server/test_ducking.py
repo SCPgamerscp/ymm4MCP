@@ -53,6 +53,69 @@ class DuckingPlanTests(unittest.TestCase):
 
 
 class DuckingDispatchTests(unittest.IsolatedAsyncioTestCase):
+    async def test_apply_binds_reviewed_curve_and_voice_selection(self):
+        bgm, voice = ITEMS["items"]
+        # Two voices with identical timing produce the same curve even if the
+        # selected ID changes. Selection still controls the guarded edits.
+        snapshot = {**ITEMS, "items": [bgm, voice, {**voice, "item_id": "voice:2"}]}
+        args = {"action": "duck_bgm", "bgm_item_id": "bgm:1",
+                "voice_item_ids": ["voice:1"]}
+        with patch.object(server, "ymm4_get", AsyncMock(side_effect=[snapshot, KEYS])):
+            preview = await server.dispatch(args)
+        self.assertTrue(preview["success"], preview)
+        self.assertRegex(preview.get("plan_hash", ""), r"^[a-f0-9]{64}$")
+        apply = {**args, "dry_run": False, "expected_plan_hash": preview["plan_hash"]}
+        for changes, baseline in (
+                ({"duck_ratio": 0.5}, KEYS),
+                ({"voice_item_ids": ["voice:2"]}, KEYS),
+                ({"attack_frames": 6}, KEYS),
+                ({"release_frames": 12}, KEYS),
+                ({}, {**KEYS, "animations": [{"prop": "Volume", "keyframes": [
+                    {"at": 0, "value": 70.0}]}]})):
+            with (
+                self.subTest(changes=changes, baseline=baseline),
+                patch.object(server, "ymm4_get", AsyncMock(side_effect=[snapshot, baseline])) as get,
+                patch.object(server, "ymm4_post", new_callable=AsyncMock) as post,
+            ):
+                result = await server.dispatch({**apply, **changes})
+                self.assertFalse(result["success"], result)
+                self.assertEqual(result["error_code"], "BGM_DUCKING_PLAN_CONFLICT")
+                self.assertEqual(result["expected_plan_hash"], preview["plan_hash"])
+                self.assertNotEqual(result["actual_plan_hash"], preview["plan_hash"])
+                self.assertEqual(result["applied"], [])
+                self.assertEqual(get.await_count, 2)
+                post.assert_not_awaited()
+
+    async def test_equivalent_ducking_preview_plan_is_accepted(self):
+        bgm, voice = ITEMS["items"]
+        voices = [voice, {**voice, "item_id": "voice:2", "frame": 40}]
+        args = {"action": "duck_bgm", "bgm_item_id": "bgm:1",
+                "voice_item_ids": ["voice:1", "voice:2"]}
+        with patch.object(server, "ymm4_get", AsyncMock(side_effect=[
+                {**ITEMS, "items": [bgm, *voices]}, KEYS])):
+            preview = await server.dispatch(args)
+        self.assertRegex(preview.get("plan_hash", ""), r"^[a-f0-9]{64}$")
+        project = {"success": False, "error_code": "PROJECT_SAVE_REQUIRED"}
+        with (
+            patch.object(server, "ymm4_get", AsyncMock(side_effect=[
+                {**ITEMS, "items": [*reversed(voices), bgm]}, KEYS, project])) as get,
+            patch.object(server, "ymm4_post", new_callable=AsyncMock) as post,
+        ):
+            result = await server.dispatch({**args, "voice_item_ids": ["voice:2", "voice:1"],
+                                            "dry_run": False, "expected_plan_hash": preview["plan_hash"]})
+        self.assertEqual(result["error_code"], "PROJECT_SAVE_REQUIRED")
+        self.assertEqual(get.await_args.args, ("/project",))
+        post.assert_not_awaited()
+
+    async def test_invalid_ducking_plan_hash_is_rejected_before_host_access(self):
+        for value in (True, "A" * 64, "a" * 63, "a" * 65):
+            with self.subTest(value=value), patch.object(
+                    server, "ymm4_get", new_callable=AsyncMock) as get:
+                with self.assertRaisesRegex(ValueError, "expected_plan_hash"):
+                    await server.dispatch({"action": "duck_bgm", "bgm_item_id": "bgm:1",
+                                           "expected_plan_hash": value})
+                get.assert_not_awaited()
+
     async def test_apply_rejects_another_timeline_with_the_same_reviewed_item_rows(self):
         args = {"action": "duck_bgm", "bgm_item_id": "bgm:1"}
         with patch.object(server, "ymm4_get", AsyncMock(side_effect=[ITEMS, KEYS])):
@@ -275,9 +338,11 @@ class DuckingDispatchTests(unittest.IsolatedAsyncioTestCase):
         with patch.object(server, "ymm4_get", AsyncMock(side_effect=gets)), \
              patch.object(server, "ymm4_post", AsyncMock(side_effect=posts)) as post:
             result = await server.dispatch({**args, "dry_run": False,
+                                            "expected_plan_hash": preview["plan_hash"],
                                             "expected_snapshot_hash": preview["snapshot_hash"],
                                             "expected_base_volume": preview["base_volume"]})
         self.assertTrue(result["verified"])
+        self.assertEqual(result["plan_hash"], preview["plan_hash"])
         self.assertEqual([call.args[1]["expected_revision"] for call in post.await_args_list[1:]],
                          ["r1", "r2", "r3", "r4"])
         self.assertEqual([call.args[1].get("expected_volume_revision")
