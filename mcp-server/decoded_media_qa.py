@@ -1252,14 +1252,18 @@ def inspect(path, *, require_audio=True, sample_seconds=8, full_decode=False,
     # An exported file can decode correctly while being truncated or longer
     # than the edit plan. This is an error only when the caller supplied an
     # explicit expected duration, with a bounded tolerance.
-    if (expected_duration_seconds is not None and
-            abs(duration - expected_duration_seconds) > duration_tolerance_seconds):
-        issues.append({
-            "code": "EXPORT_DURATION_MISMATCH", "severity": "error",
-            "expected_duration_seconds": expected_duration_seconds,
-            "actual_duration_seconds": duration,
-            "difference_seconds": round(duration - expected_duration_seconds, 6),
-            "tolerance_seconds": duration_tolerance_seconds})
+    # Compare the reported decimal times without binary float subtraction
+    # so a difference exactly at the tolerance is accepted.
+    exact_duration = Fraction(str(duration))
+    if expected_duration_seconds is not None:
+        difference = exact_duration - Fraction(str(expected_duration_seconds))
+        if abs(difference) > Fraction(str(duration_tolerance_seconds)):
+            issues.append({
+                "code": "EXPORT_DURATION_MISMATCH", "severity": "error",
+                "expected_duration_seconds": expected_duration_seconds,
+                "actual_duration_seconds": duration,
+                "difference_seconds": round(float(difference), 6),
+                "tolerance_seconds": duration_tolerance_seconds})
     # Multiple output tracks may intentionally differ, so surface format
     # inconsistencies as QA warnings rather than rejecting the export.
     dimensions = {f'{v["width"]}x{v["height"]}' for v in video_details
@@ -1294,48 +1298,49 @@ def inspect(path, *, require_audio=True, sample_seconds=8, full_decode=False,
                                field: sorted(values)})
     # A successful tail decode only proves that some samples exist in the
     # final window. Track metadata can reveal an earlier end within it.
+    tail_tolerance = Fraction("0.05") if require_tracks_to_end else 1
+    exact_container_start = Fraction(str(container_start))
     for kind, tracks in (("video", videos), ("audio", audios)):
         for ordinal, stream in enumerate(tracks):
             track_duration = _optional_stream_time(stream.get("duration"))
             track_start = _optional_stream_time(stream.get("start_time"), signed=True)
             # An unknown track origin is not evidence that the track starts
             # at the container origin. Avoid invented end/gap warnings.
-            if track_start is not None:
-                track_start -= container_start
-            if require_tracks_to_end and (track_start is None or track_duration is None):
+            offset = (Fraction(str(track_start)) - exact_container_start
+                      if track_start is not None else None)
+            if require_tracks_to_end and (offset is None or track_duration is None):
                 issues.append({"code": "EXPORT_STREAM_TAIL_UNVERIFIABLE",
                                "severity": "error", "stream_type": kind,
                                "stream_ordinal": ordinal})
-            if track_start is not None and track_start > 1.0:
+            if offset is not None and offset > 1:
                 issues.append({"code": "EXPORT_STREAM_STARTS_LATE",
                                "severity": "warning", "stream_type": kind,
                                "stream_ordinal": ordinal,
-                               "missing_head_seconds": round(track_start, 3)})
-            if track_start is not None and track_start < -1.0:
+                               "missing_head_seconds": round(float(offset), 3)})
+            if offset is not None and offset < -1:
                 # Negative preroll is allowed, but excessive offsets should
                 # be visible to the unattended editor as a QA warning.
                 issues.append({"code": "EXPORT_STREAM_STARTS_BEFORE_CONTAINER",
                                "severity": "warning", "stream_type": kind,
                                "stream_ordinal": ordinal,
-                               "preroll_seconds": round(-track_start, 3)})
-            if track_duration is not None and track_start is not None:
-                if track_start + track_duration > duration + 1.0:
+                               "preroll_seconds": round(float(-offset), 3)})
+            if track_duration is not None and offset is not None:
+                missing = exact_duration - offset - Fraction(str(track_duration))
+                if missing < -1:
                     issues.append({"code": "EXPORT_STREAM_EXCEEDS_CONTAINER",
                                    "severity": "warning", "stream_type": kind,
                                    "stream_ordinal": ordinal,
-                                   "excess_seconds": round(
-                                       track_start + track_duration - duration, 3)})
-                missing = duration - (track_start + track_duration)
+                                   "excess_seconds": round(float(-missing), 3)})
                 # A caller requiring end coverage must not accept a truncated
                 # final half-second simply because the advisory threshold was
                 # historically one second. Allow 50 ms of timestamp/encoder
                 # rounding; keep the one-second threshold for default warnings.
-                if missing > (0.05 if require_tracks_to_end else 1.0):
+                if missing > tail_tolerance:
                     issues.append({"code": "EXPORT_STREAM_ENDS_EARLY",
                                    "severity": "error" if require_tracks_to_end else "warning",
                                    "stream_type": kind,
                                    "stream_ordinal": ordinal,
-                                   "missing_tail_seconds": round(missing, 3)})
+                                   "missing_tail_seconds": round(float(missing), 3)})
     # Signal detectors only examine *decoded* frames/samples. If every
     # declared track starts late or ends early, the missing head/tail cannot
     # produce blackdetect/silencedetect events. A strict quality gate must

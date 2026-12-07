@@ -63,6 +63,34 @@ class RealFfmpegExportQaTests(unittest.TestCase):
         self.assertIn("EXPORT_SAMPLE_LONG_SILENCE",
                       {issue["code"] for issue in report["issues"]})
 
+    def test_expected_duration_accepts_exact_decimal_tolerance(self):
+        for expected, passed in ((2.9, True), (3.1, True),
+                                 (2.899999, False), (3.100001, False)):
+            with self.subTest(expected=expected):
+                report = self.inspect(expected_duration_seconds=expected,
+                                      duration_tolerance_seconds=0.1)
+                self.assertEqual(report["passed"], passed, report)
+                codes = {issue["code"] for issue in report["issues"]}
+                self.assertEqual("EXPORT_DURATION_MISMATCH" in codes, not passed, report)
+
+    def test_required_audio_tail_accepts_exact_fifty_millisecond_gap(self):
+        for duration, passed in (("1.15", True), ("1.14998", False)):
+            with self.subTest(audio_duration=duration):
+                path = Path(self.directory.name) / f"tail-{duration}.mov"
+                subprocess.run([
+                    "ffmpeg", "-hide_banner", "-loglevel", "error", "-nostdin", "-y",
+                    "-f", "lavfi", "-i", "color=c=blue:s=64x64:r=10:d=1.2",
+                    "-f", "lavfi", "-i",
+                    f"sine=frequency=440:sample_rate=48000:d={duration}",
+                    "-c:v", "mpeg4", "-c:a", "pcm_s16le", str(path),
+                ], check=True, capture_output=True, timeout=30)
+
+                report = qa.inspect(str(path), sample_seconds=1,
+                                    require_tracks_to_end=True)
+                self.assertEqual(report["passed"], passed, report)
+                codes = {issue["code"] for issue in report["issues"]}
+                self.assertEqual("EXPORT_STREAM_ENDS_EARLY" in codes, not passed, report)
+
     def test_first_audio_sample_decodes_when_video_starts_after_the_window(self):
         path = Path(self.directory.name) / "audio-before-video.mp4"
         subprocess.run([
