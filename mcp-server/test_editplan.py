@@ -945,6 +945,40 @@ class EditPlanDispatchTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([call.args[0] for call in posted.await_args_list],
                          ["/items/text", "/items/voice", "/items/rollback"])
 
+    async def test_explicit_scene_stops_before_adding_later_items_after_an_overrun(self):
+        plan = {"plan": {"scenes": [
+            {"id": "scene", "duration_policy": "explicit", "duration": 45, "items": [
+                {"id": "line", "type": "voice", "text": "hi", "character": "A", "layer": 2},
+                {"id": "caption", "type": "text", "text": "next", "length": 4, "layer": 3},
+            ]},
+        ]}}
+        voice = {"item_id": "native:line", "revision": "r1", "frame": 0, "length": 60,
+                 "layer": 2, "type": "VoiceItem", "text": "hi", "character": "A"}
+        for atomic in (True, False):
+            current = []
+
+            async def post(path, body, **unused):
+                if path == "/items/voice":
+                    current.append(voice)
+                    return {"success": True, **voice}
+                if path == "/items/rollback":
+                    self.assertEqual(body["item_ids"], [voice["item_id"]])
+                    current.remove(voice)
+                    return {"success": True, "removed": 1, "item_ids": [voice["item_id"]]}
+                self.fail(f"Unexpected additional write: {path}")
+
+            with self.subTest(atomic=atomic):
+                get, post_mock = self._patches(current, [{"name": "A"}], post)
+                with get, post_mock as posted:
+                    result = await server.dispatch({"action": "apply_edit", **plan, "atomic_scenes": atomic})
+                self.assertEqual(result.get("error_code"), "SCENE_DURATION_EXCEEDED", result)
+                self.assertEqual(result["failed_id"], "line")
+                self.assertEqual(result["failed_index"], 0)
+                self.assertEqual(result["rolled_back"], atomic)
+                self.assertEqual(current, [] if atomic else [voice])
+                expected_paths = ["/items/voice", "/items/rollback"] if atomic else ["/items/voice"]
+                self.assertEqual([call.args[0] for call in posted.await_args_list], expected_paths)
+
     async def test_explicit_scene_checks_reused_and_bound_voice_duration(self):
         args = {"plan": {"gap": 3, "scenes": [
             {"id": "end", "duration_policy": "explicit", "duration": 45, "items": [

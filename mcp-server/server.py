@@ -2116,6 +2116,12 @@ async def run_edit_plan(args: dict, dry_run: bool) -> dict:
         scene_added = 0
         scene_kept = 0
         for op in scene["ops"]:
+            if scene_id in explicit_ends and scene_details:
+                previous = scene_details[-1]
+                if previous["op"] == "add" and editplan.scene_duration_overrun(
+                        previous["result"], explicit_ends[scene_id], gap) is not None:
+                    # Let the scene failure path below roll back the confirmed additions.
+                    break
             op_index += 1
             if op["op"] == "keep":
                 current = current_by_id.get(op.get("item_id"), {})
