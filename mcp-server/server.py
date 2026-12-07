@@ -26,6 +26,7 @@ import math
 import os
 import ntpath
 import re
+import struct
 import sys
 from typing import Any
 from urllib.parse import quote
@@ -957,6 +958,16 @@ def _tachie_axis_keys(report, item_id, revision, prop, timeline_id, item_start, 
     return keys
 
 
+def _tachie_position_matches(observed: float, requested: float) -> bool:
+    if observed == requested:
+        return True
+    try:
+        # A YMM4 position animation can store Single instead of Double.
+        return struct.pack("!f", observed) == struct.pack("!f", requested)
+    except OverflowError:
+        return False
+
+
 def _tachie_inventory(snapshot):
     if (not isinstance(snapshot, dict) or snapshot.get("success", True) is not True or
             "error" in snapshot or "error_code" in snapshot or
@@ -1058,6 +1069,8 @@ async def _tachie_reaction(args: dict, *, shake: bool) -> dict:
             type(keys[0].get("at")) is not int or keys[0]["at"] != 0):
         return {"success": False, "error_code": f"TACHIE_HAS_EXISTING_{prop}_KEYFRAMES"}
     baseline = finite_number(keys[0].get("value"), f"baseline {prop}")
+    if baseline - distance == baseline or (shake and baseline + distance == baseline):
+        return {"success": False, "error_code": "TACHIE_REACTION_DISTANCE_UNREPRESENTABLE"}
     points = ([{"at": at, "value": baseline},
                {"at": at + duration // 4, "value": baseline + distance},
                {"at": at + duration // 2, "value": baseline - distance},
@@ -1153,7 +1166,10 @@ async def _tachie_reaction(args: dict, *, shake: bool) -> dict:
     except (OverflowError, ValueError):
         actual_curve = {}
     if (found is None or len(found) != len(expected_curve) or actual_curve.keys() != expected_curve.keys() or
-            any(abs(actual_curve[frame] - value) >= 1e-6 for frame, value in expected_curve.items())):
+            any(not _tachie_position_matches(actual_curve[frame], value)
+                or (value < baseline and actual_curve[frame] >= actual_curve[0])
+                or (value > baseline and actual_curve[frame] <= actual_curve[0])
+                for frame, value in expected_curve.items())):
         return {"success": False, "error_code": "TACHIE_JUMP_VERIFY_FAILED",
                 "applied": applied, "backup_path": backup, "details": checked, "outcome_unknown": True}
     if voice_frame is not None:

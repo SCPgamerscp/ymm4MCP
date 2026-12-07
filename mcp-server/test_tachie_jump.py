@@ -1,4 +1,5 @@
 """A tachie jump should plan safely and verify all applied keyframes."""
+import struct
 import unittest
 from unittest.mock import AsyncMock, patch
 
@@ -322,6 +323,28 @@ class JumpTests(unittest.IsolatedAsyncioTestCase):
                 self.assertTrue(result["outcome_unknown"])
                 self.assertEqual(result["applied"], points[1:])
                 self.assertEqual(result["backup_path"], "C:/backup.ymmp")
+
+    async def test_reaction_readback_accepts_single_precision_without_accepting_no_motion(self):
+        baseline = 1024.0
+        initial = {**Y, "animations": [{"prop": "Y", "keyframes": absolute_keys([
+            {"at": 0, "value": baseline}])}]}
+        for height, expected in ((0.1, True), (0.0000001, False)):
+            points = [{"at": 20, "value": baseline},
+                      {"at": 26, "value": baseline - height},
+                      {"at": 32, "value": baseline}]
+            keys = absolute_keys([{"at": 0, "value": baseline}, *points])
+            for key in keys:
+                key["value"] = struct.unpack("!f", struct.pack("!f", key["value"]))[0]
+            checked = {**Y, "revision": "r4", "animations": [{"prop": "Y", "keyframes": keys}]}
+            receipts = [write_response(f"r{i}", "Y", point) for i, point in enumerate(points, 2)]
+            with (self.subTest(height=height),
+                  patch.object(server, "ymm4_get", AsyncMock(side_effect=[ITEMS, initial, PROJECT, checked])),
+                  patch.object(server, "ymm4_post", AsyncMock(side_effect=[CHECKPOINT, *receipts]))):
+                result = await server.dispatch({"action": "jump_tachie", "item_id": "tachie:1",
+                                                "at": 20, "jump_height": height, "dry_run": False})
+                self.assertEqual(result.get("verified", False), expected, result)
+                if not expected:
+                    self.assertEqual(result["error_code"], "TACHIE_JUMP_VERIFY_FAILED")
 
     async def test_reaction_rejects_keyframes_at_a_different_absolute_origin_before_backup(self):
         shifted = {**Y, "animations": [{"prop": "Y", "keyframes": [
