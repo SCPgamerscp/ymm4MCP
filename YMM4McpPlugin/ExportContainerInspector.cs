@@ -1,5 +1,6 @@
 using System;
 using System.Buffers.Binary;
+using System.Collections.Generic;
 using System.IO;
 
 namespace YMM4McpPlugin
@@ -143,7 +144,8 @@ namespace YMM4McpPlugin
             if (size > (ulong)available) return false;
             long segmentEnd = size is ulong segmentSize ? file.Position + (long)segmentSize : file.Length;
             int remainingElements = MaxEbmlElements;
-            bool hasTracks = false, hasMedia = false;
+            var declaredTracks = new HashSet<ulong>();
+            var blockTracks = new HashSet<ulong>();
             while (file.Position < segmentEnd)
             {
                 if (--remainingElements < 0 || !ReadEbmlElement(file, segmentEnd, out id, out size)
@@ -153,24 +155,69 @@ namespace YMM4McpPlugin
                 if (id == EbmlCluster)
                 {
                     long clusterEnd = size is ulong clusterSize ? file.Position + (long)clusterSize : segmentEnd;
-                    if (!ReadCluster(file, clusterEnd, size is null, ref remainingElements, out bool hasBlocks))
+                    if (!ReadCluster(file, clusterEnd, size is null, ref remainingElements, blockTracks))
                         return false;
-                    hasMedia |= hasBlocks;
                 }
                 else
                 {
                     if (size is not ulong childSize) return false;
-                    hasTracks |= id == EbmlTracks && childSize > 0;
-                    file.Position += (long)childSize;
+                    long childEnd = file.Position + (long)childSize;
+                    if (id == EbmlTracks && !ReadTracks(file, childEnd, ref remainingElements, declaredTracks))
+                        return false;
+                    file.Position = childEnd;
                 }
             }
-            return hasTracks && hasMedia;
+            // A SeekHead may locate Tracks after the first Cluster, so check
+            // all references once both the declarations and blocks are known.
+            return blockTracks.Count > 0 && blockTracks.IsSubsetOf(declaredTracks);
+        }
+
+        private static bool ReadTracks(Stream file, long end, ref int remainingElements, HashSet<ulong> declaredTracks)
+        {
+            int previousCount = declaredTracks.Count;
+            while (file.Position < end)
+            {
+                if (--remainingElements < 0 || !ReadEbmlElement(file, end, out ulong id, out ulong? size)
+                    || size is not ulong length || length > (ulong)(end - file.Position))
+                    return false;
+                long childEnd = file.Position + (long)length;
+                if (id == 0xAE && // TrackEntry
+                    (!ReadTrackNumber(file, childEnd, ref remainingElements, out ulong track)
+                     || !declaredTracks.Add(track)))
+                    return false;
+                file.Position = childEnd;
+            }
+            return declaredTracks.Count > previousCount;
+        }
+
+        private static bool ReadTrackNumber(Stream file, long end, ref int remainingElements, out ulong track)
+        {
+            track = 0;
+            Span<byte> number = stackalloc byte[8];
+            while (file.Position < end)
+            {
+                if (--remainingElements < 0 || !ReadEbmlElement(file, end, out ulong id, out ulong? size)
+                    || size is not ulong length || length > (ulong)(end - file.Position))
+                    return false;
+                if (id == 0xD7) // TrackNumber is a big-endian unsigned integer, not a VINT.
+                {
+                    if (track != 0 || length is < 1 or > 8) return false;
+                    number.Clear();
+                    file.ReadExactly(number[(8 - (int)length)..]);
+                    track = BinaryPrimitives.ReadUInt64BigEndian(number);
+                    if (track == 0) return false;
+                }
+                else
+                {
+                    file.Position += (long)length;
+                }
+            }
+            return track != 0;
         }
 
         private static bool ReadCluster(Stream file, long end, bool unknownSize, ref int remainingElements,
-            out bool hasBlocks)
+            HashSet<ulong> blockTracks)
         {
-            hasBlocks = false;
             while (file.Position < end)
             {
                 long headerStart = file.Position;
@@ -195,16 +242,31 @@ namespace YMM4McpPlugin
                             || !ReadEbmlElement(file, childEnd, out ulong childId, out ulong? childSize)
                             || childSize is not ulong blockLength || blockLength > (ulong)(childEnd - file.Position))
                             return false;
-                        hasBlocks |= childId == 0xA1 && blockLength >= 5; // Block
-                        file.Position += (long)blockLength;
+                        long blockEnd = file.Position + (long)blockLength;
+                        if (childId == 0xA1 && !ReadBlockTrack(file, blockLength, blockTracks))
+                            return false;
+                        file.Position = blockEnd;
                     }
                 }
-                else
+                else if (id == 0xA3 && !ReadBlockTrack(file, length, blockTracks)) // SimpleBlock
                 {
-                    hasBlocks |= id == 0xA3 && length >= 5; // SimpleBlock
-                    file.Position = childEnd;
+                    return false;
                 }
+                file.Position = childEnd;
             }
+            return true;
+        }
+
+        private static bool ReadBlockTrack(Stream file, ulong length, HashSet<ulong> blockTracks)
+        {
+            Span<byte> buffer = stackalloc byte[8];
+            int count = (int)Math.Min((ulong)buffer.Length, length);
+            file.ReadExactly(buffer[..count]);
+            ReadOnlySpan<byte> bytes = buffer[..count];
+            if (!ReadEbmlInteger(ref bytes, 8, false, out ulong track) || track == 0
+                || length < (ulong)(count - bytes.Length + 4)) // timestamp, flags, and at least one payload byte
+                return false;
+            blockTracks.Add(track);
             return true;
         }
 
@@ -223,13 +285,14 @@ namespace YMM4McpPlugin
         {
             size = null;
             if (!ReadEbmlInteger(ref bytes, 4, true, out id) ||
-                !ReadEbmlInteger(ref bytes, 8, false, out ulong length))
+                !ReadEbmlInteger(ref bytes, 8, false, out ulong length, elementSize: true))
                 return false;
             if (length != ulong.MaxValue) size = length;
             return true;
         }
 
-        private static bool ReadEbmlInteger(ref ReadOnlySpan<byte> bytes, int maxWidth, bool keepMarker, out ulong value)
+        private static bool ReadEbmlInteger(ref ReadOnlySpan<byte> bytes, int maxWidth, bool keepMarker,
+            out ulong value, bool elementSize = false)
         {
             value = 0;
             if (bytes.IsEmpty || bytes[0] == 0) return false;
@@ -243,7 +306,7 @@ namespace YMM4McpPlugin
             value = keepMarker ? bytes[0] : (ulong)(bytes[0] & (marker - 1));
             for (int i = 1; i < width; i++)
                 value = (value << 8) | bytes[i];
-            if (!keepMarker && value == (1UL << (7 * width)) - 1)
+            if (elementSize && value == (1UL << (7 * width)) - 1)
                 value = ulong.MaxValue; // EBML unknown-size marker
             bytes = bytes[width..];
             return true;

@@ -189,7 +189,12 @@ try
         [0x18, 0x53, 0x80, 0x67, unknownSize ? (byte)0xFF : (byte)(0x80 | children.Sum(child => child.Length)),
             ..children.SelectMany(child => child)];
 
-    byte[] tracks = [0x16, 0x54, 0xAE, 0x6B, 0x82, 0xAE, 0x80];
+    static byte[] Tracks(params byte[][] entries) =>
+        [0x16, 0x54, 0xAE, 0x6B, (byte)(0x80 | entries.Sum(entry => entry.Length)),
+            ..entries.SelectMany(entry => entry)];
+
+    byte[] entry = [0xAE, 0x83, 0xD7, 0x81, 0x01];
+    byte[] tracks = Tracks(entry);
     byte[] cluster = [0x1F, 0x43, 0xB6, 0x75, 0x8A, 0xE7, 0x81, 0x00, 0xA3, 0x85, 0x81, 0x00, 0x00, 0x80, 0x01];
     byte[] clusterWithoutBlocks = [0x1F, 0x43, 0xB6, 0x75, 0x83, 0xE7, 0x81, 0x00];
     byte[] streamingCluster = [.. cluster];
@@ -216,6 +221,32 @@ try
         "a Matroska Cluster containing a BlockGroup was rejected");
     Check(!Matches("mkv", EbmlHeader(matroska), EbmlSegment(false, tracks, groupWithoutBlock)),
         "a Matroska BlockGroup containing metadata but no Block was accepted");
+    byte[] orphanBlock = [.. cluster];
+    orphanBlock[10] = 0x82; // The Segment declares track 1 only.
+    Check(!Matches("mkv", EbmlHeader(matroska), EbmlSegment(false, tracks, cluster, orphanBlock)),
+        "a Matroska file with a block pointing to an undeclared track was accepted");
+    byte[] zeroTrackBlock = [.. cluster];
+    zeroTrackBlock[10] = 0x80;
+    Check(!Matches("webm", EbmlHeader(webm), EbmlSegment(true, tracks, zeroTrackBlock)),
+        "a WebM block with track number zero was accepted");
+    Check(!Matches("mkv", EbmlHeader(matroska), EbmlSegment(false, Tracks([0xAE, 0x80]), cluster)),
+        "a TrackEntry without TrackNumber was accepted");
+    Check(!Matches("mkv", EbmlHeader(matroska), EbmlSegment(false, Tracks(entry, entry), cluster)),
+        "duplicate Matroska track numbers were accepted");
+    byte[] orphanGroupedBlock = [.. groupedCluster];
+    orphanGroupedBlock[9] = 0x82;
+    Check(!Matches("mkv", EbmlHeader(matroska), EbmlSegment(false, tracks, orphanGroupedBlock)),
+        "a BlockGroup pointing to an undeclared track was accepted");
+
+    byte[] wideTrack = Tracks([0xAE, 0x83, 0xD7, 0x81, 0x81]);
+    byte[] wideBlock = [0x1F, 0x43, 0xB6, 0x75, 0x88, 0xA3, 0x86, 0x40, 0x81, 0x00, 0x00, 0x80, 0x01];
+    Check(Matches("mkv", EbmlHeader(matroska), EbmlSegment(false, wideBlock, wideTrack)),
+        "a two-byte track reference with Tracks after the Cluster was rejected");
+    wideBlock[4] = 0x87;
+    wideBlock[6] = 0x85;
+    Check(!Matches("mkv", EbmlHeader(matroska), EbmlSegment(false, wideTrack, wideBlock[..^1])),
+        "a block containing only the track reference, timestamp, and flags was accepted");
+
     byte[] cues = [0x1C, 0x53, 0xBB, 0x6B, 0x80];
     Check(Matches("webm", EbmlHeader(webm), EbmlSegment(true, tracks, streamingCluster, cues)),
         "a top-level element after an unknown-size Cluster was rejected");
