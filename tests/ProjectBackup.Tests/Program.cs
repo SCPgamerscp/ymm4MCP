@@ -36,6 +36,9 @@ try
     string source = Path.Combine(root, "project.ymmp");
     string backups = Path.Combine(root, "backups");
     string template = Path.Combine(root, "template.ymmp");
+    Check(TemplateFileState.Read(template) == null, "a missing destination must not yield saved-file metadata");
+    File.WriteAllText(template, "");
+    Check(TemplateFileState.Read(template) == null, "an empty destination must not yield saved-file metadata");
     File.WriteAllText(template, "original");
     File.SetLastWriteTimeUtc(template, new DateTime(2026, 12, 2, 14, 0, 0, DateTimeKind.Utc));
     var fileInfo = new FileInfo(template);
@@ -46,6 +49,7 @@ try
     })))
     {
         var expected = TemplateFileState.Parse(json.RootElement);
+        Check(TemplateFileState.Read(template) == expected, "capture the exact saved size and UTC timestamp");
         Check(expected.Matches(template), "an unchanged source must still be usable");
         File.AppendAllText(template, "-updated");
         File.SetLastWriteTimeUtc(template, expected.LastWriteUtc);

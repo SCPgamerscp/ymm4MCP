@@ -360,6 +360,54 @@ class TemplateProjectTests(unittest.IsolatedAsyncioTestCase):
                 self.assertTrue(result["outcome_unknown"])
                 self.assertEqual(post.await_count, 2)
 
+    async def test_readback_must_match_the_destination_observed_by_native_save(self):
+        metadata = {"bytes": 123, "last_write_utc": "2026-12-02T15:00:00.0000001Z"}
+        native = {**SAVED, "saved_file": metadata}
+        written = {"success": True, "exists": True, "path": ARGS["path"], **metadata}
+        live_destination = {**SAVED_PROJECT, "projectPath": ARGS["path"]}
+        for reads, succeeds in (
+                ((written, written), True),
+                (({**written, "bytes": 924}, {**written, "bytes": 924}), False),
+                (({**written, "last_write_utc": "2026-12-02T15:00:00.0000002Z"}, written), False),
+                ((written, {**written, "last_write_utc": "2026-12-02T15:00:00.0000002Z"}), False)):
+            with (
+                self.subTest(reads=reads),
+                patch.object(server, "ymm4_get", AsyncMock(side_effect=[
+                    TEMPLATE_FOUND, DESTINATION_AVAILABLE, SAVED_PROJECT, CAPABILITIES,
+                    {**SAVED_PROJECT, "projectPath": ARGS["template_path"]},
+                    live_destination, reads[0], live_destination, reads[1], live_destination])) as get,
+                patch.object(server, "ymm4_post", AsyncMock(side_effect=[OPENED, native])) as post,
+            ):
+                result = await server.dispatch(ARGS)
+                self.assertIs(result["success"], succeeds, result)
+                self.assertEqual(post.await_count, 2)
+                if succeeds:
+                    self.assertTrue(result["verified"])
+                else:
+                    self.assertEqual(result["error_code"], "TEMPLATE_VERIFY_FAILED")
+                    self.assertEqual(result["check"], "destination_file")
+                    self.assertTrue(result["outcome_unknown"])
+                    self.assertEqual(get.await_count, 7 if reads[0] != written else 9)
+
+    async def test_invalid_native_saved_file_receipt_stops_before_readback(self):
+        for metadata in (None, {"bytes": 123}, {**SOURCE_FILE, "bytes": 0},
+                         {**SOURCE_FILE, "last_write_utc": "2026-02-30T15:00:00.0000000Z"}):
+            with (
+                self.subTest(metadata=metadata),
+                patch.object(server, "ymm4_get", AsyncMock(side_effect=[
+                    TEMPLATE_FOUND, DESTINATION_AVAILABLE, SAVED_PROJECT, CAPABILITIES,
+                    {**SAVED_PROJECT, "projectPath": ARGS["template_path"]}])) as get,
+                patch.object(server, "ymm4_post", AsyncMock(side_effect=[
+                    OPENED, {**SAVED, "saved_file": metadata}])) as post,
+            ):
+                result = await server.dispatch(ARGS)
+                self.assertFalse(result["success"])
+                self.assertEqual(result["error_code"], "TEMPLATE_SAVE_OUTCOME_UNKNOWN")
+                self.assertTrue(result["outcome_unknown"])
+                self.assertEqual(result["check"], "destination_file")
+                self.assertEqual(get.await_count, 5)
+                self.assertEqual(post.await_count, 2)
+
     async def test_stable_destination_receipts_without_timestamps_are_supported(self):
         written = {"success": True, "exists": True, "bytes": 123, "path": ARGS["path"]}
         live_destination = {"success": True, "isSaved": True, "projectPath": ARGS["path"]}

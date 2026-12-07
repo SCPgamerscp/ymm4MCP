@@ -18,15 +18,18 @@ namespace YMM4McpPlugin
             return new(bytes, lastWriteUtc);
         }
 
-        internal bool Matches(string path)
+        internal static TemplateFileState? Read(string path)
         {
             try
             {
                 var file = new FileInfo(path);
-                return file.Exists && file.Length == Bytes && file.LastWriteTimeUtc == LastWriteUtc;
+                return file.Exists && file.Length > 0
+                    ? new TemplateFileState(file.Length, file.LastWriteTimeUtc) : null;
             }
-            catch (IOException) { return false; }
-            catch (UnauthorizedAccessException) { return false; }
+            catch (IOException) { return null; }
+            catch (UnauthorizedAccessException) { return null; }
         }
+
+        internal bool Matches(string path) => Read(path) == this;
     }
 }

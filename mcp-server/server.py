@@ -746,12 +746,22 @@ async def create_from_template(args: dict) -> dict:
                     "details": saved, "opened_template_path": template, "destination_path": destination}
         return {"success": False, "error_code": "TEMPLATE_SAVE_FAILED", "details": saved,
                 "opened_template_path": template}
+    # A newly written file can be replaced before even the first readback.
+    # Use the native save receipt as the first observation when available.
+    prior_file_state = None
+    if "saved_file" in saved:
+        metadata = saved["saved_file"]
+        if isinstance(metadata, dict):
+            prior_file_state = _template_file_state(metadata, require_timestamp=True)
+        if prior_file_state is None:
+            return {"success": False, "error_code": "TEMPLATE_SAVE_OUTCOME_UNKNOWN",
+                    "outcome_unknown": True, "check": "destination_file",
+                    "details": saved, "destination_path": destination}
     # Recheck both observations: the project can switch during the file query,
     # and the file can disappear or change during the project query.
     initial_timeline, failed = await _verify_template_destination_project(destination, video_settings)
     if failed is not None:
         return failed
-    prior_file_state = None
     for _ in range(2):
         try:
             written = await ymm4_get(destination_info_path)

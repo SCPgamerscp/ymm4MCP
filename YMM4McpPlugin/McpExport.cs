@@ -272,8 +272,17 @@ namespace YMM4McpPlugin
                         outcome_unknown = false, backup_path = backupPath };
                 if (invoked.task != null) await invoked.task;
                 return (object)new { success = true, action = "save-as", path, method = invoked.method,
-                    target = invoked.target, backup_path = backupPath };
+                    target = invoked.target, backup_path = backupPath,
+                    saved_file = templateCopy ? ReadTemplateSaveMetadata(path) : null };
             });
+        }
+
+        private static object ReadTemplateSaveMetadata(string path)
+        {
+            if (TemplateFileState.Read(path) is not TemplateFileState written)
+                throw new IOException("保存直後のテンプレートのファイル情報を確認できません");
+
+            return new { bytes = written.Bytes, last_write_utc = written.LastWriteUtc.ToString("O") };
         }
 
         private object SaveCurrentProject()
