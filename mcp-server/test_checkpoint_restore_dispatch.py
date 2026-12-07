@@ -195,7 +195,7 @@ class CheckpointRestoreDispatchTests(unittest.IsolatedAsyncioTestCase):
         post.assert_not_awaited()
 
     async def test_old_plugin_does_not_fall_back_to_item_deletion(self):
-        unsupported = {"success": False, "error_code": "NOT_FOUND"}
+        unsupported = {"success": False, "error_code": "NOT_FOUND", "outcome_unknown": False}
         with patch.object(server, "ymm4_post", AsyncMock(return_value=unsupported)) as post:
             result = await server.dispatch(RESTORE)
         self.assertEqual(result["error_code"], "CHECKPOINT_RESTORE_UNAVAILABLE")
@@ -240,6 +240,8 @@ class CheckpointRestoreDispatchTests(unittest.IsolatedAsyncioTestCase):
     async def test_restore_failures_cannot_hide_unknown_or_mismatched_results(self):
         for receipt in (
             {"success": False, "error_code": "RESTORE_OUTCOME_UNKNOWN"},
+            {"success": False, "error_code": "NOT_FOUND"},
+            {"success": False, "error_code": "UNSAVED_CHANGES", "checkpoint_id": CHECKPOINT},
             {"success": False, "error_code": "RESTORE_OUTCOME_UNKNOWN", "outcome_unknown": False},
             {"success": False, "error_code": "UNSAVED_CHANGES", "checkpoint_id": "cp_00000000"},
             {"success": False, "error_code": "RESTORE_OUTCOME_UNKNOWN",

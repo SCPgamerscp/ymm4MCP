@@ -591,7 +591,8 @@ async def restore_checkpoint_backup(checkpoint_id: str) -> dict:
         if restored.get("checkpoint_id", checkpoint_id) != checkpoint_id:
             return {**unknown, "details": restored}
         code = restored.get("error_code")
-        outcome_unknown = restored.get("outcome_unknown", False)
+        # A failure reply alone cannot establish that the restore did not run.
+        outcome_unknown = restored.get("outcome_unknown")
         if code == "RESTORE_OUTCOME_UNKNOWN":
             return restored if outcome_unknown is True else {**unknown, "details": restored}
         if outcome_unknown is not False or not isinstance(code, str) or not code:
