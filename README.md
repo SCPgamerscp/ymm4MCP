@@ -261,6 +261,8 @@ LLMが数百回の低レベルAPIを直接組み立てる代わりに、完成�
 
 `apply_edit` / `reconcile_edit` に `expected_plan_hash` を指定すると、事前に確認した `plan_edit` の SHA-256 と一致しない計画はホストへの通信前に拒否します。`plan_edit` が返す `snapshot_hash` を `expected_snapshot_hash` として渡すと、その後タイムラインの状態が変わっていた場合も編集前に停止します。
 
+計画ハッシュには、フレーム位置・尺を明示したかどうかと、シーン単位のロールバック設定（`atomic_scenes`）が含まれます。更新前の計画ハッシュを使っている場合は、再度 `plan_edit` を実行してから適用してください。保存済みの再適用情報は、従来どおりタイムラインの状態を照合した上で利用できます。
+
 `plan_edit` は常にプレビューのみで、`reconcile_edit` は適用します。`reconcile_edit` に `dry_run=true`、`plan_edit` に `dry_run=false` を指定すると入力エラーにして、意図と異なる処理を防ぎます。
 
 `apply_edit` はシーンをtransactionにします。あるシーンの追加が失敗すると、**そのシーンで追加したアイテムだけ削除**し、先に完了したシーンは残します。`atomic_scenes=false` で旧来どおり部分追加を残すこともできます。通信失敗（追加できたか不明）では自動削除しません。

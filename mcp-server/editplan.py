@@ -226,7 +226,10 @@ def _parse_item(item, prefix, fps, speed):
     return parsed
 
 
-def plan_hash(plan):
+def plan_hash(plan, *, legacy=False):
+    item_fields = ("id", "type", "kind", "layer", "frame", "length", "source", "text", "character")
+    if not legacy:
+        item_fields += ("frame_source", "length_source")
     payload = {
         "project": plan["project"], "gap": plan["gap"], "chars_per_sec": plan["chars_per_sec"],
         "start_frame": plan["start_frame"],
@@ -235,14 +238,15 @@ def plan_hash(plan):
                 "id": scene["id"], "duration_policy": scene["duration_policy"],
                 "duration": scene.get("duration"),
                 "items": [
-                    {k: item[k] for k in ("id", "type", "kind", "layer", "frame", "length",
-                                          "source", "text", "character") if k in item}
+                    {field: item[field] for field in item_fields if field in item}
                     for item in scene["items"]
                 ],
             }
             for scene in plan["scenes"]
         ],
     }
+    if not legacy:
+        payload["atomic_scenes"] = plan["atomic_scenes"]
     encoded = json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
     return hashlib.sha256(encoded.encode("utf-8")).hexdigest()
 
@@ -386,13 +390,14 @@ def binding_conflict(plan, current_items, record):
         return None
     expected_hash = plan_hash(plan)
     if record.get("plan_hash") != expected_hash:
-        return {
-            "success": False, "error_code": "IDEMPOTENCY_KEY_CONFLICT",
-            "error": "idempotency_key is already bound to a different EditPlan",
-            "idempotency_key": plan.get("idempotency_key"),
-            "plan_hash": expected_hash, "bound_plan_hash": record.get("plan_hash"),
-            "rolled_back": False,
-        }
+        if record.get("plan_hash") != plan_hash(plan, legacy=True):
+            return {
+                "success": False, "error_code": "IDEMPOTENCY_KEY_CONFLICT",
+                "error": "idempotency_key is already bound to a different EditPlan",
+                "idempotency_key": plan.get("idempotency_key"),
+                "plan_hash": expected_hash, "bound_plan_hash": record.get("plan_hash"),
+                "rolled_back": False,
+            }
     desired = flatten_items(plan)
     mapped = bindings_map(record)
     unexpected = sorted(mapped.keys() - {item["id"] for item in desired})
@@ -485,8 +490,6 @@ def verify_applied_items(details, current_items):
 def replay_record(plan, current_items, record):
     if not isinstance(record, dict):
         return None
-    if record.get("plan_hash") != plan_hash(plan):
-        return None
     if binding_conflict(plan, current_items, record):
         return None
     current_by_id = {item.get("item_id"): item for item in current_items
@@ -518,7 +521,7 @@ def replay_record(plan, current_items, record):
                      "revision": bound.get("revision"), "reason": "idempotent"})
     return {
         "success": True, "replayed": True, "dry_run": False, "added": 0, "kept": len(kept),
-        "ops": kept, "warnings": [], "plan_hash": record.get("plan_hash"),
+        "ops": kept, "warnings": [], "plan_hash": plan_hash(plan),
         "idempotency_key": record.get("idempotency_key") or plan.get("idempotency_key"),
         "total_frames": total_frames, "item_count": plan["item_count"],
         "rolled_back": False, "atomic_scenes": plan.get("atomic_scenes", True),

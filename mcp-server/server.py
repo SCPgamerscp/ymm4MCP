@@ -1813,7 +1813,7 @@ async def _persist_edit_bindings(plan: dict, bindings: list[dict]) -> dict | Non
     if invalid_revision_ids:
         return {"error_code": "BINDINGS_NOT_SAVED", "invalid_revision_ids": invalid_revision_ids}
     key = plan["idempotency_key"]
-    plan_hash = editplan.plan_hash(plan)
+    plan_hash = plan.get("stored_binding_hash") or editplan.plan_hash(plan)
     try:
         saved = await ymm4_post("/edits/bindings", {
             "idempotency_key": key,
@@ -1998,6 +1998,9 @@ async def _run_edit_plan(
     conflict = editplan.binding_conflict(plan, items, record)
     if conflict:
         return conflict
+    if record is not None:
+        # YMM4 requires the original digest when updating an existing binding.
+        plan = {**plan, "stored_binding_hash": record["plan_hash"]}
     if not dry_run:
         replay = editplan.replay_record(plan, items, record)
         if replay:

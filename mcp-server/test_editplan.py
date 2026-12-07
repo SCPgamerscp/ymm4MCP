@@ -95,12 +95,16 @@ class ParsePlanTests(unittest.TestCase):
             with self.subTest(args=args), self.assertRaises(ValueError):
                 editplan.parse_plan(args)
 
-    def test_atomic_scenes_defaults_true_and_is_not_hashed(self):
+    def test_atomic_scenes_defaults_true_and_changes_plan_hash(self):
         parsed = editplan.parse_plan(sample_plan())
         self.assertTrue(parsed["atomic_scenes"])
         off = editplan.parse_plan({**sample_plan(), "atomic_scenes": False})
         self.assertFalse(off["atomic_scenes"])
-        self.assertEqual(editplan.plan_hash(parsed), editplan.plan_hash(off))
+        self.assertNotEqual(editplan.plan_hash(parsed), editplan.plan_hash(off))
+        enabled = editplan.parse_plan({**sample_plan(), "atomic_scenes": True})
+        self.assertEqual(editplan.plan_hash(parsed), editplan.plan_hash(enabled))
+
+    def test_checkpoint_reason_validation(self):
         self.assertTrue(editplan.checkpoint_id_ok("cp_" + "a" * 32))
         self.assertFalse(editplan.checkpoint_id_ok("cp_ab"))
         self.assertFalse(editplan.checkpoint_id_ok("../cp_x"))
@@ -479,6 +483,32 @@ class EditPlanDispatchTests(unittest.IsolatedAsyncioTestCase):
         get.assert_not_awaited()
         post.assert_not_awaited()
 
+    async def test_changed_timing_or_rollback_policy_invalidates_preview(self):
+        original = one_text_plan()
+        item = original["plan"]["scenes"][0]["items"][0]
+        item["length"] = 1
+        get_preview, post_preview = self._patches([], [], {"success": True})
+        with get_preview, post_preview:
+            preview = await server.dispatch({"action": "plan_edit", **original})
+
+        for field in ("frame", "length", "atomic_scenes"):
+            args = one_text_plan()
+            changed_item = args["plan"]["scenes"][0]["items"][0]
+            changed_item["length"] = 1
+            if field == "atomic_scenes":
+                args[field] = False
+            else:
+                del changed_item[field]
+            for action in ("apply_edit", "reconcile_edit"):
+                with self.subTest(field=field, action=action), \
+                     patch.object(server, "ymm4_get", new_callable=AsyncMock) as get, \
+                     patch.object(server, "ymm4_post", new_callable=AsyncMock) as post:
+                    result = await server.dispatch({"action": action, **args,
+                                                    "expected_plan_hash": preview["plan_hash"]})
+                    self.assertEqual(result["error_code"], "PLAN_HASH_MISMATCH")
+                    get.assert_not_awaited()
+                    post.assert_not_awaited()
+
     async def test_actual_voice_length_stops_next_scene_before_overlap(self):
         args = {"action": "apply_edit", "plan": {"scenes": [
             {"id": "intro", "items": [{"id": "voice", "type": "voice",
@@ -597,6 +627,44 @@ class EditPlanDispatchTests(unittest.IsolatedAsyncioTestCase):
             [(row["frame"], row["layer"], row["length"]) for row in replayed["ops"]],
             [(row["frame"], row["layer"], row["length"]) for row in created_items],
         )
+
+    async def test_legacy_binding_replays_and_preserves_its_digest_when_repaired(self):
+        args = one_text_plan()
+        # Digest produced by the pre-upgrade version for the same plan.
+        previous_hash = "6433d843d81dbccf46ca40122125d4899a92b1849764bab2de2d8720614b97a7"
+        expected_hash = editplan.plan_hash(editplan.parse_plan(args))
+        record = {**one_text_record(), "plan_hash": previous_hash}
+        old_item = {"item_id": "native:caption", "revision": "r1", "frame": 0, "layer": 1,
+                    "length": 10, "type": "TextItem", "text": "hello"}
+        new_item = {**old_item, "item_id": "native:replacement", "revision": "r2"}
+        request = {"action": "reconcile_edit", **args, "expected_plan_hash": expected_hash}
+        initial = [{"characters": []}, {"items": [old_item]}, {"bindings": [record]}]
+        with patch.object(server, "ymm4_get", AsyncMock(side_effect=initial)), \
+             patch.object(server, "ymm4_post", new_callable=AsyncMock) as post:
+            replay = await server.dispatch(request)
+            self.assertTrue(replay["replayed"])
+            self.assertEqual(replay["plan_hash"], expected_hash)
+            post.assert_not_awaited()
+
+        reads = [{"characters": []}, {"items": []}, {"bindings": [record]}, {"items": [new_item]}]
+        writes = [{"success": True, **new_item},
+                  {"success": True, "idempotency_key": "edit-1", "plan_hash": previous_hash,
+                   "item_count": 1}]
+        with patch.object(server, "ymm4_get", AsyncMock(side_effect=reads)), \
+             patch.object(server, "ymm4_post", AsyncMock(side_effect=writes)) as post:
+            repaired = await server.dispatch(request)
+            self.assertTrue(repaired["success"])
+            self.assertEqual(repaired["added"], 1)
+            self.assertEqual(repaired["plan_hash"], expected_hash)
+            self.assertEqual([call.args[0] for call in post.await_args_list],
+                             ["/items/text", "/edits/bindings"])
+            self.assertEqual(post.await_args.args[1]["plan_hash"], previous_hash)
+            self.assertEqual(post.await_args.args[1]["items"][0]["item_id"], "native:replacement")
+
+        with patch.object(server, "ymm4_get", new_callable=AsyncMock) as get:
+            stale = await server.dispatch({**request, "expected_plan_hash": previous_hash})
+            self.assertEqual(stale["error_code"], "PLAN_HASH_MISMATCH")
+            get.assert_not_awaited()
 
     async def test_replay_refuses_to_report_unverified_live_timing(self):
         request = {"action": "reconcile_edit", **one_text_plan()}
