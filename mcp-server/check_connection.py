@@ -85,6 +85,24 @@ def _reject_unpaired_surrogates(status: object) -> None:
             pending.extend(current)
 
 
+def parse_status_json(body: str) -> object:
+    """Apply the same JSON rules to direct HTTP and installed MCP status."""
+    if _status_json_too_deep(body):
+        raise ValueError("YMM4のステータスJSONが深すぎます")
+    try:
+        status = json.loads(
+            body,
+            object_pairs_hook=_unique_json_object,
+            parse_constant=_reject_nonfinite_json_constant,
+            parse_float=_finite_json_float,
+            parse_int=_bounded_json_int,
+        )
+    except RecursionError as exc:
+        raise ValueError("YMM4のステータスJSONが深すぎます") from exc
+    _reject_unpaired_surrogates(status)
+    return status
+
+
 def check() -> dict:
     base, headers = connection_settings()
     token = headers.get("X-Ymm4-Token")
@@ -186,20 +204,7 @@ def check() -> dict:
     # bodies. Legacy hosts without Content-Type may still send those forms.
     if content_type is not None and encoding not in ("utf-8", "utf-8-sig"):
         raise ValueError("YMM4のステータスJSONの文字コードがContent-Typeと一致しません")
-    decoded = raw.decode(encoding)
-    if _status_json_too_deep(decoded):
-        raise ValueError("YMM4のステータスJSONが深すぎます")
-    try:
-        status = json.loads(
-            decoded,
-            object_pairs_hook=_unique_json_object,
-            parse_constant=_reject_nonfinite_json_constant,
-            parse_float=_finite_json_float,
-            parse_int=_bounded_json_int,
-        )
-    except RecursionError as exc:
-        raise ValueError("YMM4のステータスJSONが深すぎます") from exc
-    _reject_unpaired_surrogates(status)
+    status = parse_status_json(raw.decode(encoding))
     if (not isinstance(status, dict) or status.get("status") != "running"
             or "error" in status or "error_code" in status
             or status.get("outcome_unknown", False) is not False

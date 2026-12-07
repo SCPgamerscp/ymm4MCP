@@ -6,13 +6,14 @@ MCP server. It only calls a read-only status operation and never logs credential
 """
 from __future__ import annotations
 
-import json
 import os
 from pathlib import Path
 
 import anyio
 from mcp import ClientSession, StdioServerParameters
 from mcp.client.stdio import stdio_client
+
+from check_connection import MAX_STATUS_JSON_BYTES, parse_status_json
 
 REQUIRED_TOOLS = frozenset({
     "ymm4_interact", "ymm4_preview", "ymm4_analyze_video"
@@ -58,11 +59,15 @@ def check_stdio(python: Path, server: Path, *, env: dict[str, str],
                                 "ymm4_interact", arguments={"action": "get_info", "sub_action": "status"})
                             content = status_result.content
                             if (status_result.isError or len(content) != 1 or
-                                    content[0].type != "text" or len(content[0].text) > 65536):
+                                    content[0].type != "text" or
+                                    len(content[0].text) > MAX_STATUS_JSON_BYTES):
                                 raise McpStdioProbeError("Installed MCP server could not read YMM4 status")
                             try:
-                                status = json.loads(content[0].text)
-                            except (ValueError, RecursionError):
+                                body = content[0].text
+                                if len(body.encode("utf-8")) > MAX_STATUS_JSON_BYTES:
+                                    raise ValueError("Oversized YMM4 status")
+                                status = parse_status_json(body)
+                            except ValueError:
                                 raise McpStdioProbeError("Installed MCP server returned invalid YMM4 status") from None
                             if (not isinstance(status, dict) or status.get("status") != "running" or
                                     ("success" in status and status["success"] is not True) or

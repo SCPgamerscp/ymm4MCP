@@ -69,6 +69,13 @@ class McpStdioAcceptanceTests(unittest.TestCase):
                         env=env, expected_port=port, timeout_seconds=25.0)
         self.assertEqual(requests, ["/api/status"])
 
+    def test_invalid_numeric_status_metadata_cannot_pass_stdio_acceptance(self):
+        port, env, requests = self.start_status_server(extra_status={"unused": float("inf")})
+        with self.assertRaisesRegex(McpStdioProbeError, "invalid YMM4 status"):
+            check_stdio(Path(sys.executable), Path(__file__).with_name("server.py"),
+                        env=env, expected_port=port, timeout_seconds=25.0)
+        self.assertEqual(requests, ["/api/status"])
+
     def test_installed_server_rejects_wrong_live_status_port(self):
         port, env, requests = self.start_status_server(report_wrong_port=True)
         with self.assertRaisesRegex(McpStdioProbeError, "expected port"):
