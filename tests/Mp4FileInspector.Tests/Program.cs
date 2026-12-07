@@ -185,13 +185,40 @@ try
 
     byte[] matroska = [0x42, 0x82, 0x88, .. "matroska"u8];
     byte[] webm = [0x42, 0x82, 0x84, .. "webm"u8];
-    byte[] segment = [0x18, 0x53, 0x80, 0x67, 0x83, 0xEC, 0x81, 0x00];
-    byte[] streamingSegment = [0x18, 0x53, 0x80, 0x67, 0xFF, 0xEC, 0x81, 0x00];
+    static byte[] EbmlSegment(bool unknownSize, params byte[][] children) =>
+        [0x18, 0x53, 0x80, 0x67, unknownSize ? (byte)0xFF : (byte)(0x80 | children.Sum(child => child.Length)),
+            ..children.SelectMany(child => child)];
+
+    byte[] tracks = [0x16, 0x54, 0xAE, 0x6B, 0x82, 0xAE, 0x80];
+    byte[] cluster = [0x1F, 0x43, 0xB6, 0x75, 0x8A, 0xE7, 0x81, 0x00, 0xA3, 0x85, 0x81, 0x00, 0x00, 0x80, 0x01];
+    byte[] clusterWithoutBlocks = [0x1F, 0x43, 0xB6, 0x75, 0x83, 0xE7, 0x81, 0x00];
+    byte[] streamingCluster = [.. cluster];
+    streamingCluster[4] = 0xFF;
+    byte[] segment = EbmlSegment(false, tracks, cluster);
+    byte[] streamingSegment = EbmlSegment(true, tracks, streamingCluster);
     Check(Matches("MKV", EbmlHeader(matroska), segment), "valid Matroska container rejected");
     Check(Matches("webm", EbmlHeader(webm), streamingSegment), "streaming WebM container rejected");
     Check(!Matches("webm", EbmlHeader(matroska), segment), "Matroska DocType accepted as WebM");
     Check(!Matches("mkv", EbmlHeader(matroska), segment[..^1]), "truncated Matroska Segment accepted");
     Check(!Matches("webm", EbmlHeader(webm)), "WebM without a Segment accepted");
+    Check(!Matches("mkv", EbmlHeader(matroska), EbmlSegment(false, tracks, clusterWithoutBlocks)),
+        "a Matroska file with no media blocks was accepted");
+    Check(!Matches("webm", EbmlHeader(webm), EbmlSegment(true, tracks)),
+        "a streaming WebM file with track metadata but no Cluster was accepted");
+    Check(!Matches("webm", EbmlHeader(webm), EbmlSegment(true, tracks, streamingCluster[..^1])),
+        "a media block truncated in an unknown-size Cluster was accepted");
+    Check(!Matches("mkv", EbmlHeader(matroska), EbmlSegment(false, cluster)),
+        "a Matroska file with media blocks but no Tracks was accepted");
+    byte[] groupedCluster = [0x1F, 0x43, 0xB6, 0x75, 0x89, 0xA0, 0x87, 0xA1, 0x85, 0x81, 0x00, 0x00, 0x00, 0x01];
+    byte[] groupWithoutBlock = [.. groupedCluster];
+    groupWithoutBlock[7] = 0x9B; // BlockDuration, not a Block.
+    Check(Matches("mkv", EbmlHeader(matroska), EbmlSegment(false, tracks, groupedCluster)),
+        "a Matroska Cluster containing a BlockGroup was rejected");
+    Check(!Matches("mkv", EbmlHeader(matroska), EbmlSegment(false, tracks, groupWithoutBlock)),
+        "a Matroska BlockGroup containing metadata but no Block was accepted");
+    byte[] cues = [0x1C, 0x53, 0xBB, 0x6B, 0x80];
+    Check(Matches("webm", EbmlHeader(webm), EbmlSegment(true, tracks, streamingCluster, cues)),
+        "a top-level element after an unknown-size Cluster was rejected");
     Check(!Matches("webm", EbmlHeader(webm, webm), segment), "duplicate EBML DocType accepted");
     byte[] voidWithDocType = [0xEC, 0x87, .. webm];
     Check(!Matches("webm", EbmlHeader(voidWithDocType), segment), "DocType bytes inside a Void were accepted");

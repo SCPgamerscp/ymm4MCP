@@ -6,6 +6,10 @@ namespace YMM4McpPlugin
 {
     internal static class ExportContainerInspector
     {
+        private const ulong EbmlTracks = 0x1654AE6B;
+        private const ulong EbmlCluster = 0x1F43B675;
+        private const int MaxEbmlElements = 1_000_000;
+
         internal static bool Matches(string path, string format)
         {
             try
@@ -107,7 +111,7 @@ namespace YMM4McpPlugin
 
         private static bool HasEbmlSegment(Stream file, ReadOnlySpan<byte> expectedDocType)
         {
-            // Bound the metadata prefix read. The Segment payload is never loaded here.
+            // Bound the header read; skip media payloads by seeking over their declared lengths.
             Span<byte> prefix = stackalloc byte[4096];
             int read = file.ReadAtLeast(prefix, prefix.Length, false);
             ReadOnlySpan<byte> elements = prefix[..read];
@@ -134,8 +138,85 @@ namespace YMM4McpPlugin
 
             if (!foundDocType || !ReadEbmlElement(ref elements, out id, out size) || id != 0x18538067)
                 return false;
-            long available = file.Length - (read - elements.Length);
-            return available > 0 && (size is null || (size.Value > 0 && size.Value <= (ulong)available));
+            file.Position = read - elements.Length;
+            long available = file.Length - file.Position;
+            if (size > (ulong)available) return false;
+            long segmentEnd = size is ulong segmentSize ? file.Position + (long)segmentSize : file.Length;
+            int remainingElements = MaxEbmlElements;
+            bool hasTracks = false, hasMedia = false;
+            while (file.Position < segmentEnd)
+            {
+                if (--remainingElements < 0 || !ReadEbmlElement(file, segmentEnd, out id, out size)
+                    || size > (ulong)(segmentEnd - file.Position))
+                    return false;
+
+                if (id == EbmlCluster)
+                {
+                    long clusterEnd = size is ulong clusterSize ? file.Position + (long)clusterSize : segmentEnd;
+                    if (!ReadCluster(file, clusterEnd, size is null, ref remainingElements, out bool hasBlocks))
+                        return false;
+                    hasMedia |= hasBlocks;
+                }
+                else
+                {
+                    if (size is not ulong childSize) return false;
+                    hasTracks |= id == EbmlTracks && childSize > 0;
+                    file.Position += (long)childSize;
+                }
+            }
+            return hasTracks && hasMedia;
+        }
+
+        private static bool ReadCluster(Stream file, long end, bool unknownSize, ref int remainingElements,
+            out bool hasBlocks)
+        {
+            hasBlocks = false;
+            while (file.Position < end)
+            {
+                long headerStart = file.Position;
+                if (--remainingElements < 0 || !ReadEbmlElement(file, end, out ulong id, out ulong? size))
+                    return false;
+                // An unknown-size Cluster ends at the next Segment-level element.
+                // Void and CRC-32 are global and can belong to the Cluster.
+                if (unknownSize && id is EbmlCluster or EbmlTracks or 0x114D9B74 or 0x1549A966
+                    or 0x1C53BB6B or 0x1941A469 or 0x1043A770 or 0x1254C367)
+                {
+                    file.Position = headerStart;
+                    return true;
+                }
+                if (size is not ulong length || length > (ulong)(end - file.Position))
+                    return false;
+                long childEnd = file.Position + (long)length;
+                if (id == 0xA0) // BlockGroup
+                {
+                    while (file.Position < childEnd)
+                    {
+                        if (--remainingElements < 0
+                            || !ReadEbmlElement(file, childEnd, out ulong childId, out ulong? childSize)
+                            || childSize is not ulong blockLength || blockLength > (ulong)(childEnd - file.Position))
+                            return false;
+                        hasBlocks |= childId == 0xA1 && blockLength >= 5; // Block
+                        file.Position += (long)blockLength;
+                    }
+                }
+                else
+                {
+                    hasBlocks |= id == 0xA3 && length >= 5; // SimpleBlock
+                    file.Position = childEnd;
+                }
+            }
+            return true;
+        }
+
+        private static bool ReadEbmlElement(Stream file, long end, out ulong id, out ulong? size)
+        {
+            Span<byte> buffer = stackalloc byte[12]; // ID (4) and size (8).
+            int count = (int)Math.Min(buffer.Length, end - file.Position);
+            file.ReadExactly(buffer[..count]);
+            ReadOnlySpan<byte> bytes = buffer[..count];
+            if (!ReadEbmlElement(ref bytes, out id, out size)) return false;
+            file.Position -= bytes.Length;
+            return true;
         }
 
         private static bool ReadEbmlElement(ref ReadOnlySpan<byte> bytes, out ulong id, out ulong? size)
