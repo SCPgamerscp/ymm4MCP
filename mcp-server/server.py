@@ -578,6 +578,24 @@ def _template_media_matches(receipt: object, path: str, exists: bool) -> bool:
     return isinstance(reported, str) and is_absolute_media_path(reported) and _same_project_path(path, reported)
 
 
+def _template_file_state(receipt: dict, *, require_timestamp: bool = False) -> tuple[int, str | None] | None:
+    size = receipt.get("bytes")
+    if type(size) is not int or not 0 < size < 1 << 63:
+        return None
+    if "last_write_utc" not in receipt and not require_timestamp:
+        return size, None
+    modified = receipt.get("last_write_utc")
+    if not isinstance(modified, str) or re.fullmatch(
+            r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}\.[0-9]{7}Z", modified) is None:
+        return None
+    try:
+        # Validate the calendar date without dropping the final 100 ns digit.
+        datetime.fromisoformat(modified[:26])
+    except ValueError:
+        return None
+    return size, modified
+
+
 def _template_project_is_saved(state: object, path: str | None = None) -> bool:
     return (isinstance(state, dict) and _template_receipt_outcome(state) is True and
             state.get("isSaved") is True and state.get("hasUnsavedChanges", False) is False and
@@ -629,16 +647,10 @@ async def create_from_template(args: dict) -> dict:
     target = await ymm4_get(f"{destination_info_path}&check_save_destination=true")
     if not _template_media_matches(source, template, True):
         return {"success": False, "error_code": "TEMPLATE_NOT_FOUND", "details": source}
-    size, modified = source.get("bytes"), source.get("last_write_utc")
-    try:
-        if (type(size) is not int or not 0 < size < 1 << 63 or
-                not isinstance(modified, str) or re.fullmatch(
-                    r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}\.[0-9]{7}Z", modified) is None):
-            raise ValueError("template file metadata is incomplete")
-        # Validate the date while retaining the original 100 ns precision for the host.
-        datetime.fromisoformat(modified[:26])
-    except ValueError:
+    source_file_state = _template_file_state(source, require_timestamp=True)
+    if source_file_state is None:
         return {"success": False, "error_code": "TEMPLATE_SOURCE_FILE_UNVERIFIED", "details": source}
+    size, modified = source_file_state
     if (not _template_media_matches(target, destination, False) or
             target.get("save_destination_available") is not True):
         return {"success": False, "error_code": "TEMPLATE_DESTINATION_UNAVAILABLE", "details": target}
@@ -747,13 +759,11 @@ async def create_from_template(args: dict) -> dict:
             return {"success": False, "error_code": "TEMPLATE_VERIFY_OUTCOME_UNKNOWN",
                     "outcome_unknown": True, "check": "destination_file",
                     "error": str(exc), "destination_path": destination}
-        if (not _template_media_matches(written, destination, True) or
-                type(written.get("bytes")) is not int or written["bytes"] <= 0 or
-                ("last_write_utc" in written and
-                 (not isinstance(written["last_write_utc"], str) or not written["last_write_utc"].strip()))):
+        file_state = (_template_file_state(written)
+                      if _template_media_matches(written, destination, True) else None)
+        if file_state is None:
             return {"success": False, "error_code": "TEMPLATE_VERIFY_FAILED", "outcome_unknown": True,
                     "check": "destination_file", "details": written, "destination_path": destination}
-        file_state = (written["bytes"], written.get("last_write_utc"))
         if prior_file_state is not None and file_state != prior_file_state:
             return {"success": False, "error_code": "TEMPLATE_VERIFY_FAILED", "outcome_unknown": True,
                     "check": "destination_file", "details": written, "destination_path": destination}

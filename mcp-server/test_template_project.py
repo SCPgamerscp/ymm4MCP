@@ -371,6 +371,25 @@ class TemplateProjectTests(unittest.IsolatedAsyncioTestCase):
             result = await server.dispatch(ARGS)
         self.assertTrue(result["verified"])
 
+    async def test_destination_cannot_verify_consistently_invalid_file_metadata(self):
+        written = {"success": True, "exists": True, "bytes": 123, "path": ARGS["path"]}
+        live_destination = {"success": True, "isSaved": True, "projectPath": ARGS["path"]}
+        for metadata in ({"last_write_utc": "just now"},
+                         {"last_write_utc": "2026-02-30T15:00:00.0000000Z"},
+                         {"last_write_utc": "2026-12-02T15:00:00.123456Z"},
+                         {"bytes": 1 << 63}):
+            observed = {**written, **metadata}
+            with (self.subTest(metadata=metadata),
+                  patch.object(server, "ymm4_get", AsyncMock(side_effect=[
+                      TEMPLATE_FOUND, DESTINATION_AVAILABLE, SAVED_PROJECT, CAPABILITIES,
+                      {"success": True, "isSaved": True, "projectPath": ARGS["template_path"]},
+                      live_destination, observed, live_destination, observed, live_destination])),
+                  patch.object(server, "ymm4_post", AsyncMock(side_effect=[OPENED, SAVED]))):
+                result = await server.dispatch(ARGS)
+                self.assertEqual(result.get("error_code"), "TEMPLATE_VERIFY_FAILED", result)
+                self.assertEqual(result.get("check"), "destination_file")
+                self.assertTrue(result.get("outcome_unknown"))
+
     async def test_project_switch_during_final_file_probe_is_not_verified(self):
         written = {"success": True, "exists": True, "bytes": 123, "path": ARGS["path"]}
         live_destination = {"success": True, "isSaved": True, "projectPath": ARGS["path"]}
