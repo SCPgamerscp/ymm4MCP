@@ -2,10 +2,16 @@
 import hashlib
 import json
 import math
+import re
 from collections import Counter
 
 MAX_FRAME = 2_147_483_647
 MAX_QA_ISSUES = 1000
+_LIVE_TIMELINE_ID = re.compile(r"timeline:[0-9a-f]{32}")
+
+
+def valid_live_timeline_id(value):
+    return isinstance(value, str) and _LIVE_TIMELINE_ID.fullmatch(value) is not None
 
 
 def _bounded_qa_issues(issues):
@@ -175,6 +181,7 @@ def validate_timeline(items, expected=None, duration=None, include_gaps=True, su
 
     problems = []
     layers = {}
+    layers_with_unverified_items = set()
     voices = []
     subtitles = []
     seen_item_ids = {}
@@ -200,20 +207,29 @@ def validate_timeline(items, expected=None, duration=None, include_gaps=True, su
                                  "message": "Multiple timeline items share the same item_id"})
             else:
                 seen_item_ids[item_id] = index
+        layer = None
         try:
             if not isinstance(item, dict):
                 raise ValueError("item must be an object")
+            layer = integer(item.get("layer"), "layer")
             frame = integer(item.get("frame"), "frame")
             length = integer(item.get("length"), "length", 1)
-            layer = integer(item.get("layer"), "layer")
             end = integer(frame + length, "end frame")
+            if "endFrame" in item and integer(item["endFrame"], "endFrame") != end:
+                raise ValueError("endFrame must equal frame + length")
         except ValueError as exc:
+            if layer is not None:
+                layers_with_unverified_items.add(layer)
             ids = _item_ids(items, [index])
             problems.append({"code": "INVALID_ITEM", "severity": "error", "index": index,
                              "item_ids": ids, "message": str(exc)})
             continue
         valid_indices.add(index)
         layers.setdefault(layer, []).append((frame, end, index))
+        item_id = item.get("item_id")
+        unique_item_id = _valid_item_id(item_id) and id_counts[item_id] == 1
+        if not unique_item_id:
+            layers_with_unverified_items.add(layer)
         if subtitle_layers is not None:
             kind = item.get("type")
             # Compare the actual CLR type name, not an arbitrary suffix such as
@@ -230,8 +246,7 @@ def validate_timeline(items, expected=None, duration=None, include_gaps=True, su
             if frame < duration:
                 # A repair hint must identify exactly one real item. An absent,
                 # malformed or duplicated ID could edit the wrong item.
-                item_id = item.get("item_id")
-                if _valid_item_id(item_id) and id_counts[item_id] == 1:
+                if unique_item_id:
                     problem["suggested_fix"] = {"action": "edit_item", "sub_action": "property",
                                                 "item_id": item_id,
                                                 "prop": "Length", "value": duration - frame}
@@ -252,16 +267,13 @@ def validate_timeline(items, expected=None, duration=None, include_gaps=True, su
                 problem = {"code": "OVERLAP", "severity": "error", "layer": layer,
                            "indices": affected, "item_ids": _item_ids(items, affected),
                            "frame_range": [frame, min(active_end, tail)]}
-                # Do not suggest a layer-wide mutation when any item on that
-                # layer lacks an unambiguous stable identity.
-                layer_indices = [entry[2] for entry in spans]
-                if all(_valid_item_id(items[i].get("item_id")) and
-                       id_counts[items[i]["item_id"]] == 1 for i in layer_indices):
+                # A layer-wide mutation also touches items excluded from these spans.
+                if layer not in layers_with_unverified_items:
                     problem["suggested_fix"] = {"action": "edit_item",
                                                 "sub_action": "resolve_overlaps",
                                                 "layers": [layer]}
                 else:
-                    problem["message"] = "Cannot safely resolve overlaps on a layer with ambiguous item IDs"
+                    problem["message"] = "Cannot safely resolve overlaps on a layer with invalid item timing or ambiguous item IDs"
                 problems.append(problem)
             elif include_gaps and active_index is not None and frame > active_end:
                 problems.append({"code": "GAP", "severity": "warning", "layer": layer,
@@ -275,7 +287,7 @@ def validate_timeline(items, expected=None, duration=None, include_gaps=True, su
         for frame, end, index in voices:
             voice_text = items[index].get("text")
             if not isinstance(voice_text, str) or not voice_text.strip():
-                problems.append({"code": "SUBTITLE_CHECK_SKIPPED", "severity": "warning",
+                problems.append({"code": "SUBTITLE_CHECK_SKIPPED", "severity": "error",
                                  "index": index, "item_ids": _item_ids(items, [index]),
                                  "frame_range": [frame, end], "message": "発話テキストを取得できません"})
                 continue
@@ -383,12 +395,20 @@ def validate_timeline(items, expected=None, duration=None, include_gaps=True, su
             "scope": "Frame ranges, same-layer overlaps/internal gaps, explicit expected items, and optional voice/subtitle text and interval coverage after whitespace removal; visual/audio quality is not checked."}
 
 
+def qa_result_confirmed(report):
+    """Require a successful QA result without conflicting status markers."""
+    return (isinstance(report, dict) and report.get("success") is True and
+            "error" not in report and "error_code" not in report and
+            report.get("outcome_unknown", False) is False)
+
+
 def evaluate_qa_gate(current, history=None, *, max_repairs=3, repeat_limit=2,
                      elapsed_seconds=0, max_seconds=None, api_calls=0, max_api_calls=None):
     """Decide whether to accept, repair, or stop after a read-only timeline QA run.
 
     History contains prior validate results in chronological order. Each result must
-    have been produced with the same validation options as the current result.
+    have been produced with the same validation options and live timeline as
+    the current result, if the host provides a timeline identifier.
     Counters are supplied by the caller; this function never edits or rolls back.
     """
     if history is None:
@@ -409,8 +429,10 @@ def evaluate_qa_gate(current, history=None, *, max_repairs=3, repeat_limit=2,
         integer(max_api_calls, "max_api_calls", 1)
 
     def check_report(report):
-        if not isinstance(report, dict) or report.get("success") is not True or not isinstance(report.get("passed"), bool):
+        if not qa_result_confirmed(report) or not isinstance(report.get("passed"), bool):
             raise ValueError("qa_history and current must contain successful validate reports")
+        if "timeline_id" in report and not valid_live_timeline_id(report["timeline_id"]):
+            raise ValueError("validate reports require a valid live timeline identifier when supplied")
         score = finite_number(report.get("score"), "score")
         if not 0 <= score <= 100 or not isinstance(report.get("issues"), list) or len(report["issues"]) > 1000:
             raise ValueError("validate reports require a 0..100 score and at most 1000 issues")
@@ -467,6 +489,8 @@ def evaluate_qa_gate(current, history=None, *, max_repairs=3, repeat_limit=2,
     if not isinstance(current.get("criteria_hash"), str) or not current["criteria_hash"].strip() or any(
             report.get("criteria_hash") != current["criteria_hash"] for report in history):
         raise ValueError("qa_history must use the same validation criteria as current QA")
+    if any(report.get("timeline_id") != current.get("timeline_id") for report in history):
+        raise ValueError("qa_history must come from the same live timeline as current QA")
 
     def signature(report):
         # Compare complete issue evidence, not a hand-picked list of fields.
@@ -579,7 +603,7 @@ def combine_qa_reports(structural, checks, criteria):
         if (not isinstance(source, str) or not source.strip() or len(source) > 64 or
                 any(ord(ch) < 32 or ord(ch) == 127 for ch in source)):
             raise ValueError("QA check source must be a printable nonempty name")
-        if not isinstance(report, dict) or report.get("success") is not True or \
+        if not qa_result_confirmed(report) or \
                 not isinstance(report.get("passed"), bool) or not isinstance(report.get("issues"), list) or \
                 len(report["issues"]) > 1000:
             raise ValueError(f"{source} did not return a complete QA report")
