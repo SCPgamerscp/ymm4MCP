@@ -326,7 +326,15 @@ action="get_info", sub_action="edit_state"
 MCPからは `edit_item` / `keyframe`（`keyframe_action=set|remove|clear`）と `get_info` / `keyframes` で呼びます。
 YMM4内部の Animation API をリフレクションで叩くため、対象バージョンでメソッドが無い場合は `KEYFRAME_METHOD_UNAVAILABLE` になります。そのときは `inspect` で署名を確認してください。
 
-`ymm4_interact(action="duck_bgm", bgm_item_id="...")` は現在の VoiceItem 区間から指定 AudioItem の Volume キーフレームを計画します。既定は `dry_run=true` で編集しません。`duck_ratio`（既定0.3）、`attack_frames`（既定5）、`release_frames`（既定10）を指定できます。適用時は `dry_run=false` とし、保存済みプロジェクトのバックアップを作ってから revision を確認しながら打刻します。既存の Volume キーフレームがある場合は上書きせず拒否します。途中失敗は部分適用と `backup_path` を返します。軽量な自動復元は行わないため、必要ならバックアップを確認して開き直してください。YMM4の Volume Animation に対応する AudioItem が対象です。 バックアップ後・最初の打刻前にもタイムラインを照合し、発話位置や尺などが変わっていれば `BGM_DUCKING_SNAPSHOT_CONFLICT` で打刻を中止します。適用後は最終 revision と全キーフレーム（元の0フレームを含む）を照合し、追加・重複キーや異なる値があれば `BGM_DUCKING_VERIFY_FAILED` を返します。
+`ymm4_interact(action="duck_bgm", bgm_item_id="...")` は現在の VoiceItem 区間から指定 AudioItem の Volume キーフレームを計画します。既定は `dry_run=true` で編集しません。プレビューの `plan_hash` を適用時の `expected_plan_hash` に渡すと、確認したタイムライン・BGM・対象発話・基準音量・キーフレームから変わった場合に `BGM_DUCKING_PLAN_CONFLICT` で編集前に停止します。プレビューの `snapshot_hash` を適用時に `expected_snapshot_hash` として渡すと、発話位置や尺などが変わった場合はバックアップや適用を始める前に停止します。プレビューの `base_volume` を `expected_base_volume` として一緒に渡すと、基準音量の変化でも編集前に停止します。`duck_ratio`（既定0.3）、`attack_frames`（既定5）、`release_frames`（既定10）を指定できます。適用時は `dry_run=false` とし、保存済みプロジェクトのバックアップを作ってから revision を確認しながら打刻します。既存の Volume キーフレームがある場合は上書きせず拒否します。途中失敗は部分適用と `backup_path` を返します。軽量な自動復元は行わないため、必要ならバックアップを確認して開き直してください。YMM4の Volume Animation に対応する AudioItem が対象です。 バックアップ後・最初の打刻前にもタイムラインを照合し、発話位置や尺などが変わっていれば `BGM_DUCKING_SNAPSHOT_CONFLICT` で打刻を中止します。直前に Volume も再取得し、基準音量の変化や追加済みのキーがあれば `BGM_DUCKING_VOLUME_CONFLICT`、確認できなければ `BGM_DUCKING_VOLUME_UNAVAILABLE` を返して打刻を中止します。バックアップ元が編集前に確認したプロジェクトと一致することを確認します。各キーフレームの書き込み直前に、YMM4プラグイン内で現在のプロジェクトと対象の発話位置・長さ・IDを照合します。プロジェクトが変わった場合は `BGM_DUCKING_PROJECT_CONFLICT` を返します。最初の書き込みでは基準音量も同時に照合します。 2回目以降は前回の書き込み後の音量カーブと照合し、途中でキーが追加・削除されたり値が変更されたりした場合は次の打刻を中止します。発話が変更されていれば `BGM_DUCKING_VOICE_CONFLICT` を返します。適用にはこれらの照合に対応したYMM4プラグインが必要です。適用後は最終 revision と全キーフレーム（元の0フレームを含む）を照合し、追加・重複キーや異なる値があれば `BGM_DUCKING_VERIFY_FAILED` を返します。
+
+自動選択では、指定BGMと重なる発話を最大500件まで計画に使います。各書き込み直前にもBGMの範囲と、その範囲に重なる発話を照合します。別の発話が範囲内へ移動した場合や、対象の発話が範囲外へ移動した場合は打刻を停止します。
+
+ダッキングのプレビューが返す `snapshot_hash` は、ホストが提供するライブタイムラインIDも含めて計算します。打刻時は `/items` から取得したライブIDをバックアップ後に再照合し、各キーフレーム書き込みでも同じIDを確認します。アイテムの一覧が同じでも、別のタイムラインに切り替わった場合や識別できない場合は打刻を停止します。
+
+各打刻後に、プラグインが返す対象アイテムID・プロパティ・操作・相対フレームとVolumeの全キーフレームを照合します。必要な情報が欠けている場合や、基準音量と適用済みのキーを確認できない場合は、確認済みのキーと `backup_path` を返し、後続の打刻を中止します。
+
+全キーフレームの照合後、同じタイムラインでBGMの位置・長さ・リビジョンと対象の発話範囲を再確認します。最後の打刻後に対象の発話が移動・追加・削除された場合も、検証失敗として適用済みのキーと `backup_path` を返します。
 
 ### 全機能アクセス用 汎用API ★NEW
 個別エンドポイントで未対応のYMM4内部機能に、リフレクション経由で直接アクセスできます。

@@ -30,6 +30,8 @@ namespace YMM4McpPlugin
             }
             var (itemId, tf, tl) = selector;
             string prop = req.QueryString["prop"] ?? "";
+            bool includeDuckingInventory = prop == "Volume"
+                && req.QueryString["include_ducking_inventory"] == "1";
             return Application.Current.Dispatcher.Invoke(() =>
             {
                 var vm = GetMainViewModel();
@@ -94,9 +96,15 @@ namespace YMM4McpPlugin
                         continue;
                     }
                 }
+                // Capture the Volume curve and voice timing in the same UI callback.
+                // GetTimelineItems uses Dispatcher.Invoke at Send priority,
+                // which runs inline when already on the dispatcher thread.
+                var duckingInventory = includeDuckingInventory ? GetTimelineItems() : null;
                 return (object)new
                 {
                     success = true,
+                    project_path = prop == "Volume" ? CurrentProjectPath() : null,
+                    ducking_inventory = duckingInventory,
                     item_id = identity.id,
                     revision = GetItemRevision(item),
                     identity_persistent = identity.persistent,
@@ -128,6 +136,38 @@ namespace YMM4McpPlugin
             string prop = GetStr(body, "prop", "");
             if (string.IsNullOrWhiteSpace(prop)) throw new ArgumentException("prop is required");
             string action = GetStr(body, "action", "set").ToLowerInvariant();
+            DuckingVoiceGuard? voiceGuard = null;
+            string? expectedDuckingProject = null;
+            double? expectedBaseVolume = null;
+            string? expectedVolumeRevision = null;
+            if (action == "set_ducking_checked")
+            {
+                if (prop != "Volume" || itemId.Length == 0 || string.IsNullOrWhiteSpace(expectedRevision) ||
+                    expectedTimelineId == null || !body.TryGetValue("expected_ducking_voices", out var voices))
+                    throw new ArgumentException("set_ducking_checked requires Volume, item_id, revisions, timeline and voice timing");
+                expectedDuckingProject = GetStr(body, "expected_project_path", "");
+                if (expectedDuckingProject.Length > 4096 ||
+                    !System.IO.Path.IsPathFullyQualified(expectedDuckingProject))
+                    throw new ArgumentException("set_ducking_checked requires an absolute expected_project_path");
+                voiceGuard = DuckingVoiceGuard.Parse(voices);
+                if (body.TryGetValue("expected_base_volume", out var baseline))
+                {
+                    if (baseline.ValueKind != JsonValueKind.Number || !baseline.TryGetDouble(out double volume) ||
+                        !double.IsFinite(volume) || volume <= 0)
+                        throw new ArgumentException("expected_base_volume must be a positive finite number");
+                    expectedBaseVolume = volume;
+                }
+                if (body.ContainsKey("expected_volume_revision"))
+                {
+                    expectedVolumeRevision = GetStr(body, "expected_volume_revision", "");
+                    if (expectedVolumeRevision.Length != 64 ||
+                        !expectedVolumeRevision.All(c => c is >= '0' and <= '9' or >= 'a' and <= 'f'))
+                        throw new ArgumentException("expected_volume_revision must be a lowercase SHA-256 hex digest");
+                }
+                if (expectedBaseVolume.HasValue == (expectedVolumeRevision != null))
+                    throw new ArgumentException("set_ducking_checked requires exactly one of expected_base_volume or expected_volume_revision");
+                action = "set";
+            }
             if (action is not ("set" or "remove" or "clear"))
                 throw new ArgumentException("action must be set, remove, or clear");
             int relativeFrame = body.ContainsKey("at") ? NonNegative(body, "at")
@@ -150,6 +190,10 @@ namespace YMM4McpPlugin
                 var located = LocateTimelineItem(itemId, tf, tl);
                 if (located.error != null) return located.error;
                 var item = located.item!;
+                if (expectedDuckingProject != null &&
+                    !EditCheckpointSafety.SameProject(expectedDuckingProject, CurrentProjectPath()))
+                    return Failure("BGM_DUCKING_PROJECT_CONFLICT",
+                        "バックアップ作成前と現在のプロジェクトが異なるため、打刻を中止しました");
                 var conflict = RevisionConflict(item, expectedRevision);
                 if (conflict != null) return conflict;
                 var anim = ResolveAnimation(item, prop);
@@ -178,14 +222,14 @@ namespace YMM4McpPlugin
                 List<double> valuesBefore;
                 try
                 {
-                    framesBefore = ReadFrameList(anim);
-                    valuesBefore = ReadValueList(anim);
+                    framesBefore = KeyframeMutationVerification.ReadFrames(anim);
+                    valuesBefore = KeyframeMutationVerification.ReadValues(anim);
                 }
                 catch (Exception)
                 {
                     // No native edit has started. Never mutate an animation
                     // whose initial state cannot be represented faithfully.
-                    return Failure("KEYFRAME_READBACK_INVALID",
+                    return Failure(voiceGuard != null ? "BGM_DUCKING_GUARD_UNAVAILABLE" : "KEYFRAME_READBACK_INVALID",
                         "変更前のAnimationに読取不能なFrames/Valuesがあります。編集せず中止しました");
                 }
                 // Reject an already malformed or unordered host layout before
@@ -194,6 +238,27 @@ namespace YMM4McpPlugin
                         framesBefore, valuesBefore))
                     return Failure("KEYFRAME_READBACK_INVALID",
                         "変更前のFrames/Valuesの順序または対応関係が不正です。編集せず中止しました");
+                // Compare the planning inputs and mutate in this one
+                // dispatcher callback. Other UI edits cannot interleave.
+                if (voiceGuard != null)
+                {
+                    try
+                    {
+                        var bgm = ReadItemInfo(item);
+                        if (!voiceGuard.MatchesBgmRange(bgm.frame, bgm.length))
+                            return Failure("BGM_DUCKING_VOICE_CONFLICT", "BGMの位置または長さが変更されています");
+                        if (!voiceGuard.Matches(ReadDuckingVoiceTiming(voiceGuard)))
+                            return Failure("BGM_DUCKING_VOICE_CONFLICT", "発話の位置、長さ、または対象が変更されています");
+                        if (!DuckingVoiceGuard.CanWriteVolumeAt(relativeFrame, expectedBaseVolume,
+                                expectedVolumeRevision, framesBefore, valuesBefore, valuesBefore.Count == 0
+                                    ? KeyframeMutationVerification.ReadDefaultValue(anim) : null))
+                            return Failure("BGM_DUCKING_VOLUME_CONFLICT", "基準音量またはVolumeキーフレームが変更されています");
+                    }
+                    catch (Exception)
+                    {
+                        return Failure("BGM_DUCKING_GUARD_UNAVAILABLE", "編集直前の発話または音量を確認できませんでした");
+                    }
+                }
                 if (action == "set" && !KeyframeHostBinding.CanSetAt(item, anim, relativeFrame))
                     return Failure("KEYFRAME_BINDING_UNAVAILABLE",
                         "Animationをアイテムの共有KeyFramesに接続できませんでした。未接続のキーを追加しないため処理を中止しました");
@@ -210,11 +275,11 @@ namespace YMM4McpPlugin
                     else
                         changed = UpsertKeyframe(anim, relativeFrame, value!.Value);
                     // Both readbacks must succeed before a native result is trusted.
-                    framesAfter = ReadFrameList(anim);
-                    valuesAfter = ReadValueList(anim);
+                    framesAfter = KeyframeMutationVerification.ReadFrames(anim);
+                    valuesAfter = KeyframeMutationVerification.ReadValues(anim);
                     // A throwing default getter must invalidate the revision
                     // too: it executes after the host has already mutated.
-                    defaultAfter = action == "set" ? TryGetDefaultValue(anim) : null;
+                    defaultAfter = action == "set" ? KeyframeMutationVerification.ReadDefaultValue(anim) : null;
                 }
                 catch (Exception)
                 {
@@ -283,9 +348,34 @@ namespace YMM4McpPlugin
                     prop,
                     action,
                     at = relativeFrame,
-                    keyframes = resultKeyframes
+                    keyframes = resultKeyframes,
+                    volume_revision = voiceGuard == null ? null :
+                        DuckingVoiceGuard.VolumeRevision(framesAfter, valuesAfter, defaultAfter)
                 };
             });
+        }
+
+        private static IEnumerable<(string id, int? frame, int? length)> ReadDuckingVoiceTiming(
+            DuckingVoiceGuard guard)
+        {
+            var vm = GetMainViewModel();
+            var timeline = vm == null ? null : GetPropObj(vm, "ActiveTimelineViewModel");
+            var entries = timeline == null ? null : GetPropEnum(timeline, "Items");
+            if (entries == null) throw new InvalidOperationException("Active timeline items are unavailable");
+
+            int count = 0;
+            foreach (var entry in entries)
+            {
+                if (entry == null || ++count > 10000)
+                    throw new InvalidOperationException("Active timeline inventory is invalid");
+                var item = GetPropObj(entry, "Item") ?? entry;
+                if (!string.Equals(item.GetType().Name, "VoiceItem", StringComparison.OrdinalIgnoreCase))
+                    continue;
+                string id = GetItemIdentity(item).id;
+                if (guard.Tracks(id))
+                    yield return (id, (GetPropObj(item, "Frame") ?? GetPropObj(entry, "Frame")) as int?,
+                        (GetPropObj(item, "Length") ?? GetPropObj(entry, "Length")) as int?);
+            }
         }
 
         private (object? item, int frame, int layer, object? error) LocateTimelineItem(string itemId, int frame, int layer)
@@ -390,8 +480,8 @@ namespace YMM4McpPlugin
 
         private static List<object> ReadKeyframes(object anim, int itemStartFrame)
         {
-            var frames = ReadFrameList(anim);
-            var values = ReadValueList(anim);
+            var frames = KeyframeMutationVerification.ReadFrames(anim);
+            var values = KeyframeMutationVerification.ReadValues(anim);
             if (!KeyframeMutationVerification.HasReadableLayout(frames, values))
                 throw new InvalidOperationException(
                     "Animation Frames/Values layout is inconsistent");
@@ -399,7 +489,7 @@ namespace YMM4McpPlugin
             bool valuesHasStart = values.Count == frames.Count + 1;
             if (frames.Count == 0)
             {
-                result.Add(new { at = 0, absolute_frame = itemStartFrame, value = values.Count > 0 ? values[0] : TryGetDefaultValue(anim) });
+                result.Add(new { at = 0, absolute_frame = itemStartFrame, value = values.Count > 0 ? values[0] : KeyframeMutationVerification.ReadDefaultValue(anim) });
                 return result;
             }
             if (valuesHasStart)
@@ -415,43 +505,10 @@ namespace YMM4McpPlugin
             return result;
         }
 
-        private static List<int> ReadFrameList(object anim)
-        {
-            var keyFrames = GetPropObj(anim, "KeyFrames") ?? anim;
-            var framesObj = GetPropObj(keyFrames, "Frames") ??
-                GetPropObj(keyFrames, "FrameList") ?? GetPropEnum(keyFrames, "Frames");
-            if (framesObj == null) return new List<int>();
-            if (framesObj is not IEnumerable enumerable || framesObj is string)
-                throw new InvalidOperationException("Animation Frames is not enumerable");
-            return KeyframeMutationVerification.ParseObservedFrames(enumerable);
-        }
-
-        private static List<double> ReadValueList(object anim)
-        {
-            var valuesObj = GetPropObj(anim, "Values") ?? GetPropEnum(anim, "Values");
-            if (valuesObj == null) return new List<double>();
-            if (valuesObj is not IEnumerable enumerable || valuesObj is string)
-                throw new InvalidOperationException("Animation Values is not enumerable");
-            return KeyframeMutationVerification.ParseObservedValues(
-                enumerable, entry => GetPropObj(entry, "Value") ?? entry);
-        }
-
-        private static double? TryGetDefaultValue(object anim)
-        {
-            foreach (var name in new[] { "DefaultValue", "Value", "CurrentValue" })
-            {
-                var v = GetPropObj(anim, name);
-                if (v != null && double.TryParse(Convert.ToString(v, CultureInfo.InvariantCulture), NumberStyles.Float, CultureInfo.InvariantCulture, out double d)
-                    && double.IsFinite(d))
-                    return d;
-            }
-            return null;
-        }
-
         private static bool UpsertKeyframe(object anim, int frame, double value)
         {
-            var before = ReadFrameList(anim);
-            var valuesBefore = ReadValueList(anim);
+            var before = KeyframeMutationVerification.ReadFrames(anim);
+            var valuesBefore = KeyframeMutationVerification.ReadValues(anim);
             var valueCountBefore = valuesBefore.Count;
             bool isNew = frame > 0 && !before.Contains(frame);
             var keyFrames = GetPropObj(anim, "KeyFrames");
@@ -461,26 +518,26 @@ namespace YMM4McpPlugin
             // look like a valid no-implicit-start layout, and TrySetValueAt
             // would overwrite the *original* start value and claim success.
             bool Complete() => !isNew || KeyframeInsertionSafety.IsComplete(
-                before, valueCountBefore, ReadFrameList(anim), ReadValueList(anim).Count, frame);
+                before, valueCountBefore, KeyframeMutationVerification.ReadFrames(anim), KeyframeMutationVerification.ReadValues(anim).Count, frame);
 
             bool UndoIncomplete(bool force = false)
             {
-                var currentFrames = ReadFrameList(anim);
+                var currentFrames = KeyframeMutationVerification.ReadFrames(anim);
                 if (!isNew) return true;
                 if (!currentFrames.Contains(frame))
                     return currentFrames.SequenceEqual(before)
-                        && ReadValueList(anim).SequenceEqual(valuesBefore);
+                        && KeyframeMutationVerification.ReadValues(anim).SequenceEqual(valuesBefore);
                 if (!force && Complete()) return true;
                 int insertedIndex = currentFrames.IndexOf(frame);
                 int valueIndex = insertedIndex + valueCountBefore - before.Count;
                 if (keyFrames != null)
                     TryInvokeNamed(keyFrames, new[] { "Remove", "RemoveKeyFrame", "RemoveKeyframe" }, frame);
-                if (ReadFrameList(anim).Contains(frame))
+                if (KeyframeMutationVerification.ReadFrames(anim).Contains(frame))
                     TryInvokeNamed(anim, KeyframeRemoveNames, frame);
                 // A host Remove may remove the frame but leave the extra
                 // AnimationValue. Never retry with misaligned collections.
-                if (ReadFrameList(anim).Contains(frame)) return false;
-                if (ReadValueList(anim).Count != valueCountBefore)
+                if (KeyframeMutationVerification.ReadFrames(anim).Contains(frame)) return false;
+                if (KeyframeMutationVerification.ReadValues(anim).Count != valueCountBefore)
                 {
                     if (GetPropObj(anim, "Values") is not IList values
                         || !KeyframeInsertionSafety.TryRemoveInsertedValue(
@@ -489,22 +546,22 @@ namespace YMM4McpPlugin
                 }
                 // A host may also mutate unrelated values or frames. Stop
                 // instead of claiming that a failed edit was rolled back.
-                return ReadFrameList(anim).SequenceEqual(before)
-                    && ReadValueList(anim).SequenceEqual(valuesBefore);
+                return KeyframeMutationVerification.ReadFrames(anim).SequenceEqual(before)
+                    && KeyframeMutationVerification.ReadValues(anim).SequenceEqual(valuesBefore);
             }
 
             if (TrySetValueAt(anim, frame, value) && Complete()) return true;
             if (TryInvokeNamed(anim, KeyframeMethodNames, frame, value) && Complete()) return true;
             if (!UndoIncomplete()) return false;
 
-            if (!ReadFrameList(anim).Contains(frame))
+            if (!KeyframeMutationVerification.ReadFrames(anim).Contains(frame))
                 TryInvokeNamed(anim, KeyframeMethodNames, frame);
             if (Complete() && TrySetValueAt(anim, frame, value)) return true;
             if (!UndoIncomplete(force: true)) return false;
 
             if (keyFrames != null)
             {
-                if (!ReadFrameList(anim).Contains(frame))
+                if (!KeyframeMutationVerification.ReadFrames(anim).Contains(frame))
                     TryInvokeNamed(keyFrames, new[] { "Add", "AddKeyFrame", "Insert" }, frame);
                 if (Complete() && TrySetValueAt(anim, frame, value)) return true;
                 if (!UndoIncomplete(force: true)) return false;
@@ -527,7 +584,7 @@ namespace YMM4McpPlugin
             // Prefer a single verified transaction over a series of removals.
             // Otherwise a failure halfway through leaves an edited animation.
             if (KeyframeCollectionRemoval.TryClear(anim)) return true;
-            var frames = ReadFrameList(anim).OrderByDescending(f => f).ToArray();
+            var frames = KeyframeMutationVerification.ReadFrames(anim).OrderByDescending(f => f).ToArray();
             if (frames.Length == 0)
             {
                 foreach (var name in new[] { "ClearKeyFrames", "Clear", "ResetKeyFrames" })
@@ -546,7 +603,7 @@ namespace YMM4McpPlugin
                 }
                 any = true;
             }
-            if (ReadFrameList(anim).Count != 0)
+            if (KeyframeMutationVerification.ReadFrames(anim).Count != 0)
                 throw new InvalidOperationException(
                     "Native keyframe clear returned success but some frames remain.");
             return any;
@@ -557,7 +614,7 @@ namespace YMM4McpPlugin
             var values = GetPropObj(anim, "Values");
             if (values is IList list && list.Count > 0)
             {
-                var frames = ReadFrameList(anim);
+                var frames = KeyframeMutationVerification.ReadFrames(anim);
                 int index;
                 if (frames.Count + 1 == list.Count)
                 {

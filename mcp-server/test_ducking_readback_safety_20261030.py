@@ -9,7 +9,7 @@ import server
 BGM = {"item_id": "bgm:1", "revision": "r1", "type": "AudioItem",
        "frame": 0, "length": 100}
 VOICE = {"item_id": "voice:1", "type": "VoiceItem", "frame": 20, "length": 10}
-ITEMS = {"items": [BGM, VOICE]}
+ITEMS = {"timeline_id": "timeline:" + "a" * 32, "items": [BGM, VOICE]}
 KEYS = {"success": True, "revision": "r1", "animations": [
     {"prop": "Volume", "keyframes": [{"at": 0, "value": 100.0}]}]}
 
@@ -29,13 +29,24 @@ class ReadbackIntegrityTests(unittest.TestCase):
         self.assertTrue(ducking.verify_keyframes(
             readback(30.000000001), "r2", [{"at": 20, "value": 30.0}], 100.0))
 
+    def test_single_precision_readback_accepts_only_the_same_representable_value(self):
+        points = [{"at": 20, "value": 12.3456785}]
+        self.assertTrue(ducking.verify_keyframes(readback(12.345678), "r2", points, 100.0))
+        self.assertFalse(ducking.verify_keyframes(readback(12.345679), "r2", points, 100.0))
+
+    def test_no_actual_attenuation_never_verifies(self):
+        self.assertFalse(ducking.verify_keyframes(
+            readback(100.0), "r2", [{"at": 20, "value": 99.99999999}], 100.0))
+
     def test_zero_host_volume_cannot_masquerade_as_tiny_duck_volume(self):
         self.assertFalse(ducking.verify_keyframes(
             readback(0.0), "r2", [{"at": 20, "value": 1e-12}], 100.0))
 
     def test_tiny_positive_mismatch_is_not_hidden_by_absolute_tolerance(self):
-        self.assertFalse(ducking.verify_keyframes(
-            readback(1e-12), "r2", [{"at": 20, "value": 2e-12}], 100.0))
+        for value in (1e-12, 1e-50):
+            with self.subTest(value=value):
+                self.assertFalse(ducking.verify_keyframes(
+                    readback(value), "r2", [{"at": 20, "value": value * 2}], 100.0))
 
     def test_nonpositive_expected_volume_is_rejected(self):
         for value in (0, -1, -0.00001):
@@ -112,9 +123,9 @@ class HostStateSafetyTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_unchanged_revision_after_set_is_unknown_outcome(self):
         with patch.object(server, "ymm4_get", AsyncMock(side_effect=[
-                 ITEMS, KEYS, {"success": True, "isSaved": True}, ITEMS])), \
+                 ITEMS, KEYS, {"success": True, "isSaved": True, "projectPath": "C:/Projects/episode.ymmp"}, ITEMS, KEYS])), \
              patch.object(server, "ymm4_post", AsyncMock(side_effect=[
-                 {"success": True, "backup_path": "C:/backup/cp.ymmp"},
+                 {"success": True, "backup_path": "C:/backup/cp.ymmp", "project_path": "C:/Projects/episode.ymmp"},
                  {"success": True, "revision": "r1"}])) as post:
             result = await server.dispatch({
                 "action": "duck_bgm", "bgm_item_id": "bgm:1", "dry_run": False})
@@ -127,7 +138,7 @@ class HostStateSafetyTests(unittest.IsolatedAsyncioTestCase):
     async def test_checkpoint_timeout_is_reported_without_writing_keyframes(self):
         with (
             patch.object(server, "ymm4_get", AsyncMock(side_effect=[
-                ITEMS, KEYS, {"success": True, "isSaved": True}])),
+                ITEMS, KEYS, {"success": True, "isSaved": True, "projectPath": "C:/Projects/episode.ymmp"}])),
             patch.object(server, "ymm4_post", AsyncMock(
                 side_effect=TimeoutError("checkpoint timeout"))) as post,
         ):
@@ -140,9 +151,9 @@ class HostStateSafetyTests(unittest.IsolatedAsyncioTestCase):
     async def test_snapshot_timeout_keeps_backup_path_and_prevents_edits(self):
         with (
             patch.object(server, "ymm4_get", AsyncMock(side_effect=[
-                ITEMS, KEYS, {"success": True, "isSaved": True}])),
+                ITEMS, KEYS, {"success": True, "isSaved": True, "projectPath": "C:/Projects/episode.ymmp"}])),
             patch.object(server, "ymm4_post", AsyncMock(return_value={
-                "success": True, "backup_path": "C:/backup/cp.ymmp"})) as post,
+                "success": True, "backup_path": "C:/backup/cp.ymmp", "project_path": "C:/Projects/episode.ymmp"})) as post,
             patch.object(server.quality_guard, "verify_snapshot",
                          AsyncMock(side_effect=TimeoutError("snapshot timeout"))),
         ):
@@ -158,9 +169,9 @@ class HostStateSafetyTests(unittest.IsolatedAsyncioTestCase):
             with (
                 self.subTest(backup=backup),
                 patch.object(server, "ymm4_get", AsyncMock(side_effect=[
-                    ITEMS, KEYS, {"success": True, "isSaved": True}])),
+                    ITEMS, KEYS, {"success": True, "isSaved": True, "projectPath": "C:/Projects/episode.ymmp"}])),
                 patch.object(server, "ymm4_post", AsyncMock(return_value={
-                    "success": True, "backup_path": backup})) as post,
+                    "success": True, "backup_path": backup, "project_path": "C:/Projects/episode.ymmp"})) as post,
             ):
                 result = await server.dispatch({
                     "action": "duck_bgm", "bgm_item_id": "bgm:1", "dry_run": False})
