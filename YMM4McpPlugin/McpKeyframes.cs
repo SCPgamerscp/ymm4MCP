@@ -32,6 +32,9 @@ namespace YMM4McpPlugin
             string prop = req.QueryString["prop"] ?? "";
             return Application.Current.Dispatcher.Invoke(() =>
             {
+                var vm = GetMainViewModel();
+                var tvm = vm == null ? null : GetPropObj(vm, "ActiveTimelineViewModel");
+                var timelineId = tvm == null ? null : GetTimelineId(GetTimelineModel(tvm));
                 var located = LocateTimelineItem(itemId, tf, tl);
                 if (located.error != null) return located.error;
                 var item = located.item!;
@@ -99,8 +102,11 @@ namespace YMM4McpPlugin
                     identity_persistent = identity.persistent,
                     frame = located.frame,
                     layer = located.layer,
+                    timeline_id = vm != null && tvm != null && timelineId != null &&
+                        IsCurrentTimeline(vm, tvm, timelineId) ? timelineId : null,
                     properties = names,
                     inventory_complete = strictInventory,
+                    supports_expected_timeline_id = true,
                     animations
                 };
             });
@@ -113,8 +119,11 @@ namespace YMM4McpPlugin
             int tl = GetInt(body, "layer", -1);
             string itemId = GetStr(body, "item_id", "");
             string expectedRevision = GetStr(body, "expected_revision", "");
+            string? expectedTimelineId = GetExpectedTimelineId(body);
             if (expectedRevision.Length > 0 && itemId.Length == 0)
                 return Failure("REVISION_REQUIRES_ITEM_ID", "expected_revision を使う場合は item_id も指定してください");
+            if (expectedTimelineId != null && itemId.Length == 0)
+                return Failure("TIMELINE_REQUIRES_ITEM_ID", "expected_timeline_id を使う場合は item_id も指定してください");
             TimelineInputValidation.RequireItemTarget(body);
             string prop = GetStr(body, "prop", "");
             if (string.IsNullOrWhiteSpace(prop)) throw new ArgumentException("prop is required");
@@ -128,6 +137,16 @@ namespace YMM4McpPlugin
                 throw new ArgumentException("value must be a finite number");
             return Application.Current.Dispatcher.Invoke(() =>
             {
+                if (expectedTimelineId != null)
+                {
+                    // Keep the check in the same dispatcher operation as
+                    // item selection and the native keyframe write.
+                    var activeVm = GetMainViewModel();
+                    var activeTimeline = activeVm == null ? null : GetPropObj(activeVm, "ActiveTimelineViewModel");
+                    if (activeVm == null || activeTimeline == null ||
+                        !IsCurrentTimeline(activeVm, activeTimeline, expectedTimelineId))
+                        return Failure("KEYFRAME_TIMELINE_CHANGED", "キーフレーム編集対象のタイムラインが切り替わりました");
+                }
                 var located = LocateTimelineItem(itemId, tf, tl);
                 if (located.error != null) return located.error;
                 var item = located.item!;
