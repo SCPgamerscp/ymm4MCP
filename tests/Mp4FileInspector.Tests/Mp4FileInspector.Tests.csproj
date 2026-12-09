@@ -7,5 +7,6 @@
   </PropertyGroup>
   <ItemGroup>
     <Compile Include="../../YMM4McpPlugin/Mp4FileInspector.cs" Link="Mp4FileInspector.cs" />
+    <Compile Include="../../YMM4McpPlugin/ExportContainerInspector.cs" Link="ExportContainerInspector.cs" />
   </ItemGroup>
 </Project>

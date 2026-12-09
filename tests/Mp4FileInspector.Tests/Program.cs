@@ -134,6 +134,125 @@ try
                 Box("minf")))));
     Check(!Mp4FileInspector.Inspect(path).Verified, "duplicate minf accepted");
 
+    bool Matches(string format, params byte[][] parts)
+    {
+        Write(parts);
+        return ExportContainerInspector.Matches(path, format);
+    }
+
+    foreach (var format in new[] { "avi", "mov", "mkv", "webm" })
+        Check(!Matches(format, new byte[128]), $"{format} accepted arbitrary bytes as an export");
+
+    static byte[] RiffChunk(string type, params byte[][] parts)
+    {
+        int size = parts.Sum(part => part.Length);
+        var chunk = new byte[8 + size + (size & 1)];
+        Encoding.ASCII.GetBytes(type).CopyTo(chunk, 0);
+        BinaryPrimitives.WriteInt32LittleEndian(chunk.AsSpan(4), size);
+        int offset = 8;
+        foreach (var part in parts)
+        {
+            part.CopyTo(chunk, offset);
+            offset += part.Length;
+        }
+        return chunk;
+    }
+
+    var aviHeader = RiffChunk("LIST", "hdrl"u8.ToArray(), RiffChunk("avih", new byte[56]));
+    var aviMedia = RiffChunk("LIST", "movi"u8.ToArray(), RiffChunk("00dc", new byte[3]));
+    var avi = RiffChunk("RIFF", "AVI "u8.ToArray(), aviHeader, aviMedia);
+    Check(Matches("avi", avi), "AVI with a padded media chunk was rejected");
+    Check(!Matches("avi", avi[..^1]), "truncated AVI RIFF accepted");
+    Check(!Matches("avi", RiffChunk("RIFF", "WAVE"u8.ToArray(), aviHeader, aviMedia)), "WAV accepted as AVI");
+    Check(!Matches("avi", RiffChunk("RIFF", "AVI "u8.ToArray(), aviHeader)), "AVI without movi accepted");
+    var aviExtension = RiffChunk("RIFF", "AVIX"u8.ToArray(), aviMedia);
+    Check(Matches("avi", avi, aviExtension), "AVI with a complete OpenDML extension was rejected");
+    Check(!Matches("avi", avi, aviExtension[..^1]), "AVI with a truncated OpenDML extension was accepted");
+    Check(!Matches("avi", avi, aviExtension[..8]), "AVI with a partial AVIX header was accepted");
+    Check(!Matches("avi", avi, RiffChunk("RIFF", "AVIX"u8.ToArray(), aviHeader)),
+        "AVI with an extension missing movi was accepted");
+    Check(!Matches("avi", avi, avi), "a second initial AVI segment was accepted");
+
+    var qt = Box("ftyp", "qt  "u8.ToArray(), new byte[4]);
+    Check(Matches("mov", qt, mdat, moov), "QuickTime file with trailing movie metadata was rejected");
+    Check(Matches("mov", mdat, moov), "legacy QuickTime file without ftyp was rejected");
+    Check(!Matches("mov", ftyp, mdat, moov), "MP4 without a QuickTime brand accepted as MOV");
+    Check(!Matches("mov", qt, moov), "QuickTime without mdat accepted");
+    Check(!Matches("mov", qt, moov, mdat[..^1]), "truncated QuickTime atom accepted");
+
+    static byte[] EbmlHeader(params byte[][] children) =>
+        [0x1A, 0x45, 0xDF, 0xA3, (byte)(0x80 | children.Sum(child => child.Length)), ..children.SelectMany(child => child)];
+
+    byte[] matroska = [0x42, 0x82, 0x88, .. "matroska"u8];
+    byte[] webm = [0x42, 0x82, 0x84, .. "webm"u8];
+    static byte[] EbmlSegment(bool unknownSize, params byte[][] children) =>
+        [0x18, 0x53, 0x80, 0x67, unknownSize ? (byte)0xFF : (byte)(0x80 | children.Sum(child => child.Length)),
+            ..children.SelectMany(child => child)];
+
+    static byte[] Tracks(params byte[][] entries) =>
+        [0x16, 0x54, 0xAE, 0x6B, (byte)(0x80 | entries.Sum(entry => entry.Length)),
+            ..entries.SelectMany(entry => entry)];
+
+    byte[] entry = [0xAE, 0x83, 0xD7, 0x81, 0x01];
+    byte[] tracks = Tracks(entry);
+    byte[] cluster = [0x1F, 0x43, 0xB6, 0x75, 0x8A, 0xE7, 0x81, 0x00, 0xA3, 0x85, 0x81, 0x00, 0x00, 0x80, 0x01];
+    byte[] clusterWithoutBlocks = [0x1F, 0x43, 0xB6, 0x75, 0x83, 0xE7, 0x81, 0x00];
+    byte[] streamingCluster = [.. cluster];
+    streamingCluster[4] = 0xFF;
+    byte[] segment = EbmlSegment(false, tracks, cluster);
+    byte[] streamingSegment = EbmlSegment(true, tracks, streamingCluster);
+    Check(Matches("MKV", EbmlHeader(matroska), segment), "valid Matroska container rejected");
+    Check(Matches("webm", EbmlHeader(webm), streamingSegment), "streaming WebM container rejected");
+    Check(!Matches("webm", EbmlHeader(matroska), segment), "Matroska DocType accepted as WebM");
+    Check(!Matches("mkv", EbmlHeader(matroska), segment[..^1]), "truncated Matroska Segment accepted");
+    Check(!Matches("webm", EbmlHeader(webm)), "WebM without a Segment accepted");
+    Check(!Matches("mkv", EbmlHeader(matroska), EbmlSegment(false, tracks, clusterWithoutBlocks)),
+        "a Matroska file with no media blocks was accepted");
+    Check(!Matches("webm", EbmlHeader(webm), EbmlSegment(true, tracks)),
+        "a streaming WebM file with track metadata but no Cluster was accepted");
+    Check(!Matches("webm", EbmlHeader(webm), EbmlSegment(true, tracks, streamingCluster[..^1])),
+        "a media block truncated in an unknown-size Cluster was accepted");
+    Check(!Matches("mkv", EbmlHeader(matroska), EbmlSegment(false, cluster)),
+        "a Matroska file with media blocks but no Tracks was accepted");
+    byte[] groupedCluster = [0x1F, 0x43, 0xB6, 0x75, 0x89, 0xA0, 0x87, 0xA1, 0x85, 0x81, 0x00, 0x00, 0x00, 0x01];
+    byte[] groupWithoutBlock = [.. groupedCluster];
+    groupWithoutBlock[7] = 0x9B; // BlockDuration, not a Block.
+    Check(Matches("mkv", EbmlHeader(matroska), EbmlSegment(false, tracks, groupedCluster)),
+        "a Matroska Cluster containing a BlockGroup was rejected");
+    Check(!Matches("mkv", EbmlHeader(matroska), EbmlSegment(false, tracks, groupWithoutBlock)),
+        "a Matroska BlockGroup containing metadata but no Block was accepted");
+    byte[] orphanBlock = [.. cluster];
+    orphanBlock[10] = 0x82; // The Segment declares track 1 only.
+    Check(!Matches("mkv", EbmlHeader(matroska), EbmlSegment(false, tracks, cluster, orphanBlock)),
+        "a Matroska file with a block pointing to an undeclared track was accepted");
+    byte[] zeroTrackBlock = [.. cluster];
+    zeroTrackBlock[10] = 0x80;
+    Check(!Matches("webm", EbmlHeader(webm), EbmlSegment(true, tracks, zeroTrackBlock)),
+        "a WebM block with track number zero was accepted");
+    Check(!Matches("mkv", EbmlHeader(matroska), EbmlSegment(false, Tracks([0xAE, 0x80]), cluster)),
+        "a TrackEntry without TrackNumber was accepted");
+    Check(!Matches("mkv", EbmlHeader(matroska), EbmlSegment(false, Tracks(entry, entry), cluster)),
+        "duplicate Matroska track numbers were accepted");
+    byte[] orphanGroupedBlock = [.. groupedCluster];
+    orphanGroupedBlock[9] = 0x82;
+    Check(!Matches("mkv", EbmlHeader(matroska), EbmlSegment(false, tracks, orphanGroupedBlock)),
+        "a BlockGroup pointing to an undeclared track was accepted");
+
+    byte[] wideTrack = Tracks([0xAE, 0x83, 0xD7, 0x81, 0x81]);
+    byte[] wideBlock = [0x1F, 0x43, 0xB6, 0x75, 0x88, 0xA3, 0x86, 0x40, 0x81, 0x00, 0x00, 0x80, 0x01];
+    Check(Matches("mkv", EbmlHeader(matroska), EbmlSegment(false, wideBlock, wideTrack)),
+        "a two-byte track reference with Tracks after the Cluster was rejected");
+    wideBlock[4] = 0x87;
+    wideBlock[6] = 0x85;
+    Check(!Matches("mkv", EbmlHeader(matroska), EbmlSegment(false, wideTrack, wideBlock[..^1])),
+        "a block containing only the track reference, timestamp, and flags was accepted");
+
+    byte[] cues = [0x1C, 0x53, 0xBB, 0x6B, 0x80];
+    Check(Matches("webm", EbmlHeader(webm), EbmlSegment(true, tracks, streamingCluster, cues)),
+        "a top-level element after an unknown-size Cluster was rejected");
+    Check(!Matches("webm", EbmlHeader(webm, webm), segment), "duplicate EBML DocType accepted");
+    byte[] voidWithDocType = [0xEC, 0x87, .. webm];
+    Check(!Matches("webm", EbmlHeader(voidWithDocType), segment), "DocType bytes inside a Void were accepted");
 }
 finally { File.Delete(path); }
 

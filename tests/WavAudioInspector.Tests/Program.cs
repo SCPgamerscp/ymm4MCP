@@ -196,6 +196,25 @@ try
     Check(shortSilence.Success && !shortSilence.Passed &&
         shortSilence.Issues.Any(i => i.Code == "AUDIO_SILENT"),
         "a fully silent clip shorter than min_silence_seconds must fail");
+    Check(WavAudioInspector.GetContainerError(path) == null,
+        "silent PCM is structurally valid even when it fails sound QA");
+    var multichannel = Wave([0, 0, 0], channels: 3);
+    File.WriteAllBytes(path, multichannel);
+    Check(WavAudioInspector.GetContainerError(path) == null,
+        "container verification must accept complete PCM with more than two channels");
+    var noAudio = Wave([0, 0]);
+    Encoding.ASCII.GetBytes("JUNK").CopyTo(noAudio, 36);
+    File.WriteAllBytes(path, noAudio);
+    Check(WavAudioInspector.GetContainerError(path) != null,
+        "a RIFF/WAVE header and fmt chunk cannot certify missing audio");
+    var truncatedFrames = Wave([0, 0]);
+    BinaryPrimitives.WriteUInt32LittleEndian(truncatedFrames.AsSpan(40, 4), 3);
+    File.WriteAllBytes(path, truncatedFrames);
+    Check(WavAudioInspector.GetContainerError(path) != null,
+        "a WAV data chunk ending in a partial PCM frame must be rejected");
+    File.WriteAllBytes(path, Wave([0, 0])[..^1]);
+    Check(WavAudioInspector.GetContainerError(path) != null,
+        "a WAV with fewer bytes than its RIFF size must be rejected");
     var inverted = new short[8000 * 2];
     for (int frame = 0; frame < 8000; frame++)
     {
