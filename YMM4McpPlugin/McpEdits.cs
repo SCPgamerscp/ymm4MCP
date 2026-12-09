@@ -122,25 +122,23 @@ namespace YMM4McpPlugin
         }
 
         private List<string>? SnapshotItemIds()
+            => SnapshotItemValues(item => GetItemIdentity(item).id);
+
+        private List<T>? SnapshotItemValues<T>(Func<object, T> read)
         {
             return Application.Current.Dispatcher.Invoke(() =>
             {
-                var ids = new List<string>();
                 var vm = GetMainViewModel();
                 if (vm == null) return null;
                 var tvm = GetPropObj(vm, "ActiveTimelineViewModel");
                 if (tvm == null) return null;
                 var rawItems = GetPropEnum(tvm, "Items");
                 if (rawItems == null) return null;
+                var values = new List<T>();
+                // Preserve every row so callers can detect missing or ambiguous identities.
                 foreach (var iv in rawItems)
-                {
-                    var info = ReadItemInfo(iv);
-                    string id = GetItemIdentity(info.item).id;
-                    // Preserve missing identities so checkpoint validation can fail closed.
-                    // Silently dropping one would allow rollback to delete that item.
-                    ids.Add(id);
-                }
-                return ids;
+                    values.Add(read(ReadItemInfo(iv).item));
+                return values;
             });
         }
 
@@ -177,8 +175,13 @@ namespace YMM4McpPlugin
                 string id = el.TryGetProperty("id", out var idEl) && idEl.ValueKind == JsonValueKind.String ? idEl.GetString() ?? "" : "";
                 string itemId = el.TryGetProperty("item_id", out var itemEl) && itemEl.ValueKind == JsonValueKind.String ? itemEl.GetString() ?? "" : "";
                 EditCheckpointSafety.ValidateBinding(id, itemId, seenLogicalIds);
-                string? revision = el.TryGetProperty("revision", out var revEl) && revEl.ValueKind == JsonValueKind.String
-                    ? revEl.GetString() : null;
+                string? revision = null;
+                if (el.TryGetProperty("revision", out var revEl) && revEl.ValueKind != JsonValueKind.Null)
+                {
+                    if (revEl.ValueKind != JsonValueKind.String)
+                        throw new ArgumentException("binding revision must be a string when supplied");
+                    revision = revEl.GetString();
+                }
                 items.Add(new EditBoundItem { Id = id, ItemId = itemId, Revision = revision });
             }
             var record = new EditBindingRecord
@@ -188,10 +191,9 @@ namespace YMM4McpPlugin
                 UpdatedAt = DateTime.UtcNow.ToString("o"),
                 Items = items
             };
-            // Resolve current native IDs before taking the edits lock. Reconciliation
-            // can append newly committed scene bindings or replace a deleted item.
-            // A missing/ambiguous timeline must never authorize such a remap.
-            var liveItemIds = SnapshotItemIds();
+            // Read each native ID and revision from the same live item. A revision
+            // may have changed since the client verified the EditPlan's result.
+            var liveItems = SnapshotItemValues(item => (GetItemIdentity(item).id, GetItemRevision(item)));
             lock (_editsLock)
             {
                 var existing = _editBindings.FirstOrDefault(b => b.IdempotencyKey == key);
@@ -200,14 +202,14 @@ namespace YMM4McpPlugin
                 if (existing == null &&
                     !EditCheckpointSafety.CompatibleBindingUpdate(
                         Array.Empty<(string Id, string ItemId, string? Revision)>(),
-                        items.Select(i => (i.Id, i.ItemId, i.Revision)), liveItemIds))
+                        items.Select(i => (i.Id, i.ItemId, i.Revision)), liveItems))
                     return Failure("BINDINGS_INVALID", "EditPlanバインディングが現在のタイムラインと一致しません");
                 if (existing != null &&
                     (!string.Equals(existing.PlanHash, hash, StringComparison.Ordinal) ||
                      existing.Items == null ||
                      !EditCheckpointSafety.CompatibleBindingUpdate(
                          existing.Items.Select(i => (i.Id, i.ItemId, i.Revision)),
-                         items.Select(i => (i.Id, i.ItemId, i.Revision)), liveItemIds)))
+                         items.Select(i => (i.Id, i.ItemId, i.Revision)), liveItems)))
                     return Failure("IDEMPOTENCY_KEY_CONFLICT", "idempotency_key is already bound to conflicting EditPlan items");
                 var updated = _editBindings.Where(b => b.IdempotencyKey != key).Select(b => b.Clone()).ToList();
                 updated.Add(record);

@@ -263,6 +263,8 @@ LLMが数百回の低レベルAPIを直接組み立てる代わりに、完成�
 
 `apply_edit` / `reconcile_edit` に `expected_plan_hash` を指定すると、事前に確認した `plan_edit` の SHA-256 と一致しない計画はホストへの通信前に拒否します。`plan_edit` が返す `snapshot_hash` を `expected_snapshot_hash` として渡すと、その後タイムラインの状態が変わっていた場合も編集前に停止します。
 
+計画ハッシュには、フレーム位置・尺を明示したかどうかと、シーン単位のロールバック設定（`atomic_scenes`）が含まれます。更新前の計画ハッシュを使っている場合は、再度 `plan_edit` を実行してから適用してください。保存済みの再適用情報は、従来どおりタイムラインの状態を照合した上で利用できます。
+
 `plan_edit` は常にプレビューのみで、`reconcile_edit` は適用します。`reconcile_edit` に `dry_run=true`、`plan_edit` に `dry_run=false` を指定すると入力エラーにして、意図と異なる処理を防ぎます。
 
 `apply_edit` はシーンをtransactionにします。あるシーンの追加が失敗すると、**そのシーンで追加したアイテムだけ削除**し、先に完了したシーンは残します。`atomic_scenes=false` で旧来どおり部分追加を残すこともできます。通信失敗（追加できたか不明）では自動削除しません。
@@ -294,6 +296,11 @@ action="reconcile_edit", plan=plan, idempotency_key="episode-1"
 action="control", sub_action="rollback", checkpoint_id="cp_..."
 action="get_info", sub_action="edit_state"
 ```
+
+同じMCPサーバーでは、`apply_edit` と `reconcile_edit` の書き込みを一度に1件処理します。別のキーやキーなしで呼び出した場合も、先行する処理が完了するまで後続の要求には `EDIT_PLAN_IN_PROGRESS` を返します。`plan_edit` のプレビューは引き続き利用できます。
+書き込み段階に入った後に呼び出し元がキャンセルしても、MCPサーバーの処理は継続します。次の適用は、YMM4からの応答を処理し、タイムラインの確認と必要な再適用情報の保存を終えるまで待ってください。通信エラーやタイムアウトで結果が不明な場合は、再適用する前に `items` でタイムラインを確認してください。
+
+適用済みの計画を同じキーで呼び出して `replayed: true` が返る場合、`ops` の配置・尺と `total_frames` には現在のタイムラインから確認した値を使います。適用済みアイテムの配置や尺を確認できない場合は、書き込まずに `EDIT_VERIFY_FAILED` を返します。
 
 対応タイプ: `video` / `audio` / `bgm` / `se` / `image` / `text` / `subtitle` / `dialogue` / `voice` / `tachie` / `face`。
 追加予定のメディア素材は `plan_edit` 時に YMM4 側の `/api/media/info` で存在を確認します。存在しなければ `SOURCE_MISSING` で計画を不合格とし、`apply_edit` は編集前に停止します。YMM4 側で確認できない場合は `SOURCE_CHECK_UNAVAILABLE` を返し、適用は安全のため停止します。
