@@ -4,11 +4,13 @@ from __future__ import annotations
 import hashlib
 import json
 import math
+import ntpath
 import re
 from pathlib import Path
 
 from editing import integer, validate_timeline
 from jobs import MAX_IDEMPOTENCY, is_absolute_media_path
+from scene_media import is_known_item_type
 
 MAX_SCENES = 200
 MAX_ITEMS = 1000
@@ -63,7 +65,7 @@ def _kind(type_name):
 
 
 def host_kind(type_name):
-    name = (type_name or "").lower()
+    name = type_name.lower() if isinstance(type_name, str) else ""
     for key in ("voice", "video", "audio", "image", "subtitle", "text", "tachie", "face"):
         if key in name:
             return "text" if key == "subtitle" else key
@@ -255,7 +257,8 @@ def snapshot_hash(items):
     """Fingerprint the observable timeline state regardless of item ordering."""
     if not isinstance(items, list) or any(not isinstance(item, dict) for item in items):
         raise ValueError("items must be an array of objects")
-    fields = ("item_id", "revision", "frame", "layer", "length", "type", "text", "source_path")
+    fields = ("item_id", "revision", "frame", "layer", "length",
+              "type", "text", "source_path", "character")
     seen_ids = set()
     encoded_rows = []
     for item in items:
@@ -267,6 +270,11 @@ def snapshot_hash(items):
             raise ValueError("duplicate item_id in timeline snapshot")
         seen_ids.add(item_id)
         row = {key: item[key] for key in fields if key in item}
+        # Reconciliation also reads legacy path/source fields. Hash their
+        # effective value so changes to those clips invalidate a review.
+        source = _current_media_source(item)
+        if source:
+            row["source_path"] = source
         try:
             # The default JSON encoder permits NaN/Infinity, which are not
             # valid JSON values and must not become trusted snapshot hashes.
@@ -277,6 +285,15 @@ def snapshot_hash(items):
     encoded_rows.sort()
     return hashlib.sha256(json.dumps(encoded_rows, ensure_ascii=False,
                                      separators=(",", ":")).encode("utf-8")).hexdigest()
+
+
+def bind_snapshot_hash(digest, timeline_id):
+    """Bind a reviewed EditPlan snapshot to its live timeline when available."""
+    if timeline_id is None:
+        return digest
+    if not isinstance(timeline_id, str) or re.fullmatch(r"timeline:[0-9a-f]{32}", timeline_id) is None:
+        raise ValueError("Invalid live timeline identity in snapshot")
+    return hashlib.sha256(f"{timeline_id}:{digest}".encode("ascii")).hexdigest()
 
 
 def flatten_items(plan):
@@ -333,11 +350,20 @@ def add_payload(item):
     return payload
 
 
+def media_path_identity(path: str) -> str:
+    if ntpath.splitdrive(path)[0] and is_absolute_media_path(path):
+        return ntpath.normcase(path)
+    return path
+
+
 def _fingerprint(kind, layer, text=None, character=None, source=None):
     if kind == "voice":
         return ("voice", layer, character, text)
     if kind in {"video", "audio", "image"}:
-        return (kind, layer, source or text)
+        path = source or text
+        if isinstance(path, str):
+            path = media_path_identity(path)
+        return (kind, layer, path)
     if kind == "text":
         return ("text", layer, text)
     if kind in {"tachie", "face"}:
@@ -345,10 +371,20 @@ def _fingerprint(kind, layer, text=None, character=None, source=None):
     return (kind, layer, text)
 
 
+def _current_media_source(item):
+    return item.get("source_path") or item.get("path") or item.get("source")
+
+
+def _matches_media_source(current, expected_source):
+    observed_source = _current_media_source(current) or current.get("text")
+    return (is_absolute_media_path(observed_source)
+            and media_path_identity(observed_source) == media_path_identity(expected_source))
+
+
 def current_fingerprint(item):
     kind = host_kind(item.get("type"))
     return _fingerprint(kind, item.get("layer"), text=item.get("text"),
-                        character=item.get("character"), source=item.get("path") or item.get("source"))
+                        character=item.get("character"), source=_current_media_source(item))
 
 
 def desired_fingerprint(item):
@@ -404,6 +440,19 @@ def pick_binding(bindings, key):
     return record
 
 
+def text_item_mismatches(kind, expected_text, observed):
+    """Check the native kind and visible text, allowing Windows line endings."""
+    if expected_text is None:
+        return []
+    fields = []
+    if kind not in ("text", "voice") or not is_known_item_type(observed.get("type"), (kind + "item",)):
+        fields.append("type")
+    actual = observed.get("text")
+    if not isinstance(actual, str) or actual.replace("\r\n", "\n") != expected_text.replace("\r\n", "\n"):
+        fields.append("text")
+    return fields
+
+
 def binding_conflict(plan, current_items, record):
     """Reject key reuse, unrelated bindings, or edits to items claimed by this plan."""
     if not isinstance(record, dict):
@@ -453,10 +502,48 @@ def binding_conflict(plan, current_items, record):
             changed.append({"id": item["id"], "item_id": bound["item_id"],
                             "expected_revision": expected_revision,
                             "actual_revision": actual_revision})
+        elif end_fields := inconsistent_item_end_fields(current):
+            changed.append({"id": item["id"], "item_id": bound["item_id"],
+                            "reason": "ITEM_TIMING_UNVERIFIED", "fields": end_fields})
+        elif "source" in item:
+            reason = None
+            if not is_known_item_type(current.get("type"), (item["kind"] + "item",)):
+                reason = "MEDIA_TYPE_UNVERIFIED"
+            elif not _matches_media_source(current, item["source"]):
+                reason = "MEDIA_SOURCE_UNVERIFIED"
+            elif (type(current.get("layer")) is not int or current["layer"] != item["layer"]
+                  or _placement_mismatches(item, current)):
+                reason = "MEDIA_PLACEMENT_UNVERIFIED"
+            else:
+                try:
+                    observed_next_frame(current, 0)
+                except ValueError:
+                    reason = "MEDIA_TIMING_UNVERIFIED"
+            if reason is not None:
+                changed.append({"id": item["id"], "item_id": bound["item_id"], "reason": reason})
+        elif fields := text_item_mismatches(item["kind"], item.get("text"), current):
+            changed.append({"id": item["id"], "item_id": bound["item_id"],
+                            "reason": "TEXT_CONTENT_UNVERIFIED", "fields": fields})
+        elif "text" in item:
+            try:
+                observed_next_frame(current, plan["gap"])
+                layer = integer(current.get("layer"), "actual layer")
+            except ValueError:
+                # Keep the existing diagnostics for unavailable timing.
+                continue
+            fields = _placement_mismatches(item, current)
+            if item["kind"] == "voice" and "length" in fields:
+                # The host chooses the duration of synthesized dialogue.
+                fields.remove("length")
+            if layer != item["layer"]:
+                fields.append("layer")
+            if fields:
+                changed.append({"id": item["id"], "item_id": bound["item_id"],
+                                "reason": "TEXT_PLACEMENT_MISMATCH", "fields": fields})
     if changed:
         return {
             "success": False, "error_code": "EDIT_STATE_CONFLICT",
-            "error": "Bound items changed or their revisions cannot be verified",
+            "error": "Bound items changed or their current state cannot be verified",
             "idempotency_key": plan.get("idempotency_key"),
             "conflicts": changed, "rolled_back": False,
         }
@@ -464,7 +551,7 @@ def binding_conflict(plan, current_items, record):
 
 
 def verify_applied_items(details, current_items):
-    """Compare claimed additions with a fresh, type-safe timeline snapshot."""
+    """Compare added and reused items with a fresh, type-safe timeline snapshot."""
     if not isinstance(current_items, list):
         return [{"code": "ITEMS_UNAVAILABLE"}]
     current_by_id = {}
@@ -490,7 +577,8 @@ def verify_applied_items(details, current_items):
             continue
         current = matches[0]
         expected = detail.get("result", detail)
-        fields = ("revision", "frame", "layer", "length") if detail["op"] == "add" else ("revision",)
+        source = detail.get("requested_source_path")
+        fields = ("revision", "frame", "layer", "length")
         if not isinstance(expected, dict):
             failures.append({"id": detail["id"], "item_id": item_id,
                              "reason": "STATE_MISMATCH", "fields": list(fields)})
@@ -508,6 +596,13 @@ def verify_applied_items(details, current_items):
                       if not valid(field, expected.get(field))
                       or not valid(field, current.get(field))
                       or current[field] != expected[field]]
+        mismatches.extend(inconsistent_item_end_fields(current))
+        if source is not None:
+            if not is_known_item_type(current.get("type"), (detail["kind"] + "item",)):
+                mismatches.append("type")
+            if not _matches_media_source(current, source):
+                mismatches.append("source_path")
+        mismatches.extend(text_item_mismatches(detail.get("kind"), detail.get("requested_text"), current))
         if mismatches:
             failures.append({"id": detail["id"], "item_id": item_id,
                              "reason": "STATE_MISMATCH", "fields": mismatches})
@@ -557,6 +652,35 @@ def replay_record(plan, current_items, record):
     }
 
 
+def _placement_mismatches(item, current):
+    return [field for field in ("frame", "length")
+            if item[f"{field}_source"] == "explicit" and
+            (type(current.get(field)) is not int or current[field] != item[field])]
+
+
+def inconsistent_item_end_fields(item):
+    """Find invalid end-frame evidence while accepting legacy replies that omit it."""
+    fields = [field for field in ("endFrame", "end_frame") if field in item]
+    if not fields:
+        return fields
+    try:
+        frame = integer(item.get("frame"), "actual frame")
+        length = integer(item.get("length"), "actual length", 1)
+        end = integer(frame + length, "actual end frame", 1)
+    except ValueError:
+        return fields
+    return [field for field in fields if type(item[field]) is not int or item[field] != end]
+
+
+def observed_next_frame(item, gap):
+    """Return the placement cursor using only the host's actual item timing."""
+    frame = integer(item.get("frame"), "actual frame")
+    length = integer(item.get("length"), "actual length", 1)
+    if inconsistent_item_end_fields(item):
+        raise ValueError("reported end frame disagrees with frame and length")
+    return integer(frame + length + gap, "next frame")
+
+
 def diff_plan(plan, current_items=None, bindings=None, character_names=None):
     if current_items is None:
         current_items = []
@@ -566,10 +690,56 @@ def diff_plan(plan, current_items=None, bindings=None, character_names=None):
     mapped = bindings_map(bindings)
     current_by_id = {item.get("item_id"): item for item in current_items
                      if isinstance(item, dict) and isinstance(item.get("item_id"), str)}
+    desired = flatten_items(plan)
+    # An earlier operation must not claim a later operation's saved item
+    # while trying to recover a missing binding by content.
+    reserved = {mapped[item["id"]]["item_id"] for item in desired if item["id"] in mapped}
+    fingerprints = [(current, current_fingerprint(current)) for current in current_items
+                    if isinstance(current, dict) and isinstance(current.get("item_id"), str)
+                    and current["item_id"] not in reserved]
+    by_frame = {}
+    by_length = {}
+    unidentified_media = {}
+    for current, fingerprint in fingerprints:
+        kind, layer = fingerprint[:2]
+        if (kind in {"video", "audio", "image"} and type(layer) is int
+                and not is_absolute_media_path(fingerprint[2])):
+            unidentified_media.setdefault((kind, layer), []).append(current)
+        frame = current.get("frame")
+        if type(frame) is int:
+            by_frame.setdefault(frame, []).append((current, fingerprint))
+        length = current.get("length")
+        if type(length) is int:
+            by_length.setdefault(length, []).append((current, fingerprint))
+    # Protect exact-placement candidates from earlier content-only reuse.
+    # Keep all candidates for an ambiguous slot so it remains a conflict.
+    constrained = {}
+    for item in desired:
+        bound = mapped.get(item["id"], {})
+        if item["frame_source"] != "explicit" or bound.get("item_id") in current_by_id:
+            continue
+        wanted = desired_fingerprint(item)
+        candidates = [current for current, fingerprint in by_frame.get(item["frame"], ())
+                      if fingerprint == wanted and not _placement_mismatches(item, current)]
+        if candidates:
+            constrained[item["id"]] = candidates
+    positioned_ids = {current["item_id"] for candidates in constrained.values() for current in candidates}
+    # A specified length is a constraint even when placement is sequential.
+    # Exclude the candidates already protected by an explicit frame.
+    for item in desired:
+        bound = mapped.get(item["id"], {})
+        if (item["frame_source"] == "explicit" or item["length_source"] != "explicit"
+                or bound.get("item_id") in current_by_id):
+            continue
+        wanted = desired_fingerprint(item)
+        candidates = [current for current, fingerprint in by_length.get(item["length"], ())
+                      if fingerprint == wanted and current["item_id"] not in positioned_ids]
+        if candidates:
+            constrained[item["id"]] = candidates
+    constrained_ids = {current["item_id"] for candidates in constrained.values() for current in candidates}
     claimed = set()
     ops = []
     warnings = []
-    desired = flatten_items(plan)
     for item in desired:
         if item["kind"] in {"video", "audio", "image"}:
             if not Path(item["source"]).is_file():
@@ -586,23 +756,53 @@ def diff_plan(plan, current_items=None, bindings=None, character_names=None):
             ops.append({**item, "op": "keep", "item_id": bound["item_id"],
                         "revision": current.get("revision"), "reason": "binding"})
             continue
-        match = None
         wanted = desired_fingerprint(item)
-        for current in current_items:
-            if not isinstance(current, dict) or current.get("item_id") in claimed:
+        if item["kind"] == "voice":
+            # Older hosts may only expose the text of an existing voice.
+            # A matching line with an unknown speaker could already satisfy
+            # this operation. Do not silently add another copy.
+            uncertain = []
+            for current, fingerprint in fingerprints:
+                if (current["item_id"] in claimed or fingerprint[0] != "voice"
+                        or fingerprint[1] != item["layer"] or fingerprint[3] != item["text"]):
+                    continue
+                character = fingerprint[2]
+                if isinstance(character, str) and character.strip():
+                    continue
+                frame = current.get("frame")
+                if (item["frame_source"] == "explicit" and type(frame) is int
+                        and frame >= 0 and frame != item["frame"]):
+                    continue
+                uncertain.append(current["item_id"])
+            if uncertain:
+                warnings.append({"code": "CONTENT_STATE_CONFLICT", "severity": "error",
+                                 "reason": "VOICE_CHARACTER_UNAVAILABLE", "id": item["id"],
+                                 "candidate_count": len(uncertain),
+                                 "candidate_item_ids": uncertain[:20],
+                                 "message": "同じレイヤーとセリフの既存音声でキャラ名を確認できません"})
                 continue
-            if current_fingerprint(current) == wanted:
-                if match is not None:
-                    match = None
-                    break
-                match = current
-        if match is not None:
+        fixed_candidates = constrained.get(item["id"])
+        matches = fixed_candidates if fixed_candidates is not None else [
+            current for current, fingerprint in fingerprints
+            if current["item_id"] not in claimed and current["item_id"] not in constrained_ids
+            and fingerprint == wanted]
+        if fixed_candidates is not None or len(matches) > 1:
+            # Explicit coordinates or length can distinguish repeated clips.
+            # Estimated or sequential frames cannot identify a clip.
+            compatible = [current for current in matches
+                          if current["item_id"] not in claimed and not _placement_mismatches(item, current)]
+            if len(compatible) == 1:
+                matches = compatible
+            else:
+                warnings.append({"code": "CONTENT_STATE_CONFLICT", "severity": "error",
+                                 "id": item["id"], "candidate_count": len(matches),
+                                 "candidate_item_ids": [current["item_id"] for current in matches[:20]],
+                                 "message": "同じ内容の既存アイテムを計画内の項目に一意に対応付けられません"})
+                continue
+        if matches:
+            match = matches[0]
             claimed.add(match["item_id"])
-            mismatches = []
-            if item["frame_source"] == "explicit" and match.get("frame") != item["frame"]:
-                mismatches.append("frame")
-            if item["length_source"] == "explicit" and match.get("length") != item["length"]:
-                mismatches.append("length")
+            mismatches = _placement_mismatches(item, match)
             if mismatches:
                 warnings.append({"code": "CONTENT_STATE_CONFLICT", "severity": "error",
                                  "id": item["id"], "item_id": match["item_id"], "fields": mismatches,
@@ -610,7 +810,43 @@ def diff_plan(plan, current_items=None, bindings=None, character_names=None):
             ops.append({**item, "op": "keep", "item_id": match["item_id"],
                         "revision": match.get("revision"), "reason": "content"})
             continue
+        # An item at a compatible placement may already be the requested
+        # clip when the host reports only a label or omits the source path.
+        uncertain = [
+            current["item_id"]
+            for current in unidentified_media.get((item["kind"], item["layer"]), ())
+            if not any(type(current.get(field)) is int
+                       and current[field] >= (1 if field == "length" else 0)
+                       for field in _placement_mismatches(item, current))
+        ]
+        if uncertain:
+            warnings.append({"code": "CONTENT_STATE_CONFLICT", "severity": "error",
+                             "reason": "MEDIA_SOURCE_UNAVAILABLE", "id": item["id"],
+                             "candidate_count": len(uncertain),
+                             "candidate_item_ids": uncertain[:20],
+                             "message": "配置が一致する既存アイテムの素材パスを確認できません"})
+            continue
         ops.append({**item, "op": "add", "payload": add_payload(item), "reason": "missing"})
+
+    # Every reused item advances the scene cursor. Its host timing must
+    # be known before any later sequential placement or scene boundary check.
+    for op in ops:
+        if op["op"] != "keep":
+            continue
+        current = current_by_id[op["item_id"]]
+        try:
+            observed_next_frame(current, plan["gap"])
+            integer(current.get("layer"), "actual layer")
+        except ValueError:
+            reason = "ITEM_TIMING_UNVERIFIED"
+            if op["kind"] == "voice":
+                reason = "VOICE_TIMING_UNVERIFIED"
+            elif "source" in op:
+                reason = "MEDIA_TIMING_UNVERIFIED"
+            warnings.append({"code": "CONTENT_STATE_CONFLICT", "severity": "error",
+                             "reason": reason, "id": op["id"],
+                             "item_id": op["item_id"],
+                             "message": "再利用するアイテムのレイヤー、開始位置、実尺を確認できません"})
 
     for current in current_items:
         if isinstance(current, dict) and current.get("item_id") not in claimed:

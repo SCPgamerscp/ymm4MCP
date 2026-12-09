@@ -2744,6 +2744,7 @@ async def _run_edit_plan(
         return {"success": False, "error_code": "TIMELINE_UNAVAILABLE",
                 "error": "編集対象のタイムラインを識別できなかったため停止しました", "rolled_back": False}
     current_snapshot_hash = editplan.snapshot_hash(items)
+    current_snapshot_hash = editplan.bind_snapshot_hash(current_snapshot_hash, snapshot.get("timeline_id"))
     if expected_snapshot is not None and expected_snapshot != current_snapshot_hash:
         return {"success": False, "error_code": "SNAPSHOT_HASH_MISMATCH",
                 "expected_snapshot_hash": expected_snapshot, "actual_snapshot_hash": current_snapshot_hash,
@@ -2775,18 +2776,24 @@ async def _run_edit_plan(
     for logical_id, source in media.items():
         try:
             info = await ymm4_get(f"/media/info?path={quote(source, safe='')}")
-        except httpx.HTTPError:
+        except (httpx.HTTPError, ValueError):
             info = None
         preview["warnings"] = [w for w in preview["warnings"]
                                if not (w.get("id") == logical_id and w.get("code") == "SOURCE_UNVERIFIED")]
-        if isinstance(info, dict) and info.get("success") is True and info.get("exists") is True:
+        exists = None
+        if (isinstance(info, dict) and info.get("success") is True and
+                "error" not in info and "error_code" not in info and
+                info.get("outcome_unknown", False) is False and type(info.get("exists")) is bool):
+            # Older responses can omit path. Reject inconsistent evidence when supplied.
+            reported_path = info.get("path", source)
+            if (is_absolute_media_path(reported_path) and
+                    editplan.media_path_identity(reported_path) == editplan.media_path_identity(source)):
+                exists = info["exists"]
+        if exists is True:
             continue
-        preview["warnings"].append({"code": "SOURCE_MISSING" if isinstance(info, dict) and
-                                    info.get("success") is True and info.get("exists") is False
-                                    else "SOURCE_CHECK_UNAVAILABLE",
-                                    "severity": "error" if isinstance(info, dict) and
-                                    info.get("success") is True and info.get("exists") is False
-                                    else "warning", "id": logical_id, "source": source,
+        preview["warnings"].append({"code": "SOURCE_MISSING" if exists is False else "SOURCE_CHECK_UNAVAILABLE",
+                                    "severity": "error" if exists is False else "warning",
+                                    "id": logical_id, "source": source,
                                     "message": "YMM4側で素材ファイルの存在を確認できません"})
     preview["passed"] = not any(w.get("severity") == "error" for w in preview["warnings"])
     if check_project:
@@ -2820,8 +2827,20 @@ async def _run_edit_plan(
     content_conflicts = [w for w in preview["warnings"] if w.get("code") == "CONTENT_STATE_CONFLICT"]
     if content_conflicts:
         return {"success": False, "error_code": "EDIT_STATE_CONFLICT",
-                "error": "同じ内容の既存アイテムの配置が計画と異なります",
+                "error": "同じ内容の既存アイテムを計画に一意に対応付けられません",
                 "conflicts": content_conflicts, "rolled_back": False}
+
+    if expected_snapshot is not None and any(op["op"] == "add" for op in preview["ops"]):
+        # Binding, media and project lookups may have taken long enough for
+        # the reviewed timeline to change since the first inventory read.
+        conflict = await quality_guard.verify_snapshot(ymm4_get, items, initial_inventory=snapshot)
+        if conflict is not None:
+            if conflict["error_code"] == "SNAPSHOT_CONFLICT":
+                conflict["error_code"] = "SNAPSHOT_HASH_MISMATCH"
+                conflict["expected_snapshot_hash"] = current_snapshot_hash
+                conflict["actual_snapshot_hash"] = editplan.bind_snapshot_hash(
+                    conflict["actual_snapshot_hash"], snapshot.get("timeline_id"))
+            return {**conflict, "rolled_back": False}
 
     current_by_id = {item.get("item_id"): item for item in items if isinstance(item, dict)}
     created_item_ids = set()
@@ -2867,15 +2886,18 @@ async def _run_edit_plan(
                     break
             op_index += 1
             if op["op"] == "keep":
-                current = current_by_id.get(op.get("item_id"), {})
-                try:
-                    end = integer(current.get("frame", op["frame"]), "frame") + integer(
-                        current.get("length", op["length"]), "length", 1)
-                    cursor[scene_id] = max(cursor.get(scene_id, 0), end + gap)
-                except ValueError:
-                    pass
+                current = current_by_id[op["item_id"]]
+                next_frame = editplan.observed_next_frame(current, gap)
+                cursor[scene_id] = max(cursor[scene_id], next_frame)
                 row = {"id": op["id"], "op": "keep", "item_id": op.get("item_id"),
-                       "revision": op.get("revision"), "scene_id": scene_id}
+                       "revision": op.get("revision"), "scene_id": scene_id,
+                       "frame": current["frame"], "layer": current["layer"], "length": current["length"]}
+                if "source" in op:
+                    row["requested_source_path"] = op["source"]
+                    row["kind"] = op["kind"]
+                if "text" in op:
+                    row["requested_text"] = op["text"]
+                    row["kind"] = op["kind"]
                 scene_bindings.append({"id": op["id"], "item_id": op.get("item_id"), "revision": op.get("revision")})
                 scene_details.append(row)
                 scene_kept += 1
@@ -2931,12 +2953,42 @@ async def _run_edit_plan(
             scene_details.append({"id": op["id"], "op": "add", "item_id": item_id,
                                   "revision": res.get("revision"), "kind": op["kind"],
                                   "scene_id": scene_id, "result": res})
-            scene_bindings.append({"id": op["id"], "item_id": item_id, "revision": res.get("revision")})
+            mismatches = [field for field in ("frame", "layer", "length")
+                          if field in payload and (field in res or "verified" in res) and
+                          (type(res.get(field)) is not int or res[field] != payload[field])]
+            mismatches.extend(editplan.inconsistent_item_end_fields(res))
             try:
-                length = integer(res.get("length"), "actual length", 1)
-                actual_frame = integer(res.get("frame"), "actual frame")
-                cursor[scene_id] = integer(actual_frame + length + gap, "next frame")
+                next_frame = editplan.observed_next_frame(res, gap)
             except ValueError:
+                next_frame = None
+                if op["length_source"] == "deferred" and not mismatches:
+                    mismatches.append("timing")
+            if res.get("verified", True) is not True:
+                mismatches.append("verified")
+            content_mismatches = editplan.text_item_mismatches(
+                op["kind"], op.get("text"), res) if "verified" in res else []
+            if content_mismatches:
+                mismatches.extend(content_mismatches)
+            if mismatches:
+                # A new item may exist, but this response cannot confirm that
+                # it fulfills the plan. Leave the current scene for inspection.
+                return {
+                    "success": False,
+                    "error_code": ("EDIT_ADD_CONTENT_UNVERIFIED" if content_mismatches
+                                   else "EDIT_ADD_PLACEMENT_UNVERIFIED"),
+                    "error": "追加結果を確認できません。後続の編集やバインディング保存をせず停止しました",
+                    "failed_id": op["id"], "failed_index": op_index, "failed_scene": scene_id,
+                    "added": added, "details": details + scene_details,
+                    "committed_scenes": committed, "rolled_back": False,
+                    "outcome_unknown": True, "atomic_scenes": atomic,
+                    "scenes": [*scene_reports, {"id": scene_id, "status": "partial",
+                                               "added": scene_added, "failed_id": op["id"]}],
+                    ("content" if content_mismatches else "placement"): {"fields": mismatches, "requested": {
+                        field: payload[field] for field in mismatches if field in payload},
+                        "observed": {field: res.get(field) for field in mismatches}},
+                }
+            scene_bindings.append({"id": op["id"], "item_id": item_id, "revision": res.get("revision")})
+            if next_frame is None:
                 if op["kind"] == "voice":
                     return await _partial_edit_result(
                         plan, error_code="VOICE_LENGTH_UNKNOWN",
@@ -2946,7 +2998,13 @@ async def _run_edit_plan(
                         scenes=scene_reports, scene_added_ids=scene_added_ids, atomic=atomic, timeline_id=timeline_id,
                         initial_items=current_by_id,
                         scene_details=scene_details, scene_bindings=scene_bindings)
-                cursor[scene_id] = payload.get("frame", 0) + op.get("length", 1) + gap
+                next_frame = payload.get("frame", 0) + op.get("length", 1) + gap
+            # Explicit overlays can end before an earlier operation in the same scene.
+            cursor[scene_id] = max(cursor[scene_id], next_frame)
+            if op["id"] in media:
+                scene_details[-1]["requested_source_path"] = media[op["id"]]
+            if "text" in op:
+                scene_details[-1]["requested_text"] = op["text"]
         bindings.extend(scene_bindings)
         if scene_id in explicit_ends:
             for index, detail in enumerate(scene_details):
@@ -2984,7 +3042,7 @@ async def _run_edit_plan(
     verification_failures = editplan.verify_applied_items(details, verified_snapshot["items"])
     if verification_failures:
         return {"success": False, "error_code": "EDIT_VERIFY_FAILED",
-                "error": "追加結果と現在のタイムラインが一致しません。itemsを確認してください",
+                "error": "追加・再利用したアイテムを現在のタイムラインで確認できません。itemsを確認してください",
                 "added": added, "details": details, "verification_failures": verification_failures,
                 "outcome_unknown": True, "rolled_back": False, "atomic_scenes": atomic,
                 "committed_scenes": committed, "scenes": scene_reports}
