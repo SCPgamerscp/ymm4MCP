@@ -17,6 +17,90 @@ static void Invalid(Action action)
     throw new Exception("Expected ArgumentException");
 }
 
+const string requestedFacePath = "C:/faces/angry.png";
+string activeFacePath = "C:/faces/happy.png";
+int faceWrites = 0;
+foreach (object? observed in new object?[] { activeFacePath, null, 0 })
+{
+    bool rejected = false;
+    try
+    {
+        FacePathMutation.SetAndVerify(requestedFacePath, () => faceWrites++, () => observed);
+    }
+    catch (InvalidOperationException) { rejected = true; }
+    Equal(true, rejected);
+}
+Equal(3, faceWrites);
+Equal(requestedFacePath, FacePathMutation.SetAndVerify(requestedFacePath,
+    () => activeFacePath = requestedFacePath, () => activeFacePath));
+Equal(requestedFacePath, activeFacePath);
+activeFacePath = "C:/faces/happy.png";
+bool readbackFailed = false;
+try
+{
+    FacePathMutation.SetAndVerify(requestedFacePath,
+        () => activeFacePath = requestedFacePath,
+        () => throw new InvalidOperationException("FaceParameter getter failed"));
+}
+catch (InvalidOperationException) { readbackFailed = true; }
+Equal(true, readbackFailed);
+Equal(requestedFacePath, activeFacePath);
+
+activeFacePath = "C:/faces/happy.png";
+bool setterFailed = false;
+int readsAfterFailedSet = 0;
+try
+{
+    FacePathMutation.SetAndVerify(requestedFacePath,
+        () =>
+        {
+            activeFacePath = requestedFacePath;
+            throw new InvalidOperationException("FacePath notification failed after assignment");
+        },
+        () => { readsAfterFailedSet++; return activeFacePath; });
+}
+catch (InvalidOperationException) { setterFailed = true; }
+Equal(true, setterFailed);
+Equal(requestedFacePath, activeFacePath);
+Equal(0, readsAfterFailedSet);
+
+const string itemState = "face fields";
+var nestedFace = new NestedRevisionFaceItem();
+Equal(itemState, FacePathMutation.AddToRevisionState(nestedFace, itemState, out var emptyFacePath));
+Equal<string?>(null, emptyFacePath);
+nestedFace.FaceParameter.FacePath = "C:/faces/happy.png";
+var immediatelyVerifiedPath = FacePathMutation.SetAndVerify(requestedFacePath,
+    () => nestedFace.FaceParameter.FacePath = requestedFacePath, () => nestedFace.FaceParameter.FacePath);
+Equal(requestedFacePath, immediatelyVerifiedPath);
+Equal(itemState + "\u001f" + requestedFacePath,
+    FacePathMutation.AddToRevisionState(nestedFace, itemState, out var retainedFacePath));
+Equal(immediatelyVerifiedPath, retainedFacePath);
+
+// Simulate a history callback replacing the nested parameter after the write.
+const string restoredFacePath = "C:/faces/happy.png";
+nestedFace.FaceParameter = new RevisionFaceParameters { FacePath = restoredFacePath };
+Equal(itemState + "\u001f" + restoredFacePath,
+    FacePathMutation.AddToRevisionState(nestedFace, itemState, out var finalFacePath));
+Equal(restoredFacePath, finalFacePath);
+
+var directFace = new DirectRevisionFaceItem();
+directFace.FaceParameter.FacePath = "C:/faces/ignored.png";
+directFace.FacePath = "C:/faces/happy.png";
+Equal(itemState + "\u001fC:/faces/happy.png", FacePathMutation.AddToRevisionState(directFace, itemState, out _));
+directFace.FacePath = requestedFacePath;
+Equal(itemState + "\u001f" + requestedFacePath,
+    FacePathMutation.AddToRevisionState(directFace, itemState, out var directFacePath));
+Equal(requestedFacePath, directFacePath);
+var intermittentFace = new UnreadableRevisionFaceItem();
+Equal<string?>(null, FacePathMutation.AddToRevisionState(intermittentFace, itemState, out _));
+intermittentFace.StoredPath = requestedFacePath;
+Equal<string?>(null, FacePathMutation.AddToRevisionState(intermittentFace, itemState, out var unreadableFacePath));
+Equal<string?>(null, unreadableFacePath);
+intermittentFace.Readable = true;
+Equal(itemState + "\u001f" + requestedFacePath, FacePathMutation.AddToRevisionState(intermittentFace, itemState, out _));
+Equal<string?>(null, FacePathMutation.AddToRevisionState(new MissingRevisionFaceItem(), itemState, out _));
+Equal(itemState, FacePathMutation.AddToRevisionState(new Item(10), itemState, out _));
+
 Equal(7, TimelineInputValidation.GetInt(Body("{}"), "frame", 7));
 Equal(-1, TimelineInputValidation.GetInt(Body("{\"frame\":-1}"), "frame", 7));
 Equal(int.MaxValue, TimelineInputValidation.GetInt(Body("{\"frame\":2147483647}"), "frame", 7));
@@ -249,3 +333,29 @@ sealed class Item(int frame)
 {
     public int Frame { get; set; } = frame;
 }
+
+sealed class RevisionFaceParameters
+{
+    public string? FacePath { get; set; }
+}
+
+sealed class NestedRevisionFaceItem
+{
+    public RevisionFaceParameters FaceParameter { get; set; } = new();
+}
+
+sealed class DirectRevisionFaceItem
+{
+    public string? FacePath { get; set; }
+    public RevisionFaceParameters FaceParameter { get; } = new();
+}
+
+sealed class UnreadableRevisionFaceItem
+{
+    public string StoredPath { get; set; } = "C:/faces/happy.png";
+    public bool Readable { get; set; }
+    public string FacePath => Readable ? StoredPath :
+        throw new InvalidOperationException("Injected FacePath getter failure");
+}
+
+sealed class MissingRevisionFaceItem { }
