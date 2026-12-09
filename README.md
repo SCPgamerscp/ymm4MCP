@@ -128,6 +128,7 @@ PRではWindowsのGitHub Actionsが公式YMM4 LiteのDLLを参照して `.ymme` 
 | `POST /api/project/save` | プロジェクト保存 |
 | `POST /api/project/open` | `.ymmp` をパス指定で開く |
 | `POST /api/project/save-as` | 別名保存（`overwrite`で上書き）。既存ファイルは先にバックアップ |
+| `POST /api/project/save-template-as` | `expected_template_path` が保存済みのまま開かれていることを確認して別名保存。上書き不可 |
 | `POST /api/project/export` | 完成動画書き出しを**ジョブとして投入**。すぐ `job_id` を返す |
 | `GET  /api/jobs` | 最近のジョブ一覧 |
 | `GET  /api/jobs/{id}` | 進捗・phase・検証結果 |
@@ -249,13 +250,17 @@ action="control", sub_action="save_as", path="C:/proj/b.ymmp", overwrite=True
 
 `open` は未保存変更がある場合 `UNSAVED_CHANGES`、保存状態を取得できない場合 `PROJECT_SAVE_STATE_UNKNOWN` を返して停止します。現在の内容を確認して保存した後に再実行するか、破棄を意図する場合は `force=True` を指定してください。YMM4本体の確認ダイアログが表示される場合は、その操作も必要です。
 
-テンプレートから新しい制作を始める場合は `ymm4_interact(action="create_from_template", template_path="C:/projects/template.ymmp", path="C:/projects/new.ymmp")` を使います。元の `.ymmp` の存在、保存先が未使用であること、現在開いているプロジェクトに未保存変更がないことを確認してから、テンプレートを開き、別名保存し、開いているパスと保存状態を再確認します。`dry_run=true` は事前確認のみです。保存に失敗するとテンプレートが開いた状態で残るため、`opened_template_path` とエラーを確認してください。保存先の上書きや未保存変更の強制破棄は行いません。YMM4 の起動は事前に必要です。
+テンプレートから新しい制作を始める場合は `ymm4_interact(action="create_from_template", template_path="C:/projects/template.ymmp", path="C:/projects/new.ymmp")` を使います。元の `.ymmp` の存在、保存先が未使用であること、現在開いているプロジェクトに未保存変更がないことを確認してから、テンプレートを開き、別名保存し、開いているパスと保存状態、保存先に空でないファイルが作成されたことをYMM4側で再確認します。ファイルの確認後、保存先のプロジェクトが引き続き開かれ、保存済みであることも確認します。更新後のプラグインでは、保存完了直後に取得したファイルのサイズと更新時刻も照合します。開く操作や保存の結果が不明な場合は、編集を続行せず結果不明を返します。適用には `guarded_template_open` と `guarded_template_save` に対応したYMM4プラグインが必要です。テンプレートを開く直前に、事前確認時のプロジェクトパスと保存状態を再確認し、切り替えや未保存変更があれば `TEMPLATE_CURRENT_PROJECT_CHANGED` で停止します。保存直前にプロジェクトが切り替わっていたり、テンプレートに未保存変更があったりする場合は `TEMPLATE_SOURCE_CHANGED` で停止します。`dry_run=true` は事前確認のみです。保存エラーの後はYMM4で開いているプロジェクトとエラーを確認してください。保存先の上書きや未保存変更の強制破棄は行いません。YMM4 の起動は事前に必要です。
 
 `save` と `save_as` で既存の `.ymmp` を上書きする前に、以前の内容をローカルの `YMM4MCP/project-backups` にコピーします。応答の `backup_path` から退避先を確認できます。コピーに失敗した場合は `BACKUP_FAILED` で保存せず停止します。新規保存または現在のプロジェクトパスを取得できない場合はバックアップ先が `null` です。退避ファイルの整理は利用者が行ってください。
 
 `get_info/audio_qa` は YMM4 側の絶対パス `path` にある PCM 8/16/24/32-bit または IEEE float 32-bit WAV（モノラル/ステレオ、WAVE_FORMAT_EXTENSIBLE の PCM/float も対応）を検査します。`min_silence_seconds`（既定2秒）以上の無音、設定より短くてもファイル全体が無音の場合の `AUDIO_SILENT`、クリッピング、左右チャンネルの大きな RMS 差を `issues` に返します。フルスケール付近のサンプルがいずれかのチャンネルで5 ms以上連続した場合は、最長の発生区間を秒で返します。短いピークでも、浮動小数点 WAV で絶対値が 1 を超えるサンプルがあれば、最初に超えたフレームの開始・終了秒を返します。いずれかのチャンネルでフルスケール付近のサンプルが0.1%を超えた場合も、該当チャンネルをクリッピングとして報告します。拡張PCMの正側の最大値は有効ビット数に基づいて判定します。大きな直流成分と左右のほぼ逆位相は warning として報告します。 `channelLevels` ではチャンネル番号（1始まり）ごとに、フルスケールを 1 としたピーク値 `peak` と実効値 `rms` を返します。`passed` は error が無いときだけ true です。対応外の形式は `AUDIO_FORMAT_UNSUPPORTED` を返します。映像に埋め込まれた音声や MP3 はこの検査の対象外です。
 
 テンプレートを開いた直後にパスと保存状態を確認できなければ、別名保存は実行せず `TEMPLATE_OPEN_NOT_VERIFIED` を返します。
+
+テンプレートのファイルサイズと更新時刻も事前確認し、YMM4が開く直前と別名保存する直前に照合します。事前確認で空ファイルや不正なメタデータを検出した場合は `TEMPLATE_SOURCE_FILE_UNVERIFIED`、照合時に変化や消失を検出した場合は `TEMPLATE_SOURCE_FILE_CHANGED` を返します。適用には `guarded_template_file_state` と `guarded_template_save_file_state` に対応したプラグインが必要です。
+
+テンプレートから取得できた解像度とFPSは、YMM4が別名保存を開始する直前と、保存後のプロジェクトで照合します。保存直前の変更や欠落は `TEMPLATE_SOURCE_SETTINGS_CHANGED` で停止します。取得済みの設定を保存直前に照合できない旧プラグインでは `TEMPLATE_SOURCE_SETTINGS_GUARD_UNAVAILABLE` を返します。保存後に違いが見つかった場合は `TEMPLATE_VERIFY_FAILED` を返します。成功応答の `verified_video_settings` には実際に照合できた項目が入ります。
 
 #### 宣言的EditPlan（dry-run / 差分適用 / シーン単位transaction）
 

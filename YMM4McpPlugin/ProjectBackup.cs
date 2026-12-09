@@ -4,6 +4,24 @@ namespace YMM4McpPlugin;
 
 internal static class ProjectBackup
 {
+    internal static bool CanUseSaveDestination(string path, bool overwrite) =>
+        !Directory.Exists(path) && (overwrite || !File.Exists(path));
+
+    internal static bool IsNewSaveDestinationAvailable(string path)
+    {
+        if (!Directory.Exists(Path.GetDirectoryName(path)))
+            return false;
+        try
+        {
+            // File.Exists also returns false for directories and inaccessible paths.
+            File.GetAttributes(path);
+            return false;
+        }
+        catch (FileNotFoundException) { return true; }
+        catch (IOException) { return false; }
+        catch (UnauthorizedAccessException) { return false; }
+    }
+
     internal static string? BeforeOverwrite(string sourcePath, string backupDirectory)
     {
         if (!File.Exists(sourcePath)) return null;
