@@ -34,8 +34,9 @@ from ymm4_connection import connection_settings, advanced_enabled
 from editing import MAX_FRAME, integer, plan_script, validate_timeline, evaluate_qa_gate, combine_qa_reports, finite_number
 from item_verification import validate_expected_items, verify_items
 from ripple_planning import plan_ripple_delete
-from ripple_verification import verify_ripple_result
-from ripple_evidence import RippleEvidenceStore, project_identity
+from ripple_verification import snapshot_timeline_id, verify_ripple_result
+from ripple_evidence import (RippleEvidenceStore, check_captured_video_settings,
+                             project_identity, snapshot_project_error)
 from jobs import job_id_ok, is_absolute_media_path, validate_export_request, validate_project_path
 import editplan
 import ducking
@@ -1007,6 +1008,13 @@ async def _tachie_reaction(args: dict, *, shake: bool) -> dict:
     return {**result, "dry_run": False, "applied": applied, "backup_path": backup, "verified": True}
 
 
+async def _read_ripple_host_state(path: str) -> dict | None:
+    try:
+        return await ymm4_get(path)
+    except (httpx.HTTPError, ValueError, RecursionError):
+        return None
+
+
 async def dispatch(args: dict) -> Any:
     action = args.get("action")
     sub_action = args.get("sub_action")
@@ -1038,19 +1046,28 @@ async def dispatch(args: dict) -> Any:
             # A captured plan must be tied to a named project. Read the
             # identity on both sides of the inventory fetch to detect a
             # project switch while planning (best effort, not an atomic read).
-            project_before = await ymm4_get("/project") if capture else None
+            project_before = await _read_ripple_host_state("/project") if capture else None
             if capture:
                 try:
                     before_identity = project_identity(project_before)
                 except ValueError:
                     return {"success": False, "dry_run": True, "executable": False,
                             "error_code": "RIPPLE_PROJECT_UNAVAILABLE"}
-            snapshot = await ymm4_get("/items")
+            snapshot = await _read_ripple_host_state("/items")
+            # Capturing evidence already requires an explicit count in the store.
             plan = plan_ripple_delete(snapshot, start_frame=start, end_frame=end,
-                                      layers=layers, expected_revisions=revisions)
-            if not capture or not plan["success"]:
+                                      layers=layers, expected_revisions=revisions,
+                                      require_count=not capture)
+            if not plan["success"]:
                 return plan
-            project_after = await ymm4_get("/project")
+            if not capture:
+                try:
+                    snapshot_timeline_id(snapshot)
+                except ValueError:
+                    return {"success": False, "dry_run": True, "executable": False,
+                            "error_code": "RIPPLE_TIMELINE_UNAVAILABLE"}
+                return plan
+            project_after = await _read_ripple_host_state("/project")
             try:
                 after_identity = project_identity(project_after)
             except ValueError:
@@ -1059,6 +1076,10 @@ async def dispatch(args: dict) -> Any:
             if before_identity != after_identity:
                 return {**plan, "success": False, "executable": False,
                         "error_code": "RIPPLE_PROJECT_CHANGED"}
+            project_error = snapshot_project_error(project_before, snapshot, project_after)
+            if project_error is not None:
+                return {**plan, "success": False, "executable": False,
+                        "error_code": project_error}
             try:
                 evidence = _ripple_evidence.capture(
                     snapshot, project_info=project_after, start_frame=start,
@@ -1080,14 +1101,33 @@ async def dispatch(args: dict) -> Any:
                 if record is None:
                     return {"success": False, "passed": False,
                             "error_code": "RIPPLE_EVIDENCE_UNAVAILABLE"}
-                project_before = await ymm4_get("/project")
+                project_before = await _read_ripple_host_state("/project")
                 try:
                     before_identity = project_identity(project_before)
                 except ValueError:
                     return {"success": False, "passed": False,
                             "error_code": "RIPPLE_PROJECT_UNAVAILABLE"}
-                after = await ymm4_get("/items")
-                project_after = await ymm4_get("/project")
+                if before_identity != record.project_path:
+                    return {"success": False, "passed": False,
+                            "error_code": "RIPPLE_PROJECT_CHANGED"}
+                try:
+                    active_timeline = snapshot_timeline_id(project_before)
+                except ValueError:
+                    return {"success": False, "passed": False,
+                            "error_code": "RIPPLE_TIMELINE_UNAVAILABLE"}
+                if active_timeline != record.timeline_id:
+                    return {"success": False, "passed": False,
+                            "error_code": ("RIPPLE_TIMELINE_UNAVAILABLE"
+                                           if None in (active_timeline, record.timeline_id)
+                                           else "RIPPLE_TIMELINE_CHANGED")}
+                settings_error = check_captured_video_settings(project_before, record.video_settings)
+                if settings_error is not None:
+                    return settings_error
+                after = await _read_ripple_host_state("/items")
+                if after is None:
+                    return {"success": False, "passed": False,
+                            "error_code": "RIPPLE_AFTER_SNAPSHOT_INVALID"}
+                project_after = await _read_ripple_host_state("/project")
                 try:
                     after_identity = project_identity(project_after)
                 except ValueError:
@@ -1096,6 +1136,10 @@ async def dispatch(args: dict) -> Any:
                 if before_identity != after_identity:
                     return {"success": False, "passed": False,
                             "error_code": "RIPPLE_PROJECT_CHANGED"}
+                project_error = snapshot_project_error(project_before, after, project_after)
+                if project_error is not None:
+                    return {"success": False, "passed": False,
+                            "error_code": project_error}
                 return _ripple_evidence.verify(record, after, project_info=project_after)
             # Legacy caller-provided inventory remains available but cannot
             # establish the provenance of the before state.
@@ -1106,7 +1150,7 @@ async def dispatch(args: dict) -> Any:
             before = args.get("before_snapshot")
             if not isinstance(before, dict):
                 raise ValueError("verify_ripple_delete requires before_snapshot or plan_id")
-            after = await ymm4_get("/items")
+            after = await _read_ripple_host_state("/items")
             return verify_ripple_result(before, after, start_frame=start, end_frame=end,
                                         layers=args.get("layers"),
                                         expected_revisions=args.get("expected_revisions"))
