@@ -315,6 +315,8 @@ jobs:
               $manualStore.mcpServers.ymm4.disabled -ne $true) {
             throw 'Manual setup damaged existing ymm4 settings during port update'
           }
+          & powershell.exe -NoProfile -ExecutionPolicy Bypass -File ci/test-setup-profile-connection.ps1 -InstalledDir $installedDir -ClassicConfig $configPath -StoreConfig $storeConfigPath
+          if ($LASTEXITCODE -ne 0) { throw 'Claude setup profile connection regression failed' }
           Remove-Item -LiteralPath $extractedRoot -Recurse -Force
           if (-not (Test-Path -LiteralPath $installedPython) -or
               -not (Test-Path -LiteralPath $installedScript)) {

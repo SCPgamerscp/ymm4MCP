@@ -84,9 +84,35 @@ $entry = @{ command = $venvPython; args = @((Join-Path $serverDir 'server.py')) 
 if ($null -ne $Port) {
     $entry.env = @{ YMM4_API_BASE = "http://127.0.0.1:$Port/api" }
 }
-# Validate connectivity before changing Claude Desktop settings. A failed
-# -CheckConnection must not leave a broken mcpServers.ymm4 entry behind.
-if ($CheckConnection) {
+# With Claude setup, use the settings that the profile will actually launch.
+function Test-Ymm4ConnectionForProfile($profileEnv) {
+    $connectionKeys = @('YMM4_API_BASE', 'YMM4_API_TOKEN', 'YMM4_CONNECTION_FILE', 'LOCALAPPDATA')
+    $original = @{}
+    foreach ($key in $connectionKeys) {
+        $original[$key] = [Environment]::GetEnvironmentVariable($key, 'Process')
+    }
+    try {
+        foreach ($key in $connectionKeys) {
+            $property = $profileEnv.PSObject.Properties[$key]
+            if ($null -ne $property) {
+                if ($property.Value -isnot [string] -or [string]::IsNullOrEmpty($property.Value)) {
+                    throw "Claude Desktop の接続設定が不正です: $key"
+                }
+                [Environment]::SetEnvironmentVariable($key, $property.Value, 'Process')
+            } elseif ($key -ne 'LOCALAPPDATA') {
+                [Environment]::SetEnvironmentVariable($key, $null, 'Process')
+            }
+        }
+        & $venvPython (Join-Path $serverDir 'check_connection.py')
+        if ($LASTEXITCODE -ne 0) { throw 'Claude Desktop プロファイルのYMM4接続確認に失敗しました。' }
+    } finally {
+        foreach ($key in $connectionKeys) {
+            [Environment]::SetEnvironmentVariable($key, $original[$key], 'Process')
+        }
+    }
+}
+
+if ($CheckConnection -and -not $ConfigureClaudeDesktop) {
     $oldBase = $env:YMM4_API_BASE
     try {
         if ($null -ne $Port) { $env:YMM4_API_BASE = $entry.env.YMM4_API_BASE }
@@ -94,6 +120,26 @@ if ($CheckConnection) {
         if ($LASTEXITCODE -ne 0) { throw 'YMM4プラグインへの接続確認に失敗しました。' }
     } finally {
         $env:YMM4_API_BASE = $oldBase
+    }
+}
+
+function Get-ClaudeConfigHash([IO.Stream]$stream) {
+    $sha256 = [Security.Cryptography.SHA256]::Create()
+    try {
+        return [Convert]::ToBase64String($sha256.ComputeHash($stream))
+    } finally {
+        $sha256.Dispose()
+    }
+}
+
+function Get-ClaudeConfigFileHash([string]$path) {
+    if (Test-Path -LiteralPath $path) {
+        $stream = [IO.File]::OpenRead($path)
+        try {
+            return (Get-ClaudeConfigHash $stream)
+        } finally {
+            $stream.Dispose()
+        }
     }
 }
 
@@ -117,11 +163,26 @@ if ($ConfigureClaudeDesktop) {
     # Store install must not silently leave the classic install half-updated.
     $updates = New-Object System.Collections.ArrayList
     $committed = New-Object System.Collections.ArrayList
+    $originalHashes = @{}
     try {
         foreach ($configPath in $configPaths) {
             $exists = Test-Path -LiteralPath $configPath
+            $originalHashes[$configPath] = $null
             if ($exists) {
-                $config = Get-Content -LiteralPath $configPath -Raw -Encoding UTF8 | ConvertFrom-Json
+                # Hash the same bytes used to parse the configuration.
+                $source = [IO.MemoryStream]::new([IO.File]::ReadAllBytes($configPath))
+                try {
+                    $originalHashes[$configPath] = Get-ClaudeConfigHash $source
+                    $source.Position = 0
+                    $reader = [IO.StreamReader]::new($source)
+                    try {
+                        $config = $reader.ReadToEnd() | ConvertFrom-Json
+                    } finally {
+                        $reader.Dispose()
+                    }
+                } finally {
+                    $source.Dispose()
+                }
                 if ($null -eq $config -or $config -isnot [pscustomobject] -or
                     ($null -ne $config.mcpServers -and $config.mcpServers -isnot [pscustomobject])) {
                     throw "Claude Desktop の設定は JSON オブジェクトである必要があります: $configPath"
@@ -167,6 +228,9 @@ if ($ConfigureClaudeDesktop) {
             if (@($desiredEnv.PSObject.Properties).Count -gt 0) {
                 $desiredEntry | Add-Member -NotePropertyName env -NotePropertyValue $desiredEnv
             }
+            if ($CheckConnection) {
+                Test-Ymm4ConnectionForProfile $desiredEnv
+            }
             $sameEntry = $null -ne $current -and
                          $current.command -ceq $entry.command -and
                          ($current.args -is [array]) -and
@@ -194,6 +258,15 @@ if ($ConfigureClaudeDesktop) {
             [void]$updates.Add($update)
             $json = $config | ConvertTo-Json -Depth 100
             [IO.File]::WriteAllText($tempPath, $json, [System.Text.UTF8Encoding]::new($false))
+            $update | Add-Member -NotePropertyName UpdatedHash -NotePropertyValue (Get-ClaudeConfigFileHash $tempPath)
+        }
+
+        # Connection probes can take time. Recheck even the profiles that
+        # appeared up to date before claiming the verified configuration.
+        foreach ($configPath in $configPaths) {
+            if ((Get-ClaudeConfigFileHash $configPath) -cne $originalHashes[$configPath]) {
+                throw "確認中に Claude Desktop の設定が変更されました: $configPath"
+            }
         }
 
         try {
@@ -205,6 +278,12 @@ if ($ConfigureClaudeDesktop) {
                     [IO.File]::Move($update.Temp, $update.Path)
                 }
                 [void]$committed.Add($update)
+                # Replace saved the actual displaced file. Use it to detect
+                # an edit that landed between the earlier check and Replace.
+                if ($update.Existed -and
+                    (Get-ClaudeConfigFileHash $update.Backup) -cne $originalHashes[$update.Path]) {
+                    throw "更新直前に Claude Desktop の設定が変更されました: $($update.Path)"
+                }
 
                 # CI-only fault injection verifies rollback across both configs.
                 if ($env:CI -eq 'true' -and
@@ -219,6 +298,9 @@ if ($ConfigureClaudeDesktop) {
             for ($i = $committed.Count - 1; $i -ge 0; $i--) {
                 $update = $committed[$i]
                 try {
+                    if ((Get-ClaudeConfigFileHash $update.Path) -cne $update.UpdatedHash) {
+                        throw '更新後に別の変更があったため、現在の設定を保持しました。'
+                    }
                     if ($update.Existed) {
                         $restoreTemp = "$($update.Path).restore.$([guid]::NewGuid().ToString('N'))"
                         try {
