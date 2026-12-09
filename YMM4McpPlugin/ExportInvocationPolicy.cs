@@ -68,6 +68,10 @@ namespace YMM4McpPlugin
             return true;
         }
 
+        internal static bool AcceptsObservableProjectOpen(MethodInfo method) =>
+            ReturnsCompletionTask(method) &&
+            method.GetParameters() is [{ ParameterType: var parameter }] && parameter == typeof(string);
+
         internal static bool AcceptsPath(MethodInfo method, string requestedFormat)
         {
             if (!MatchesFormat(method.Name, requestedFormat)) return false;
