@@ -6,6 +6,43 @@ import server
 
 
 class AssetDispatchTests(unittest.IsolatedAsyncioTestCase):
+    async def test_unused_only_refuses_partial_or_uncertain_inventory(self):
+        for items, code in (
+                ({"count": 1, "items": []}, "ITEMS_INVENTORY_INCOMPLETE"),
+                ({"count": 0, "items": [], "outcome_unknown": True}, "ITEMS_UNAVAILABLE"),
+                ({"count": 1, "items": [None]}, "ITEMS_UNAVAILABLE"),
+                ({"count": 1, "items": [{"type": "AudioItem", "source_path": "relative.wav"}]},
+                 "ASSET_USAGE_UNVERIFIED")):
+            with self.subTest(items=items), patch.object(server, "ymm4_get", AsyncMock(side_effect=[
+                    {"success": True, "assets": [{"path": "C:/Media/clip.wav"}]}, items])):
+                result = await server.dispatch({"action": "get_info", "sub_action": "assets",
+                                                "directory": "C:/Media", "include_usage": True,
+                                                "unused_only": True})
+            self.assertEqual(result["error_code"], code)
+            self.assertNotIn("assets", result)
+
+    async def test_unused_assets_are_not_certified_for_duplicate_item_ids(self):
+        scan = {"success": True, "assets": [{"path": "C:/Media/spare.mp4"}]}
+        inventory = {"count": 2, "items": [
+            {"item_id": "duplicate", "type": "VideoItem", "source_path": "C:/Media/used.mp4"},
+            {"item_id": "duplicate", "type": "ImageItem", "source_path": "C:/Media/image.png"},
+        ]}
+        with patch.object(server, "ymm4_get", AsyncMock(side_effect=[scan, inventory])):
+            result = await server.dispatch({"action": "get_info", "sub_action": "assets",
+                                            "directory": "C:/Media", "include_usage": True,
+                                            "unused_only": True})
+        self.assertFalse(result["success"])
+        self.assertEqual(result["error_code"], "ITEM_ID_AMBIGUOUS")
+        self.assertNotIn("assets", result)
+
+    async def test_usage_keeps_posix_paths_case_sensitive(self):
+        scan = {"success": True, "assets": [{"path": "/media/Clip.mp4"}, {"path": "/media/clip.mp4"}]}
+        items = {"count": 1, "items": [{"item_id": "native:1", "source_path": "/media/Clip.mp4"}]}
+        with patch.object(server, "ymm4_get", AsyncMock(side_effect=[scan, items])):
+            result = await server.dispatch({"action": "get_info", "sub_action": "assets",
+                                            "directory": "/media", "include_usage": True})
+        self.assertEqual([asset["in_use"] for asset in result["assets"]], [True, False])
+
     async def test_usage_joins_host_paths_case_insensitively(self):
         scan = {"success": True, "assets": [{"path": "C:/Media/clip.mp4"},
                                              {"path": "C:/Media/unused.wav"}]}
@@ -54,6 +91,26 @@ class AssetDispatchTests(unittest.IsolatedAsyncioTestCase):
                                             "directory": "C:/Media", "include_usage": True,
                                             "unused_only": True})
         self.assertEqual(result["error_code"], "ASSET_USAGE_UNVERIFIED")
+
+    async def test_missing_item_type_leaves_unmatched_asset_usage_unknown(self):
+        for fields in ({}, {"type": None}, {"type": "Other..VideoItem"}, {"type": False}):
+            for unused_only in (True, False):
+                with self.subTest(fields=fields, unused_only=unused_only):
+                    scan = {"success": True, "assets": [
+                        {"path": "C:/Media/used.mp4"}, {"path": "C:/Media/maybe-used.mp4"}]}
+                    items = {"count": 2, "items": [
+                        {"item_id": "native:used", "source_path": "C:/Media/used.mp4"},
+                        {"item_id": "native:unknown", **fields},
+                    ]}
+                    with patch.object(server, "ymm4_get", AsyncMock(side_effect=[scan, items])):
+                        result = await server.dispatch({
+                            "action": "get_info", "sub_action": "assets", "directory": "C:/Media",
+                            "include_usage": True, "unused_only": unused_only})
+                    if unused_only:
+                        self.assertEqual(result["error_code"], "ASSET_USAGE_UNVERIFIED")
+                    else:
+                        self.assertFalse(result["usage_complete"])
+                        self.assertEqual([asset["in_use"] for asset in result["assets"]], [True, None])
 
     async def test_unused_only_requires_usage_before_host_call(self):
         with patch.object(server, "ymm4_get", new_callable=AsyncMock) as get:
