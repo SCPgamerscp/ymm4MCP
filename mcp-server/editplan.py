@@ -294,6 +294,26 @@ def group_ops_by_scene(ops):
     return grouped
 
 
+def explicit_scene_ends(plan):
+    return {scene["id"]: scene["end_frame"] for scene in plan["scenes"]
+            if scene["duration_policy"] == "explicit"}
+
+
+def scene_duration_overrun(observed, scene_end, gap):
+    if scene_end is None:
+        return None
+    try:
+        frame = integer(observed.get("frame"), "actual frame")
+        length = integer(observed.get("length"), "actual length", 1)
+    except ValueError:
+        # Missing timing is handled by the existing item verification path.
+        return None
+    actual_end = frame + length + gap
+    if actual_end > scene_end:
+        return {"scene_end_frame": scene_end, "actual_end_frame": actual_end}
+    return None
+
+
 def add_payload(item):
     payload = {"frame": item["frame"], "layer": item["layer"]}
     if item["kind"] == "voice":
@@ -367,6 +387,7 @@ def binding_conflict(plan, current_items, record):
     if not isinstance(record, dict):
         return None
     expected_hash = plan_hash(plan)
+    scene_ends = explicit_scene_ends(plan)
     if record.get("plan_hash") != expected_hash:
         return {
             "success": False, "error_code": "IDEMPOTENCY_KEY_CONFLICT",
@@ -385,6 +406,12 @@ def binding_conflict(plan, current_items, record):
             continue
         current = current_by_id.get(bound["item_id"])
         if current is None:  # A deleted item can be reconciled.
+            continue
+        overrun = scene_duration_overrun(current, scene_ends.get(item["scene_id"]), plan["gap"])
+        if overrun is not None:
+            changed.append({"id": item["id"], "item_id": bound["item_id"],
+                            "scene_id": item["scene_id"], "reason": "SCENE_DURATION_EXCEEDED",
+                            **overrun})
             continue
         expected_revision = bound.get("revision")
         actual_revision = current.get("revision")
@@ -546,6 +573,18 @@ def diff_plan(plan, current_items=None, bindings=None, character_names=None):
                              "item_id": current.get("item_id"),
                              "frame_range": [current.get("frame"), current.get("endFrame") or current.get("end_frame")],
                              "message": "計画に無い既存アイテムは削除しません"})
+
+    scene_ends = explicit_scene_ends(plan)
+    for op in ops:
+        if op["op"] != "keep" or op["scene_id"] not in scene_ends:
+            continue
+        overrun = scene_duration_overrun(current_by_id[op["item_id"]], scene_ends[op["scene_id"]], plan["gap"])
+        if overrun is not None:
+            warnings.append({"code": "CONTENT_STATE_CONFLICT", "severity": "error",
+                             "id": op["id"], "item_id": op["item_id"], "scene_id": op["scene_id"],
+                             "reason": "SCENE_DURATION_EXCEEDED",
+                             "message": "再利用するアイテムの実尺が指定されたシーン尺を超えています",
+                             **overrun})
 
     qa_items = [{"item_id": item["id"], "frame": item["frame"], "layer": item["layer"],
                  "length": item["length"]} for item in desired]

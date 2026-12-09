@@ -1,10 +1,13 @@
 """Declarative EditPlan validation, diff, idempotency, and MCP dispatch. No YMM4 required."""
 import unittest
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, call, patch
 
 import httpx
 import editplan
 import server
+
+
+ROLLBACK_TIMELINE_ID = "timeline:" + "a" * 32
 
 
 def sample_plan(**overrides):
@@ -336,7 +339,9 @@ class EditPlanDispatchTests(unittest.IsolatedAsyncioTestCase):
             if path == "/characters":
                 return {"success": True, "characters": characters}
             if path == "/items":
-                return {"success": True, "items": items() if callable(items) else items}
+                current = items() if callable(items) else items
+                return {"success": True, "items": current, "count": len(current),
+                        "timeline_id": ROLLBACK_TIMELINE_ID}
             if path == "/edits/state":
                 return {"success": True, "bindings": []}
             if path.startswith("/media/info?path="):
@@ -381,6 +386,8 @@ class EditPlanDispatchTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result["added"], 3)
         self.assertEqual([path for path, _ in created], ["/items/video", "/items/voice", "/items/text"])
         self.assertEqual(created[1][1]["character"], "ゆっくり霊夢")
+        self.assertEqual([body.get("expected_timeline_id") for _, body in created],
+                         [ROLLBACK_TIMELINE_ID] * 3)
 
         record = {
             "idempotency_key": "episode-1",
@@ -443,6 +450,60 @@ class EditPlanDispatchTests(unittest.IsolatedAsyncioTestCase):
                 await server.dispatch({"action": "apply_edit", **sample_plan()})
             posted.assert_not_awaited()
 
+    async def test_apply_does_not_write_when_host_cannot_identify_timeline(self):
+        with patch.object(server, "ymm4_get", AsyncMock(side_effect=[
+            {"characters": []}, {"items": [], "count": 0, "timeline_id": None},
+        ])), patch.object(server, "ymm4_post", new_callable=AsyncMock) as post:
+            result = await server.dispatch({"action": "apply_edit", **one_text_plan()})
+        post.assert_not_awaited()
+        self.assertEqual(result["error_code"], "TIMELINE_UNAVAILABLE")
+
+    async def test_initial_edit_inventory_must_be_complete_before_any_write(self):
+        for snapshot, code in (
+            ({"items": [], "count": 1}, "ITEMS_SNAPSHOT_INVALID"),
+            ({"items": [], "timeline_id": ROLLBACK_TIMELINE_ID}, "ITEMS_SNAPSHOT_INVALID"),
+            ({"items": [], "count": 0, "error_code": "ITEMS_UNAVAILABLE"}, "ITEMS_UNAVAILABLE"),
+            ({"items": [], "count": 0, "success": 1}, "ITEMS_UNAVAILABLE"),
+            ({"items": [], "count": 0, "success": True, "outcome_unknown": True}, "ITEMS_UNAVAILABLE"),
+        ):
+            with self.subTest(snapshot=snapshot), patch.object(
+                    server, "ymm4_get", AsyncMock(side_effect=[{"characters": []}, snapshot])), \
+                    patch.object(server, "ymm4_post", new_callable=AsyncMock) as post:
+                result = await server.dispatch({"action": "apply_edit", **one_text_plan()})
+            post.assert_not_awaited()
+            self.assertEqual(result["error_code"], code)
+
+    async def test_incomplete_edit_readback_does_not_save_bindings(self):
+        item = {"item_id": "native:caption", "revision": "r1", "frame": 0,
+                "layer": 1, "length": 10, "type": "TextItem", "text": "hello"}
+        initial = {"items": [], "count": 0, "timeline_id": ROLLBACK_TIMELINE_ID}
+        for extra, code in (({"count": 2}, "ITEMS_SNAPSHOT_INVALID"),
+                            ({"count": 1, "error_code": "ITEMS_UNAVAILABLE"}, "ITEMS_UNAVAILABLE")):
+            snapshot = {"items": [item], "timeline_id": ROLLBACK_TIMELINE_ID, **extra}
+            get = AsyncMock(side_effect=[{"characters": []}, initial, {"bindings": []}, snapshot])
+            post = AsyncMock(return_value={"success": True, **item})
+            with self.subTest(snapshot=snapshot), patch.object(server, "ymm4_get", get), \
+                    patch.object(server, "ymm4_post", post):
+                result = await server.dispatch({"action": "apply_edit", **one_text_plan()})
+            self.assertEqual([entry.args[0] for entry in post.await_args_list], ["/items/text"])
+            self.assertEqual(result["error_code"], "EDIT_VERIFY_FAILED")
+            self.assertEqual(result["verification"]["error_code"], code)
+            self.assertTrue(result["outcome_unknown"])
+
+    async def test_readback_from_a_different_timeline_does_not_save_bindings(self):
+        item = {"item_id": "native:caption", "revision": "r1", "frame": 0,
+                "layer": 1, "length": 10, "type": "TextItem", "text": "hello"}
+        get = AsyncMock(side_effect=[
+            {"characters": []}, {"items": [], "count": 0, "timeline_id": ROLLBACK_TIMELINE_ID},
+            {"bindings": []}, {"items": [item], "count": 1, "timeline_id": "timeline:" + "b" * 32},
+        ])
+        with patch.object(server, "ymm4_get", get), patch.object(
+                server, "ymm4_post", AsyncMock(return_value={"success": True, **item})) as post:
+            result = await server.dispatch({"action": "apply_edit", **one_text_plan()})
+        self.assertEqual([entry.args[0] for entry in post.await_args_list], ["/items/text"])
+        self.assertEqual(result["error_code"], "EDIT_VERIFY_FAILED")
+        self.assertTrue(result["outcome_unknown"])
+
     async def test_partial_failure_rolls_back_the_failed_scene(self):
         calls = []
 
@@ -453,7 +514,7 @@ class EditPlanDispatchTests(unittest.IsolatedAsyncioTestCase):
                 return {"success": True, "item_id": "native:bg", "revision": "r", "frame": 0, "length": 300}
             if path == "/items/voice":
                 return {"success": False, "error": "character missing"}
-            if path == "/items/delete":
+            if path == "/items/rollback":
                 return {"success": True, "removed": 1, "item_ids": body["item_ids"]}
             raise AssertionError(path)
 
@@ -466,7 +527,9 @@ class EditPlanDispatchTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result["added"], 0)
         self.assertEqual(result["failed_scene"], "intro")
         self.assertEqual(result["committed_scenes"], [])
-        self.assertEqual(calls[-1], ("/items/delete", {"item_ids": ["native:bg"]}))
+        self.assertEqual(calls[-1], ("/items/rollback", {"item_ids": ["native:bg"],
+                                                       "expected_timeline_id": ROLLBACK_TIMELINE_ID,
+                                                       "expected_revisions": {"native:bg": "r"}}))
 
     async def test_unknown_add_outcome_does_not_delete(self):
         calls = []
@@ -484,7 +547,217 @@ class EditPlanDispatchTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result["error_code"], "EDIT_REQUEST_FAILED")
         self.assertTrue(result["outcome_unknown"])
         self.assertFalse(result["rolled_back"])
-        self.assertNotIn("/items/delete", calls)
+        self.assertNotIn("/items/rollback", calls)
+
+    async def test_unverified_add_id_stops_editing_without_deleting_or_saving(self):
+        args = {"plan": {"scenes": [{"id": "intro", "items": [
+            {"id": "a", "type": "text", "text": "a", "length": 10},
+            {"id": "b", "type": "text", "text": "b", "length": 10},
+            {"id": "c", "type": "text", "text": "c", "length": 10},
+        ]}]}, "idempotency_key": "unverified-add-id"}
+        existing = {"item_id": "native:existing", "revision": "r2", "frame": 90,
+                    "layer": 2, "length": 10, "type": "TextItem", "text": "original"}
+        a = {"success": True, "item_id": "native:a", "revision": "r1", "frame": 0,
+             "layer": 0, "length": 10}
+        for invalid_id, issue in (
+            ({}, {"error_code": "ITEM_ID_INVALID"}),
+            ({"item_id": None}, {"error_code": "ITEM_ID_INVALID"}),
+            ({"item_id": " "}, {"error_code": "ITEM_ID_INVALID"}),
+            ({"item_id": "native:bad\n"}, {"error_code": "ITEM_ID_INVALID"}),
+            ({"item_id": "\ud800"}, {"error_code": "ITEM_ID_INVALID"}),
+            ({"item_id": "native:existing"}, {"error_code": "ITEM_ID_REUSED", "item_id": "native:existing"}),
+            ({"item_id": "native:a"}, {"error_code": "ITEM_ID_REUSED", "item_id": "native:a"}),
+        ):
+            with self.subTest(invalid_id=invalid_id):
+                b = {"success": True, "revision": "r1", "frame": 10, "layer": 0, "length": 10,
+                     **invalid_id}
+                snapshots = iter(([existing], []))
+                get, posted = self._patches(lambda: next(snapshots), [], [
+                    a, b, {"success": False}, {"success": True}, {"success": True},
+                ])
+                with get, posted as post:
+                    result = await server.dispatch({"action": "apply_edit", **args})
+                self.assertEqual([entry.args[0] for entry in post.await_args_list],
+                                 ["/items/text", "/items/text"])
+                self.assertEqual(result["error_code"], "EDIT_ADD_ID_UNVERIFIED")
+                self.assertEqual(result["failed_id"], "b")
+                self.assertEqual(result["verification"], issue)
+                self.assertNotIn("failure", result)
+                self.assertTrue(result["outcome_unknown"])
+                self.assertFalse(result["rolled_back"])
+                self.assertEqual(result["added"], 1)
+                self.assertEqual([item["item_id"] for item in result["details"]], ["native:a"])
+
+    async def test_failed_scene_requires_readback_after_delete(self):
+        args = {"plan": {"scenes": [{"id": "intro", "items": [
+            {"id": "a", "type": "text", "text": "a", "length": 10},
+            {"id": "b", "type": "text", "text": "b", "length": 10},
+            {"id": "c", "type": "text", "text": "c", "length": 10},
+        ]}]}, "idempotency_key": "rollback-readback"}
+        a = {"item_id": "native:a", "revision": "r1", "frame": 0, "length": 10}
+        b = {"item_id": "native:b", "revision": "r1", "frame": 10, "length": 10}
+        for readback, expected_added, expected_ids, unknown in (
+            ({"items": [b], "count": 1, "timeline_id": ROLLBACK_TIMELINE_ID}, 1, ["native:b"], False),
+            ({"items": [], "count": 1, "timeline_id": ROLLBACK_TIMELINE_ID}, 2, [], True),
+            ({"items": [], "count": 0, "timeline_id": "timeline:" + "b" * 32}, 2, [], True),
+            ({"items": [], "count": 0}, 2, [], True),
+            ({"success": False, "error_code": "ITEMS_UNAVAILABLE"}, 2, [], True),
+            ({"items": [], "count": 0, "error_code": "ITEMS_UNAVAILABLE"}, 2, [], True),
+            ({"success": True, "items": [], "count": 0, "timeline_id": ROLLBACK_TIMELINE_ID,
+              "outcome_unknown": True}, 2, [], True),
+            (httpx.ConnectError("readback disconnected"), 2, [], True),
+        ):
+            with self.subTest(readback=readback):
+                get = AsyncMock(side_effect=[
+                    {"characters": []}, {"items": [], "count": 0, "timeline_id": ROLLBACK_TIMELINE_ID},
+                    {"bindings": []}, readback,
+                ])
+                post = AsyncMock(side_effect=[
+                    {"success": True, **a}, {"success": True, **b}, {"success": False},
+                    {"success": True, "removed": 2, "item_ids": ["native:a", "native:b"]},
+                    {"success": True},
+                ])
+                with patch.object(server, "ymm4_get", get), patch.object(server, "ymm4_post", post):
+                    result = await server.dispatch({"action": "apply_edit", **args})
+                self.assertFalse(result["rolled_back"])
+                self.assertEqual(result["added"], expected_added)
+                self.assertEqual(result.get("outcome_unknown", False), unknown)
+                self.assertEqual(result["rollback"]["error_code"], "ROLLBACK_VERIFY_FAILED")
+                self.assertIn(call("/items/rollback", {"item_ids": ["native:a", "native:b"],
+                                                     "expected_timeline_id": ROLLBACK_TIMELINE_ID,
+                                                     "expected_revisions": {"native:a": "r1", "native:b": "r1"}}),
+                              post.await_args_list)
+                binding_posts = [call.args[1] for call in post.await_args_list
+                                 if call.args[0] == "/edits/bindings"]
+                self.assertEqual([item["item_id"] for body in binding_posts
+                                  for item in body["items"]], expected_ids)
+
+    async def test_uncertain_add_after_prior_success_keeps_scene_for_inspection(self):
+        unconfirmed = {"success": True, "item_id": "native:voice", "revision": "r2",
+                       "frame": 0, "layer": 7, "length": 10}
+        for failure, expected_code, saves_bindings in (
+            ({"success": False, "error_code": "ADD_OUTCOME_UNKNOWN", "outcome_unknown": True},
+             "EDIT_PARTIAL_FAILURE", True),
+            ({"success": False, "error_code": "TIMELINE_CHANGED", "outcome_unknown": True},
+             "EDIT_PARTIAL_FAILURE", False),
+            (None, "EDIT_PARTIAL_FAILURE", True),
+            (ValueError("invalid JSON"), "EDIT_REQUEST_FAILED", True),
+            ({**unconfirmed, "outcome_unknown": True}, "EDIT_PARTIAL_FAILURE", True),
+            ({**unconfirmed, "error_code": "TIMELINE_CHANGED"}, "EDIT_PARTIAL_FAILURE", False),
+        ):
+            with self.subTest(failure=failure):
+                async def post(path, body=None, timeout=10.0):
+                    if path == "/items/video":
+                        return {"success": True, "item_id": "native:bg", "revision": "r1",
+                                "frame": 0, "length": 300}
+                    if path == "/items/voice":
+                        if isinstance(failure, Exception):
+                            raise failure
+                        return failure
+                    return {"success": True}
+
+                get, posted = self._patches([], [{"name": "ゆっくり霊夢"}], post)
+                with get, posted as mock_post:
+                    result = await server.dispatch({"action": "apply_edit", **sample_plan()})
+                self.assertEqual(result["error_code"], expected_code)
+                self.assertTrue(result["outcome_unknown"])
+                self.assertFalse(result["rolled_back"])
+                self.assertEqual(result["added"], 1)
+                self.assertEqual(result["details"][0]["item_id"], "native:bg")
+                calls = ["/items/video", "/items/voice"]
+                if saves_bindings:
+                    calls.append("/edits/bindings")
+                else:
+                    self.assertEqual(result["binding_error"]["error_code"], "TIMELINE_CHANGED")
+                self.assertEqual([entry.args[0] for entry in mock_post.await_args_list], calls)
+
+    async def test_rollback_skips_delete_without_original_timeline(self):
+        with patch.object(server, "ymm4_post", new_callable=AsyncMock) as post:
+            result = await server._delete_item_ids(["native:a"], None, expected_revisions={"native:a": "r1"})
+        post.assert_not_awaited()
+        self.assertTrue(result["outcome_unknown"])
+        self.assertEqual(result["verification"]["error_code"], "ROLLBACK_TIMELINE_UNAVAILABLE")
+
+    async def test_rollback_requires_a_revision_for_every_target(self):
+        for revisions in ({}, {"native:a": " "}, {"native:a": "r1", "unexpected": "r2"}):
+            with self.subTest(revisions=revisions), patch.object(
+                    server, "ymm4_post", new_callable=AsyncMock) as post:
+                result = await server._delete_item_ids(
+                    ["native:a"], ROLLBACK_TIMELINE_ID, expected_revisions=revisions)
+            post.assert_not_awaited()
+            self.assertEqual(result["verification"]["error_code"], "ROLLBACK_REVISION_UNAVAILABLE")
+
+    async def test_rollback_stops_when_delete_reports_a_timeline_switch(self):
+        refused = {"success": False, "error_code": "ROLLBACK_TIMELINE_CHANGED"}
+        with patch.object(server, "ymm4_post", AsyncMock(return_value=refused)), \
+             patch.object(server, "ymm4_get", new_callable=AsyncMock) as get:
+            result = await server._delete_item_ids(
+                ["native:a"], ROLLBACK_TIMELINE_ID, expected_revisions={"native:a": "r1"})
+        get.assert_not_awaited()
+        self.assertTrue(result["outcome_unknown"])
+        self.assertEqual(result["verification"], refused)
+
+    async def test_failed_scene_preserves_an_item_edited_before_rollback(self):
+        added = {"success": True, "item_id": "native:bg", "revision": "r1",
+                 "frame": 0, "length": 300}
+        refused = {"success": False, "error_code": "REVISION_CONFLICT"}
+
+        async def post(path, body, **kwargs):
+            if path == "/items/video":
+                return added
+            if path == "/items/voice":
+                return {"success": False, "error": "add failed"}
+            if path == "/items/rollback":
+                self.assertEqual(body, {"item_ids": ["native:bg"],
+                                        "expected_timeline_id": ROLLBACK_TIMELINE_ID,
+                                        "expected_revisions": {"native:bg": "r1"}})
+                return refused
+            self.fail(f"unexpected write {path}")
+
+        get, posted = self._patches([], [{"name": "ゆっくり霊夢"}], post)
+        with get, posted:
+            result = await server.dispatch({"action": "apply_edit", **sample_plan()})
+        self.assertFalse(result["rolled_back"])
+        self.assertEqual(result["added"], 1)
+        self.assertEqual(result["details"][0]["item_id"], "native:bg")
+        self.assertEqual(result["rollback"]["verification"], refused)
+
+    async def test_rollback_rejects_contradictory_success_receipts(self):
+        for marker in ({"error_code": "DELETE_FAILED"}, {"outcome_unknown": True}):
+            with self.subTest(marker=marker):
+                receipt = {"success": True, "removed": 1, **marker}
+                snapshot = {"count": 0, "items": [], "timeline_id": ROLLBACK_TIMELINE_ID}
+                with patch.object(server, "ymm4_post", AsyncMock(return_value=receipt)) as post, \
+                     patch.object(server, "ymm4_get", AsyncMock(return_value=snapshot)) as get:
+                    result = await server._delete_item_ids(
+                        ["native:a"], ROLLBACK_TIMELINE_ID, expected_revisions={"native:a": "r1"})
+                self.assertFalse(result["success"])
+                self.assertTrue(result["outcome_unknown"])
+                self.assertEqual(result["verification"]["error_code"], "ROLLBACK_RECEIPT_INVALID")
+                post.assert_awaited_once()
+                get.assert_not_awaited()
+
+    async def test_failed_scene_saves_bindings_only_if_delete_failure_is_known(self):
+        for unknown in (True, False):
+            with self.subTest(unknown=unknown):
+                added = {"success": True, "item_id": "native:bg", "revision": "r1",
+                         "frame": 0, "length": 300}
+                refusal = {"success": False, "error": "delete failed", "outcome_unknown": unknown}
+                get, posted = self._patches([], [{"name": "ゆっくり霊夢"}],
+                                            [added, {"success": False}, refusal, {"success": True}])
+                with get, posted as post:
+                    result = await server.dispatch({"action": "apply_edit", **sample_plan()})
+                self.assertFalse(result["rolled_back"])
+                self.assertEqual(result.get("outcome_unknown", False), unknown)
+                self.assertEqual(result["rollback"]["failure"], refusal)
+                self.assertIn(call("/items/rollback", {"item_ids": ["native:bg"],
+                                                     "expected_timeline_id": ROLLBACK_TIMELINE_ID,
+                                                     "expected_revisions": {"native:bg": "r1"}}),
+                              post.await_args_list)
+                binding_posts = [entry.args[1] for entry in post.await_args_list
+                                 if entry.args[0] == "/edits/bindings"]
+                binding_ids = [item["item_id"] for body in binding_posts for item in body["items"]]
+                self.assertEqual(binding_ids, [] if unknown else ["native:bg"])
 
     async def test_atomic_scenes_false_keeps_partial_adds(self):
         async def post(path, body=None, timeout=10.0):
@@ -520,7 +793,7 @@ class EditPlanDispatchTests(unittest.IsolatedAsyncioTestCase):
                 return {"success": False, "error": "boom"}
             if path == "/edits/bindings":
                 return {"success": True, "idempotency_key": body["idempotency_key"]}
-            if path == "/items/delete":
+            if path == "/items/rollback":
                 return {"success": True, "removed": 1, "item_ids": body["item_ids"]}
             raise AssertionError(path)
 
@@ -531,7 +804,9 @@ class EditPlanDispatchTests(unittest.IsolatedAsyncioTestCase):
                 {"id": "t3", "type": "text", "text": "fail", "length": 10, "layer": 1, "frame": 40},
             ]},
         ]}, "idempotency_key": "ep-2"}
-        get, posted = self._patches([], [{"name": "ゆっくり霊夢"}], post)
+        snapshots = iter(([], [{"item_id": "native:intro", "revision": "r",
+                                "frame": 0, "layer": 1, "length": 10, "type": "TextItem"}]))
+        get, posted = self._patches(lambda: next(snapshots), [{"name": "ゆっくり霊夢"}], post)
         with get, posted:
             result = await server.dispatch({"action": "apply_edit", **plan})
         self.assertFalse(result["success"])
@@ -540,10 +815,204 @@ class EditPlanDispatchTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result["failed_scene"], "body")
         self.assertEqual(result["added"], 1)
         self.assertEqual(result["details"][0]["item_id"], "native:intro")
-        deletes = [body for path, body in calls if path == "/items/delete"]
-        self.assertEqual(deletes, [{"item_ids": ["native:body"]}])
+        deletes = [body for path, body in calls if path == "/items/rollback"]
+        self.assertEqual(deletes, [{"item_ids": ["native:body"],
+                                   "expected_timeline_id": ROLLBACK_TIMELINE_ID,
+                                   "expected_revisions": {"native:body": "r"}}])
         bindings = [body for path, body in calls if path == "/edits/bindings"]
         self.assertEqual(bindings[0]["items"][0]["item_id"], "native:intro")
+
+    async def test_unconfirmed_live_timeline_after_rollback_blocks_binding_save(self):
+        intro = {"item_id": "native:intro", "revision": "r1", "frame": 0,
+                 "layer": 1, "length": 10, "type": "TextItem", "text": "keep"}
+        body = {**intro, "item_id": "native:body", "frame": 20, "text": "temp"}
+        plan = {"plan": {"scenes": [
+            {"id": "intro", "items": [
+                {"id": "keep", "type": "text", "text": "keep", "layer": 1, "length": 10}]},
+            {"id": "body", "items": [
+                {"id": "temp", "type": "text", "text": "temp", "layer": 1, "frame": 20, "length": 10},
+                {"id": "fail", "type": "text", "text": "fail", "layer": 1, "frame": 40, "length": 10}]},
+        ]}, "idempotency_key": "verify-partial-save"}
+        posts = [{**intro, "success": True}, {**body, "success": True},
+                 {"success": False, "error": "add failed"},
+                 {"success": True, "removed": 1, "item_ids": ["native:body"]},
+                 {"success": True}]
+        for readback, verification_error in (
+            ({"items": [intro], "count": 1}, "ROLLBACK_TIMELINE_UNAVAILABLE"),
+            ({"items": [], "count": 1, "timeline_id": "timeline:" + "b" * 32},
+             "ITEMS_SNAPSHOT_INVALID"),
+            (httpx.ConnectError("rollback readback disconnected"), "ITEMS_UNAVAILABLE"),
+        ):
+            gets = [{"characters": []}, {"items": [], "count": 0, "timeline_id": ROLLBACK_TIMELINE_ID},
+                    {"bindings": []}, readback]
+            with (
+                self.subTest(readback=readback),
+                patch.object(server, "ymm4_get", AsyncMock(side_effect=gets)),
+                patch.object(server, "ymm4_post", AsyncMock(side_effect=posts)) as post,
+            ):
+                result = await server.dispatch({"action": "apply_edit", **plan})
+                self.assertEqual([entry.args[0] for entry in post.await_args_list],
+                                 ["/items/text", "/items/text", "/items/text", "/items/rollback"])
+                self.assertTrue(result["outcome_unknown"])
+                self.assertFalse(result["rolled_back"])
+                self.assertEqual(result["committed_scenes"], ["intro"])
+                self.assertEqual(result["binding_error"]["error_code"], "TIMELINE_UNAVAILABLE")
+                self.assertEqual(result["rollback"]["verification"]["error_code"], verification_error)
+
+    async def test_scene_rollback_checks_original_and_committed_items(self):
+        intro = {"item_id": "native:intro", "revision": "r1", "frame": 0,
+                 "layer": 1, "length": 10, "type": "TextItem", "text": "keep"}
+        original = {**intro, "item_id": "native:original", "frame": 90, "text": "original"}
+        temporary = {**intro, "item_id": "native:temporary", "frame": 20, "text": "temp"}
+        plan = {"plan": {"scenes": [
+            {"id": "intro", "items": [
+                {"id": "keep", "type": "text", "text": "keep", "layer": 1, "length": 10}]},
+            {"id": "body", "items": [
+                {"id": "temp", "type": "text", "text": "temp", "layer": 1, "frame": 20, "length": 10},
+                {"id": "fail", "type": "text", "text": "fail", "layer": 1, "frame": 40, "length": 10}]},
+        ]}, "idempotency_key": "rollback-retains-items"}
+        for remaining, verification in (
+            ([original], {"error_code": "ROLLBACK_RETAINED_ITEMS_MISSING",
+                          "missing_item_ids": ["native:intro"]}),
+            ([intro], {"error_code": "ROLLBACK_RETAINED_ITEMS_MISSING",
+                       "missing_item_ids": ["native:original"]}),
+            ([{**original, "frame": 120, "revision": "r2"}, intro],
+             {"error_code": "ROLLBACK_RETAINED_ITEMS_CHANGED", "changed_item_ids": ["native:original"]}),
+            ([original, {**intro, "text": "changed", "revision": "r3"}],
+             {"error_code": "ROLLBACK_RETAINED_ITEMS_CHANGED", "changed_item_ids": ["native:intro"]}),
+            ([original, {key: value for key, value in intro.items() if key != "revision"}],
+             {"error_code": "ROLLBACK_RETAINED_ITEMS_CHANGED", "changed_item_ids": ["native:intro"]}),
+            ([original, intro], None),
+        ):
+            with self.subTest(verification=verification):
+                gets = [{"characters": []},
+                        {"items": [original], "count": 1, "timeline_id": ROLLBACK_TIMELINE_ID},
+                        {"bindings": []},
+                        {"items": remaining, "count": len(remaining), "timeline_id": ROLLBACK_TIMELINE_ID}]
+                posts = [{**intro, "success": True}, {**temporary, "success": True},
+                         {"success": False, "error": "add failed"},
+                         {"success": True, "removed": 1, "item_ids": ["native:temporary"]},
+                         {"success": True}]
+                with patch.object(server, "ymm4_get", AsyncMock(side_effect=gets)), \
+                     patch.object(server, "ymm4_post", AsyncMock(side_effect=posts)) as post:
+                    result = await server.dispatch({"action": "apply_edit", **plan})
+
+                self.assertEqual(result["rolled_back"], verification is None, result)
+                self.assertEqual(result["added"], 1, result)
+                saved = any(entry.args[0] == "/edits/bindings" for entry in post.await_args_list)
+                self.assertEqual(saved, verification is None)
+                if verification is not None:
+                    self.assertTrue(result["outcome_unknown"])
+                    self.assertEqual(result["binding_error"]["error_code"], verification["error_code"])
+                    self.assertEqual(result["rollback"]["verification"], verification)
+
+    async def test_explicit_final_scene_rolls_back_an_overlong_native_voice(self):
+        plan = {"plan": {"scenes": [
+            {"id": "intro", "items": [
+                {"id": "title", "type": "text", "text": "Title", "length": 10, "layer": 1},
+            ]},
+            {"id": "end", "duration_policy": "explicit", "duration": 45, "items": [
+                {"id": "line", "type": "voice", "text": "hi", "character": "A", "layer": 2},
+            ]},
+        ]}}
+        title = {"item_id": "native:title", "revision": "r1", "frame": 0, "length": 10,
+                 "layer": 1, "type": "TextItem", "text": "Title"}
+        voice = {"item_id": "native:line", "revision": "r2", "frame": 10, "length": 70,
+                 "layer": 2, "type": "VoiceItem", "text": "hi", "character": "A"}
+        current = []
+
+        async def post(path, body, **unused):
+            if path == "/items/rollback":
+                self.assertEqual(body, {"item_ids": ["native:line"],
+                                        "expected_timeline_id": ROLLBACK_TIMELINE_ID,
+                                        "expected_revisions": {"native:line": "r2"}})
+                current.remove(voice)
+                return {"success": True, "removed": 1, "item_ids": ["native:line"]}
+            item = {"/items/text": title, "/items/voice": voice}[path]
+            current.append(item)
+            return {"success": True, **item}
+
+        get, post_mock = self._patches(current, [{"name": "A"}], post)
+        with get, post_mock as posted:
+            result = await server.dispatch({"action": "apply_edit", **plan})
+        self.assertEqual(result.get("error_code"), "SCENE_DURATION_EXCEEDED", result)
+        self.assertEqual(result["failed_id"], "line")
+        self.assertEqual((result["scene_end_frame"], result["actual_end_frame"]), (55, 80))
+        self.assertEqual(result["committed_scenes"], ["intro"])
+        self.assertEqual(result["added"], 1)
+        self.assertTrue(result["rolled_back"])
+        self.assertEqual(current, [title])
+        self.assertEqual([call.args[0] for call in posted.await_args_list],
+                         ["/items/text", "/items/voice", "/items/rollback"])
+
+    async def test_explicit_scene_stops_before_adding_later_items_after_an_overrun(self):
+        plan = {"plan": {"scenes": [
+            {"id": "scene", "duration_policy": "explicit", "duration": 45, "items": [
+                {"id": "line", "type": "voice", "text": "hi", "character": "A", "layer": 2},
+                {"id": "caption", "type": "text", "text": "next", "length": 4, "layer": 3},
+            ]},
+        ]}}
+        voice = {"item_id": "native:line", "revision": "r1", "frame": 0, "length": 60,
+                 "layer": 2, "type": "VoiceItem", "text": "hi", "character": "A"}
+        for atomic in (True, False):
+            current = []
+
+            async def post(path, body, **unused):
+                if path == "/items/voice":
+                    current.append(voice)
+                    return {"success": True, **voice}
+                if path == "/items/rollback":
+                    self.assertEqual(body["item_ids"], [voice["item_id"]])
+                    current.remove(voice)
+                    return {"success": True, "removed": 1, "item_ids": [voice["item_id"]]}
+                self.fail(f"Unexpected additional write: {path}")
+
+            with self.subTest(atomic=atomic):
+                get, post_mock = self._patches(current, [{"name": "A"}], post)
+                with get, post_mock as posted:
+                    result = await server.dispatch({"action": "apply_edit", **plan, "atomic_scenes": atomic})
+                self.assertEqual(result.get("error_code"), "SCENE_DURATION_EXCEEDED", result)
+                self.assertEqual(result["failed_id"], "line")
+                self.assertEqual(result["failed_index"], 0)
+                self.assertEqual(result["rolled_back"], atomic)
+                self.assertEqual(current, [] if atomic else [voice])
+                expected_paths = ["/items/voice", "/items/rollback"] if atomic else ["/items/voice"]
+                self.assertEqual([call.args[0] for call in posted.await_args_list], expected_paths)
+
+    async def test_explicit_scene_checks_reused_and_bound_voice_duration(self):
+        args = {"plan": {"gap": 3, "scenes": [
+            {"id": "end", "duration_policy": "explicit", "duration": 45, "items": [
+                {"id": "line", "type": "voice", "text": "hi", "character": "A", "layer": 2},
+            ]},
+        ]}, "idempotency_key": "reviewed-final-scene"}
+        voice = {"item_id": "native:line", "revision": "r2", "frame": 0, "length": 43,
+                 "layer": 2, "type": "VoiceItem", "text": "hi", "character": "A"}
+        record = {"idempotency_key": args["idempotency_key"],
+                  "plan_hash": editplan.plan_hash(editplan.parse_plan(args)),
+                  "items": [{"id": "line", "item_id": "native:line", "revision": "r2"}]}
+        for action, bindings, length in (
+            ("plan_edit", [], 43), ("apply_edit", [], 43), ("reconcile_edit", [record], 43),
+            ("reconcile_edit", [record], 42),
+        ):
+            reads = [
+                {"characters": [{"name": "A"}]},
+                {"items": [{**voice, "length": length}], "count": 1, "timeline_id": ROLLBACK_TIMELINE_ID},
+                {"bindings": bindings},
+            ]
+            with (self.subTest(action=action, bound=bool(bindings), length=length),
+                  patch.object(server, "ymm4_get", AsyncMock(side_effect=reads)),
+                  patch.object(server, "ymm4_post", new_callable=AsyncMock) as posted):
+                result = await server.dispatch({"action": action, **args})
+                posted.assert_not_awaited()
+            if length == 42:
+                self.assertTrue(result["replayed"])
+            elif action == "plan_edit":
+                self.assertFalse(result["passed"], result)
+                self.assertEqual(result["warnings"][0]["reason"], "SCENE_DURATION_EXCEEDED")
+                self.assertEqual(result["warnings"][0]["actual_end_frame"], 46)
+            else:
+                self.assertEqual(result.get("error_code"), "EDIT_STATE_CONFLICT", result)
+                self.assertEqual(result["conflicts"][0]["reason"], "SCENE_DURATION_EXCEEDED")
 
     async def test_checkpoint_and_rollback_dispatch(self):
         with patch.object(server, "ymm4_post", AsyncMock(return_value={"success": True, "checkpoint_id": "cp_" + "a" * 32})) as post:
