@@ -51,7 +51,8 @@ def _trusted_filter_payload(line, filter_name, bare_names):
     return match.group(1) if match else ""
 
 
-def _signal_ranges(log, start_name, end_name, window_duration=None):
+def _signal_ranges(log, start_name, end_name, window_duration=None, *,
+                   black_tail_start=None, black_tail_minimum=None):
     """Parse FFmpeg filter event pairs; incomplete events are not measurements."""
     # Capture complete tokens, including malformed punctuation. Treating
     # "1,broken" as "1" would invent a valid event and conceal bad logs.
@@ -97,6 +98,12 @@ def _signal_ranges(log, start_name, end_name, window_duration=None):
     # Close it at the decoded window boundary rather than silently dropping it.
     if start is not None and window_duration is not None and start < window_duration:
         ranges.append((start, window_duration))
+    if (start_name == "black_start" and black_tail_start is not None
+            and window_duration is not None and black_tail_minimum is not None):
+        # Without a non-black frame marker, include the last frame through EOF.
+        start = max(0.0, black_tail_start)
+        if start < window_duration and window_duration - start >= black_tail_minimum:
+            ranges.append((start, window_duration))
     return ranges
 
 
@@ -114,10 +121,12 @@ def _audio_peak_db(log):
 
 
 
+_ASTATS_PEAK_NUMBER = re.compile(
+    r"[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?")
+
+
 def _invalid_audio_peak_metrics(log):
     """A malformed astats peak must not silently disappear from audio QA."""
-    number = re.compile(
-        r"[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?")
     for line in log.splitlines():
         payload = _trusted_filter_payload(line, "astats", ("Peak level dB",)).strip()
         if not payload.startswith("Peak level dB"):
@@ -129,7 +138,7 @@ def _invalid_audio_peak_metrics(log):
         raw = payload.split(":", 1)[1].strip()
         if raw.lower() == "-inf":
             continue  # Valid FFmpeg representation of complete silence.
-        if not number.fullmatch(raw) or not math.isfinite(float(raw)):
+        if not _ASTATS_PEAK_NUMBER.fullmatch(raw) or not math.isfinite(float(raw)):
             return True
     return False
 
@@ -325,38 +334,53 @@ def _audio_channel_headers(log):
     return observed, invalid
 
 
-def _audio_overall_silent(log):
-    """Detect an all-silent astats Overall peak even without channel sections.
+def _stereo_peak_difference(left, right):
+    if left == right == -math.inf:
+        return 0.0
+    return abs(left - right)
 
-    Some FFmpeg builds emit only the Overall summary. Trust only astats
-    diagnostics, and use the last reported Overall peak if repeated.
-    """
+
+def _audio_overall_peak(log):
+    """Return the highest peak from a complete set of astats Overall summaries."""
     in_overall = False
-    silent = None
+    observed = None
+    maximum = None
     for line in log.splitlines():
         payload = _trusted_filter_payload(
             line, "astats", ("Channel", "Overall", "Peak level dB")).strip()
-        if payload == "Overall":
-            in_overall = True
-            # A later Overall section with no peak is not evidence of
-            # silence. Preserve earlier non-silent evidence, but revoke
-            # a previous silent-only measurement until this section reports.
-            if silent is True:
-                silent = None
-        elif re.match(r"^Channel(?:\s|:|$)", payload):
-            # A malformed channel header is a section boundary, but also
-            # makes the earlier Overall summary insufficient evidence of
-            # complete silence in this sample.
-            in_overall = False
-            header = re.fullmatch(r"Channel:\s*([1-9][0-9]{0,2})", payload)
-            if not header or int(header.group(1)) > 64:
-                silent = None
+        channel = re.match(r"^Channel(?:\s|:|$)", payload)
+        if payload == "Overall" or channel:
+            if in_overall and observed is None:
+                return None
+            if channel:
+                header = re.fullmatch(r"Channel:\s*([1-9][0-9]{0,2})", payload)
+                if not header or int(header.group(1)) > 64:
+                    return None
+            in_overall = payload == "Overall"
+            observed = None
         elif in_overall and payload.startswith("Peak level dB:"):
-            # Overall summaries can repeat. A later silent summary must
-            # not erase evidence of an earlier non-silent segment.
-            silent = (silent is not False and re.fullmatch(
-                r"Peak level dB:\s*-inf", payload, re.IGNORECASE) is not None)
-    return silent is True
+            raw = payload.split(":", 1)[1].strip()
+            if raw.lower() == "-inf":
+                observed = -math.inf
+            elif _ASTATS_PEAK_NUMBER.fullmatch(raw) and math.isfinite(float(raw)):
+                observed = float(raw)
+            else:
+                return None
+            maximum = observed if maximum is None else max(maximum, observed)
+    return None if in_overall and observed is None else maximum
+
+
+def _audio_overall_silent(log):
+    return _audio_overall_peak(log) == -math.inf
+
+
+def _silence_filter(seconds, *, compensate_timestamps):
+    detect = f"silencedetect=noise=-50dB:d={seconds:.6f}"
+    if compensate_timestamps:
+        # Audio packet gaps are silent on playback but contain no samples
+        # for silencedetect. Match timestamps before measuring silence.
+        return "aresample=async=1:min_comp=0.001:min_hard_comp=0.001," + detect
+    return detect
 
 
 def _optional_stream_time(value, *, signed=False):
@@ -386,6 +410,18 @@ def _stream_timing_details(stream, container_start):
         "end_seconds": (round(relative + length, 6)
                         if relative is not None and length is not None else None),
     }
+
+
+def _sample_seek_offset(seek_seconds, container_start, time_base):
+    """Restore sample timestamps using FFmpeg's rounded input seek offset."""
+    if time_base is None:
+        return float(seek_seconds)
+    tick = Fraction(time_base)
+    origin = Fraction(str(container_start))
+    ticks = (Fraction(seek_seconds) + origin) / tick
+    # FFmpeg rounds to the nearest stream tick, with ties away from zero.
+    rounded_ticks = math.floor(abs(ticks) + Fraction(1, 2))
+    return float((-rounded_ticks if ticks < 0 else rounded_ticks) * tick - origin)
 
 
 def _frame_rate(value):
@@ -452,6 +488,59 @@ def failure(code, message):
     return {"success": False, "passed": False, "issues": [], "error_code": code, "error": message}
 
 
+_BLACK_METADATA_FILTERS = (
+    "metadata@ymm4_black_start=mode=print:key=lavfi.black_start,"
+    "metadata@ymm4_black_end=mode=print:key=lavfi.black_end")
+
+
+class _BlackMetadataError(ValueError):
+    pass
+
+
+class _BlackMetadataCapture:
+    _line = re.compile(
+        rb"^[ \t]*\[metadata@ymm4_black_(start|end) @ [^\]\r\n]+\] (.*)$")
+
+    def __init__(self):
+        self.pending_start = None
+        self.error = None
+
+    def consume(self, line):
+        match = self._line.fullmatch(line.rstrip(b"\r\n"))
+        if not match:
+            return False
+        kind, payload = match.groups()
+        if payload.startswith(b"frame:"):
+            # The next line carries the actual transition timestamp.
+            return True
+        if not payload.startswith((b"lavfi.black_start", b"lavfi.black_end")):
+            return False
+        if self.error is not None:
+            return True
+        try:
+            key, separator, raw = payload.partition(b"=")
+            if not separator or key != b"lavfi.black_" + kind:
+                raise ValueError("invalid blackdetect frame metadata")
+            timestamp = float(raw)
+            if not math.isfinite(timestamp):
+                raise ValueError("invalid blackdetect frame timestamp")
+            if kind == b"start":
+                if self.pending_start is not None:
+                    raise ValueError("unexpected blackdetect start")
+                self.pending_start = timestamp
+            else:
+                if self.pending_start is None or timestamp < self.pending_start:
+                    raise ValueError("unexpected blackdetect end")
+                self.pending_start = None
+        except ValueError as exc:
+            self.error = exc
+        return True
+
+
+class _CapturedProcess(subprocess.CompletedProcess):
+    black_tail_start: float | None = None
+
+
 def run(command, timeout):
     """Capture bounded subprocess diagnostics without exhausting RAM or disk.
 
@@ -465,17 +554,34 @@ def run(command, timeout):
     stderr_tail = bytearray()
     errors = []
     over_limit = threading.Event()
+    # Only the named metadata filters in our video QA command are compacted.
+    # Normal blackdetect diagnostics still report completed intervals and
+    # count toward the same stderr cap as all other diagnostics.
+    black_metadata = (_BlackMetadataCapture() if any(
+        option == "-vf" and _BLACK_METADATA_FILTERS in value
+        for option, value in zip(command, command[1:])) else None)
 
     with subprocess.Popen(command, stdin=subprocess.DEVNULL,
                           stdout=subprocess.PIPE, stderr=subprocess.PIPE) as process:
         def drain(pipe, keep_head):
             total = 0
             limit = stdout_limit if keep_head else stderr_limit
+            capture = None if keep_head else black_metadata
+            read = pipe.read if capture is None else pipe.readline
+            at_line_start = True
             try:
                 while True:
-                    chunk = pipe.read(65_536)
+                    chunk = read(65_536)
                     if not chunk:
                         break
+                    if capture is not None:
+                        # Long unrelated log lines can span multiple reads.
+                        # Only complete lines can be our metadata records.
+                        complete = len(chunk) < 65_536 or chunk.endswith(b"\n")
+                        compacted = at_line_start and complete and capture.consume(chunk)
+                        at_line_start = chunk.endswith(b"\n")
+                        if compacted:
+                            continue
                     total += len(chunk)
                     if keep_head:
                         room = stdout_limit - len(stdout_head)
@@ -519,9 +625,29 @@ def run(command, timeout):
         raise OSError("failed to capture FFmpeg process output") from errors[0]
     if over_limit.is_set():
         raise OSError("FFmpeg subprocess output exceeded the capture limit")
-    return subprocess.CompletedProcess(
+    result = _CapturedProcess(
         command, returncode, stdout_head.decode("utf-8"),
         stderr_tail.decode("utf-8", errors="replace"))
+    if black_metadata is not None:
+        if black_metadata.error is not None:
+            raise _BlackMetadataError("invalid blackdetect frame metadata") from black_metadata.error
+        result.black_tail_start = black_metadata.pending_start
+    return result
+
+def _final_video_frame_count(progress):
+    """Read the frame count from FFmpeg's terminal progress record."""
+    lines = (progress or "").splitlines()
+    if not lines or lines[-1] != "progress=end" or lines.count("progress=end") != 1:
+        return None
+    first = max((i + 1 for i, line in enumerate(lines) if line == "progress=continue"), default=0)
+    fields = lines[first:-1]
+    counts = [line.partition("=")[2].strip() for line in fields if line.startswith("frame=")]
+    if (len(counts) != 1 or not re.fullmatch(r"[0-9]{1,10}", counts[0])
+            or any(line.partition("=")[2].strip() != "0" for line in fields
+                   if line.startswith(("dup_frames=", "drop_frames=")))):
+        return None
+    return int(counts[0]) or None
+
 
 def _has_loudnorm_field(text, fields):
     """Spot damaged loudnorm JSON even when its field names are escaped.
@@ -591,6 +717,14 @@ def _loudnorm_measurements(log):
     if len(measurements) != 1:
         raise ValueError("loudnorm input measurement missing or ambiguous")
     record = measurements[0]
+    # Short or silent tracks can have a usable input peak even when FFmpeg
+    # cannot measure integrated loudness. Accept its coherent sentinel
+    # record while continuing to reject isolated nonfinite metrics.
+    unmeasured_lufs = (record["input_i"] == "-inf"
+                       and record.get("output_i") == "-inf"
+                       and record.get("target_offset") == "inf")
+    silent_peak = (unmeasured_lufs and record.get("input_tp") == "-inf"
+                   and record.get("output_tp") == "-inf")
     # A valid input_i alongside corrupt auxiliary loudnorm measurements is
     # not a trustworthy first-pass result. Validate the complete measurement
     # instead of silently accepting NaN/Infinity or impossible loudness data.
@@ -598,6 +732,8 @@ def _loudnorm_measurements(log):
                                 ("input_lra", 0, 100),
                                 ("input_thresh", -100, 30),
                                 ("output_i", -100, 30)):
+        if (field == "output_i" and unmeasured_lufs) or (field == "input_tp" and silent_peak):
+            continue
         raw = record.get(field)
         if (type(raw) is not str or not re.fullmatch(
                 r"[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)", raw)):
@@ -612,7 +748,8 @@ def _loudnorm_measurements(log):
                                 ("output_lra", 0, 100),
                                 ("output_thresh", -100, 30),
                                 ("target_offset", -100, 100)):
-        if field not in record:
+        if (field not in record or (field == "target_offset" and unmeasured_lufs)
+                or (field == "output_tp" and silent_peak)):
             continue
         raw = record[field]
         if (type(raw) is not str or not re.fullmatch(
@@ -624,6 +761,8 @@ def _loudnorm_measurements(log):
     if ("normalization_type" in record
             and record["normalization_type"] not in ("dynamic", "linear")):
         raise ValueError("invalid loudnorm normalization_type")
+    if unmeasured_lufs:
+        return None, -math.inf if silent_peak else float(record["input_tp"])
     value = record["input_i"]
     if type(value) is not str or not re.fullmatch(
             r"[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)", value):
@@ -636,7 +775,10 @@ def _loudnorm_measurements(log):
 
 def _integrated_lufs_from_loudnorm(log):
     """Backward-compatible helper for LUFS-only callers and tests."""
-    return _loudnorm_measurements(log)[0]
+    integrated, _ = _loudnorm_measurements(log)
+    if integrated is None:
+        raise ValueError("loudnorm integrated loudness is unavailable")
+    return integrated
 
 
 def inspect(path, *, require_audio=True, sample_seconds=8, full_decode=False,
@@ -759,13 +901,31 @@ def inspect(path, *, require_audio=True, sample_seconds=8, full_decode=False,
     # Detection filters must observe events shorter than the caller's
     # requested maximum. Fixed 1s/2s filter minima silently ignored
     # sub-threshold defects even when the quality gate was stricter.
-    # A 1ms floor bounds diagnostic volume for a zero-second tolerance.
+    # Video detection retains its 1ms floor. Audio can have valid shorter
+    # intervals and needs a floor based on the decoded stream's sample rate.
     black_detect_seconds = (1.0 if max_black_seconds is None else
                             min(1.0, max(0.001, max_black_seconds)))
     silence_detect_seconds = (2.0 if max_silence_seconds is None else
-                              min(2.0, max(0.001, max_silence_seconds)))
+                              min(2.0, max_silence_seconds))
     freeze_detect_seconds = (2.0 if max_freeze_seconds is None else
                              min(2.0, max(0.001, max_freeze_seconds)))
+    black_tail_minimum = black_detect_seconds if max_black_seconds is not None else None
+    black_metadata = "," + _BLACK_METADATA_FILTERS if black_tail_minimum is not None else ""
+
+    def video_filters(black_seconds, fps, *, bridge_sample_windows=False):
+        freeze_seconds = freeze_detect_seconds
+        if max_freeze_seconds is not None and fps is not None:
+            # FFmpeg compares frame timestamps. At the end of a stream the
+            # last frame can remain visible for a nominal frame period after its PTS.
+            # Detect early enough to measure through EOF, then apply the
+            # caller's original limit to the measured interval.
+            freeze_seconds = min(freeze_seconds, max(0.001, max_freeze_seconds - 1 / fps))
+        if bridge_sample_windows:
+            freeze_seconds = min(freeze_seconds, sample_seconds / 2)
+        return (f"blackdetect=d={black_seconds:.6f}:pix_th=0.10:pic_th=0.98,"
+                f"freezedetect=n=-60dB:d={freeze_seconds:.6f}{black_metadata}")
+
+    check_sample_continuity = max_freeze_seconds is not None and not full_signal_scan
     target = Path(path)
     try:
         exists = target.is_file()
@@ -781,7 +941,9 @@ def inspect(path, *, require_audio=True, sample_seconds=8, full_decode=False,
         return failure("EXPORT_VERIFY_FAILED", "動画ファイルを読み取れません")
 
     try:
-        probe = run(["ffprobe", "-v", "error", "-show_entries",
+        # A video track can start after FFprobe's default analysis window.
+        # Let it inspect up to 15 seconds of media within the existing timeout.
+        probe = run(["ffprobe", "-v", "error", "-analyzeduration", "15000000", "-show_entries",
                      "format=duration,start_time,nb_streams,size:stream=index,codec_type,codec_name,width,height,avg_frame_rate,sample_rate,channels,duration,start_time,nb_frames,time_base:stream_disposition=attached_pic",
                      "-of", "json", str(target)], 15)
     except FileNotFoundError:
@@ -1008,6 +1170,15 @@ def inspect(path, *, require_audio=True, sample_seconds=8, full_decode=False,
          "sample_rate": int(stream["sample_rate"]) if "sample_rate" in stream else None,
          "channels": stream.get("channels")}
         for i, stream in enumerate(audios)]
+    # FFmpeg expresses the filter duration in microseconds and converts it
+    # to samples. A zero-sample minimum can shift the reported start by one
+    # sample. Use one sample for submillisecond gates, retaining the existing
+    # 1ms floor for longer limits and the diagnostic output/event caps.
+    short_silence_gate = max_silence_seconds is not None and max_silence_seconds < 0.001
+    silence_floors = []
+    for details in audio_details:
+        sample_rate = details["sample_rate"]
+        silence_floors.append(1 / sample_rate if short_silence_gate and sample_rate else 0.001)
     issues = []
     if expected_video_streams is not None and len(videos) != expected_video_streams:
         issues.append({"code": "EXPORT_VIDEO_STREAM_COUNT_MISMATCH",
@@ -1019,7 +1190,8 @@ def inspect(path, *, require_audio=True, sample_seconds=8, full_decode=False,
                        "actual": len(audios)})
     # Expectations apply to every track. Missing metadata cannot prove a match.
     for ordinal, details in enumerate(video_details):
-        if expected_video_frames is not None and details["reported_frames"] != expected_video_frames:
+        if (not full_decode and expected_video_frames is not None
+                and details["reported_frames"] != expected_video_frames):
             issues.append({
                 "code": ("EXPORT_VIDEO_FRAME_COUNT_UNKNOWN"
                          if details["reported_frames"] is None
@@ -1080,14 +1252,18 @@ def inspect(path, *, require_audio=True, sample_seconds=8, full_decode=False,
     # An exported file can decode correctly while being truncated or longer
     # than the edit plan. This is an error only when the caller supplied an
     # explicit expected duration, with a bounded tolerance.
-    if (expected_duration_seconds is not None and
-            abs(duration - expected_duration_seconds) > duration_tolerance_seconds):
-        issues.append({
-            "code": "EXPORT_DURATION_MISMATCH", "severity": "error",
-            "expected_duration_seconds": expected_duration_seconds,
-            "actual_duration_seconds": duration,
-            "difference_seconds": round(duration - expected_duration_seconds, 6),
-            "tolerance_seconds": duration_tolerance_seconds})
+    # Compare the reported decimal times without binary float subtraction
+    # so a difference exactly at the tolerance is accepted.
+    exact_duration = Fraction(str(duration))
+    if expected_duration_seconds is not None:
+        difference = exact_duration - Fraction(str(expected_duration_seconds))
+        if abs(difference) > Fraction(str(duration_tolerance_seconds)):
+            issues.append({
+                "code": "EXPORT_DURATION_MISMATCH", "severity": "error",
+                "expected_duration_seconds": expected_duration_seconds,
+                "actual_duration_seconds": duration,
+                "difference_seconds": round(float(difference), 6),
+                "tolerance_seconds": duration_tolerance_seconds})
     # Multiple output tracks may intentionally differ, so surface format
     # inconsistencies as QA warnings rather than rejecting the export.
     dimensions = {f'{v["width"]}x{v["height"]}' for v in video_details
@@ -1122,48 +1298,49 @@ def inspect(path, *, require_audio=True, sample_seconds=8, full_decode=False,
                                field: sorted(values)})
     # A successful tail decode only proves that some samples exist in the
     # final window. Track metadata can reveal an earlier end within it.
+    tail_tolerance = Fraction("0.05") if require_tracks_to_end else 1
+    exact_container_start = Fraction(str(container_start))
     for kind, tracks in (("video", videos), ("audio", audios)):
         for ordinal, stream in enumerate(tracks):
             track_duration = _optional_stream_time(stream.get("duration"))
             track_start = _optional_stream_time(stream.get("start_time"), signed=True)
             # An unknown track origin is not evidence that the track starts
             # at the container origin. Avoid invented end/gap warnings.
-            if track_start is not None:
-                track_start -= container_start
-            if require_tracks_to_end and (track_start is None or track_duration is None):
+            offset = (Fraction(str(track_start)) - exact_container_start
+                      if track_start is not None else None)
+            if require_tracks_to_end and (offset is None or track_duration is None):
                 issues.append({"code": "EXPORT_STREAM_TAIL_UNVERIFIABLE",
                                "severity": "error", "stream_type": kind,
                                "stream_ordinal": ordinal})
-            if track_start is not None and track_start > 1.0:
+            if offset is not None and offset > 1:
                 issues.append({"code": "EXPORT_STREAM_STARTS_LATE",
                                "severity": "warning", "stream_type": kind,
                                "stream_ordinal": ordinal,
-                               "missing_head_seconds": round(track_start, 3)})
-            if track_start is not None and track_start < -1.0:
+                               "missing_head_seconds": round(float(offset), 3)})
+            if offset is not None and offset < -1:
                 # Negative preroll is allowed, but excessive offsets should
                 # be visible to the unattended editor as a QA warning.
                 issues.append({"code": "EXPORT_STREAM_STARTS_BEFORE_CONTAINER",
                                "severity": "warning", "stream_type": kind,
                                "stream_ordinal": ordinal,
-                               "preroll_seconds": round(-track_start, 3)})
-            if track_duration is not None and track_start is not None:
-                if track_start + track_duration > duration + 1.0:
+                               "preroll_seconds": round(float(-offset), 3)})
+            if track_duration is not None and offset is not None:
+                missing = exact_duration - offset - Fraction(str(track_duration))
+                if missing < -1:
                     issues.append({"code": "EXPORT_STREAM_EXCEEDS_CONTAINER",
                                    "severity": "warning", "stream_type": kind,
                                    "stream_ordinal": ordinal,
-                                   "excess_seconds": round(
-                                       track_start + track_duration - duration, 3)})
-                missing = duration - (track_start + track_duration)
+                                   "excess_seconds": round(float(-missing), 3)})
                 # A caller requiring end coverage must not accept a truncated
                 # final half-second simply because the advisory threshold was
                 # historically one second. Allow 50 ms of timestamp/encoder
                 # rounding; keep the one-second threshold for default warnings.
-                if missing > (0.05 if require_tracks_to_end else 1.0):
+                if missing > tail_tolerance:
                     issues.append({"code": "EXPORT_STREAM_ENDS_EARLY",
                                    "severity": "error" if require_tracks_to_end else "warning",
                                    "stream_type": kind,
                                    "stream_ordinal": ordinal,
-                                   "missing_tail_seconds": round(missing, 3)})
+                                   "missing_tail_seconds": round(float(missing), 3)})
     # Signal detectors only examine *decoded* frames/samples. If every
     # declared track starts late or ends early, the missing head/tail cannot
     # produce blackdetect/silencedetect events. A strict quality gate must
@@ -1243,6 +1420,11 @@ def inspect(path, *, require_audio=True, sample_seconds=8, full_decode=False,
         starts.append((duration - sample_seconds) / 2)
     if duration > sample_seconds:
         starts.append(max(0.0, duration - sample_seconds))
+    if videos and check_sample_continuity:
+        # A window across a nearly touching pair can prove a freeze crosses
+        # the seam. Merging solely on adjacent timestamps would also join cuts.
+        starts.extend((left + right) / 2 for left, right in zip(starts, starts[1:])
+                      if sample_seconds / 2 < right - left <= sample_seconds)
     # A brief secondary track can fall entirely between the three regular
     # windows. When its validated timing is known, add one bounded targeted
     # window rather than falsely certifying a track that was never decoded.
@@ -1271,6 +1453,16 @@ def inspect(path, *, require_audio=True, sample_seconds=8, full_decode=False,
         starts.append(window)
     # Identical targeted windows must not consume duplicate FFmpeg work.
     starts = sorted(set(starts))
+    # When neighbouring windows meet, neither fragment needs to exceed
+    # the limit on its own. Keep short fragments and apply the threshold
+    # once to the merged interval. Disjoint windows still cannot prove
+    # continuity across unsampled time.
+    adjacent_samples = (not full_signal_scan
+                        and any(right - left <= sample_seconds + 0.000001
+                                for left, right in zip(starts, starts[1:])))
+    sample_black_seconds = (0.001 if adjacent_samples and max_black_seconds is not None
+                            else black_detect_seconds)
+    sample_black_tail_minimum = sample_black_seconds if black_tail_minimum is not None else None
     samples = []
     black_frames = []
     frozen_frames = []
@@ -1284,6 +1476,7 @@ def inspect(path, *, require_audio=True, sample_seconds=8, full_decode=False,
     # A track outside all chosen windows must not be silently certified.
     sampled_tracks = set()
     sample_counts = {}
+    latest_video_start = max((video["start_seconds"] or 0 for video in video_details), default=0)
 
     def record_signal(kind, event, code, destination):
         records = signal_records[kind]
@@ -1293,11 +1486,17 @@ def inspect(path, *, require_audio=True, sample_seconds=8, full_decode=False,
         # A new interval can bridge two previously disjoint detections.
         # Expand until the union is stable (transitive overlap).
         while True:
-            additional = [(stored, issue) for stored, issue in records
-                          if stored["stream_ordinal"] == event["stream_ordinal"]
-                          and not any(stored is prior for prior, _ in matches)
-                          and stored["video_start_seconds"] <= end
-                          and start <= stored["video_end_seconds"]]
+            additional = []
+            for stored, issue in records:
+                if (stored["stream_ordinal"] != event["stream_ordinal"]
+                        or any(stored is prior for prior, _ in matches)):
+                    continue
+                overlap = (min(stored["video_end_seconds"], end)
+                           - max(stored["video_start_seconds"], start))
+                # The frame at an FFmpeg freeze_end can also start the next
+                # freeze. Touching timestamps alone do not prove it is the same image.
+                if overlap > 0 or (overlap == 0 and kind != "freeze"):
+                    additional.append((stored, issue))
             if not additional:
                 break
             matches.extend(additional)
@@ -1328,7 +1527,7 @@ def inspect(path, *, require_audio=True, sample_seconds=8, full_decode=False,
         for target in (anchor_event, anchor_issue):
             target["video_start_seconds"] = round(start, 6)
             target["video_end_seconds"] = round(end, 6)
-            target["duration_seconds"] = round(end - start, 3)
+            target["duration_seconds"] = round(end - start, 6)
         return True
     # Per-command timeouts alone allow up to 32 slow subprocesses. Bound
     # the complete synchronous sampling pass to two minutes.
@@ -1337,6 +1536,8 @@ def inspect(path, *, require_audio=True, sample_seconds=8, full_decode=False,
         length = min(float(sample_seconds), duration - start)
         if length <= 0:
             continue
+        seek_seconds = format(start, ".6f")
+        sample_length = format(length, ".6f")
         samples.append({"start_seconds": round(start, 6), "duration_seconds": round(length, 6)})
         # A successful first track cannot certify another broken track.
         for kind, ordinal, stream in (
@@ -1365,22 +1566,43 @@ def inspect(path, *, require_audio=True, sample_seconds=8, full_decode=False,
             # known stream start as black/silent/frozen media.
             signal_active_start = (max(0.0, relative_start - start)
                                    if track_start is not None else 0.0)
+            sample_silence_seconds = silence_detect_seconds
+            if kind == "audio":
+                silence_floor = silence_floors[ordinal]
+                sample_silence_seconds = max(silence_floor, silence_detect_seconds)
+                if max_silence_seconds is not None and not full_signal_scan:
+                    active_length = signal_window_length - signal_active_start
+                    window_minimum = 0 if adjacent_samples else active_length / 2
+                    sample_silence_seconds = max(silence_floor,
+                                                 min(silence_detect_seconds, window_minimum))
             # Keep the decode check and add non-blocking signal hints. The
             # filters emit bounded info logs for the sampled windows only.
             signal_filter = (
-                f"blackdetect=d={black_detect_seconds:.6f}:pix_th=0.10:pic_th=0.98,"
-                f"freezedetect=n=-60dB:d={freeze_detect_seconds:.6f}"
-                if kind == "video" else
-                f"silencedetect=noise=-50dB:d={silence_detect_seconds:.6f},"
-                "astats=metadata=0:reset=0")
-            command = ["ffmpeg", "-hide_banner", "-nostdin", "-nostats",
-                       "-v", "info", "-xerror", "-ss", format(start, ".6f"),
-                       "-i", str(target), "-t", format(length, ".6f"),
-                       "-map", (f"0:{stream['index']}" if kind == "video" and has_cover_art
-                                else f"0:v:{ordinal}" if kind == "video"
-                                else f"0:a:{ordinal}"),
-                       "-vf" if kind == "video" else "-af", signal_filter,
-                       "-abort_on", "empty_output+empty_output_stream", "-f", "null", "-"]
+                video_filters(sample_black_seconds, video_details[ordinal]["fps"],
+                              bridge_sample_windows=check_sample_continuity) if kind == "video" else
+                "astats=metadata=0:reset=0," + _silence_filter(
+                    sample_silence_seconds, compensate_timestamps=max_silence_seconds is not None))
+            command = ["ffmpeg", "-hide_banner", "-nostdin", "-nostats", "-v", "info", "-xerror"]
+            # Input seeks before a video track starts can jump to its first
+            # keyframe and skip the earlier audio. Decode from the start for
+            # those windows and trim before measuring, retaining window-relative PTS.
+            if kind == "audio" and start + signal_active_start < latest_video_start:
+                end_seconds = format(start + length, ".6f")
+                signal_filter = (f"atrim=start={seek_seconds}:end={end_seconds},"
+                                 f"asetpts=PTS-{seek_seconds}/TB,{signal_filter}")
+            else:
+                command.extend(("-ss", seek_seconds))
+                if kind == "audio":
+                    # Output -t cuts after filters have seen the final decoded
+                    # packet. Trim its samples before measuring peaks or silence.
+                    signal_filter = f"atrim=end={sample_length},{signal_filter}"
+            command.extend([
+                "-i", str(target), "-t", sample_length,
+                "-map", (f"0:{stream['index']}" if kind == "video" and has_cover_art
+                         else f"0:v:{ordinal}" if kind == "video"
+                         else f"0:a:{ordinal}"),
+                "-vf" if kind == "video" else "-af", signal_filter,
+                "-abort_on", "empty_output+empty_output_stream", "-f", "null", "-"])
             remaining = sample_deadline - time.monotonic()
             if remaining <= 0:
                 return failure("EXPORT_DECODE_TIMEOUT", "動画サンプルの総検証時間を超えました")
@@ -1390,6 +1612,9 @@ def inspect(path, *, require_audio=True, sample_seconds=8, full_decode=False,
                 return failure("FFMPEG_UNAVAILABLE", "ffmpegが見つかりません")
             except subprocess.TimeoutExpired:
                 return failure("EXPORT_DECODE_TIMEOUT", "動画サンプルのデコードが時間切れです")
+            except _BlackMetadataError:
+                return failure("EXPORT_BLACK_SIGNAL_METADATA_INVALID",
+                               "黒画面のフレームメタデータを確認できません")
             except (OSError, UnicodeDecodeError):
                 return failure("EXPORT_DECODE_FAILED", "ffmpegの出力を読み取れません")
             if decoded.returncode:
@@ -1421,7 +1646,8 @@ def inspect(path, *, require_audio=True, sample_seconds=8, full_decode=False,
                         "silent_channels": sorted(
                             channel for channel, value in channel_peaks.items()
                             if value == -math.inf)})
-                overall_silent = _audio_overall_silent(decoded.stderr or "")
+                overall_peak = _audio_overall_peak(decoded.stderr or "")
+                overall_silent = overall_peak == -math.inf
                 complete_channels = (channel_peaks and declared_channels is not None
                                      and set(channel_peaks) ==
                                      set(range(1, declared_channels + 1)))
@@ -1486,17 +1712,15 @@ def inspect(path, *, require_audio=True, sample_seconds=8, full_decode=False,
                         "sample_start_seconds": round(start, 6),
                         "declared_channels": declared_channels})
                 if max_stereo_imbalance_db is not None and declared_channels == 2:
-                    if set(channel_peaks) != {1, 2}:
+                    if (not complete_channels or invalid_headers
+                            or observed_headers != channel_peaks.keys()):
                         issues.append({
                             "code": "EXPORT_SAMPLE_STEREO_METRICS_UNAVAILABLE",
                             "severity": "error", "stream_ordinal": ordinal,
                             "sample_start_seconds": round(start, 6)})
                     else:
                         left, right = channel_peaks[1], channel_peaks[2]
-                        delta = (abs(left - right)
-                                 if math.isfinite(left) and math.isfinite(right)
-                                 else 0.0 if left == right == -math.inf
-                                 else math.inf)
+                        delta = _stereo_peak_difference(left, right)
                         if delta > max_stereo_imbalance_db:
                             issues.append({
                                 "code": "EXPORT_SAMPLE_STEREO_IMBALANCE_EXCEEDED",
@@ -1523,12 +1747,16 @@ def inspect(path, *, require_audio=True, sample_seconds=8, full_decode=False,
                                          (complete_channels and all(
                                              value == -math.inf for value in
                                              channel_peaks.values()))) else None)
-                    if measured_peak is None:
+                    ceiling_unverifiable = (max_audio_peak_dbfs is not None and
+                                            overall_peak is None and
+                                            not (complete_channels and not invalid_headers and
+                                                 observed_headers == channel_peaks.keys()))
+                    if measured_peak is None or ceiling_unverifiable:
                         issues.append({
                             "code": "EXPORT_SAMPLE_AUDIO_PEAK_UNVERIFIABLE",
                             "severity": "error", "stream_ordinal": ordinal,
                             "sample_start_seconds": round(start, 6)})
-                    else:
+                    if measured_peak is not None:
                         if (min_audio_peak_dbfs is not None and
                                 measured_peak < min_audio_peak_dbfs):
                             issues.append({
@@ -1561,6 +1789,13 @@ def inspect(path, *, require_audio=True, sample_seconds=8, full_decode=False,
                                        "severity": "warning", **peak_event})
             # Black/silent stretches can be intentional (e.g. a fade). Report
             # them as warnings, not as proof of an invalid export.
+            # Both video filters report timestamps from the seek rounded to
+            # the stream time base. Use the same origin before merging with
+            # full-scan intervals to avoid inventing extra signal duration.
+            signal_offset = (_sample_seek_offset(seek_seconds, container_start, stream.get("time_base"))
+                             if kind == "video" else start)
+            filter_window_end = start + signal_window_length - signal_offset
+            filter_window_start = start + signal_active_start - signal_offset
             start_name, end_name = (("black_start", "black_end") if kind == "video"
                                     else ("silence_start", "silence_end"))
             if _invalid_signal_labels(decoded.stderr or "", start_name, end_name):
@@ -1570,7 +1805,7 @@ def inspect(path, *, require_audio=True, sample_seconds=8, full_decode=False,
                     "stream_ordinal": ordinal,
                     "sample_start_seconds": round(start, 6)})
             if _invalid_signal_timestamps(decoded.stderr or "", start_name, end_name,
-                                          signal_window_length):
+                                          filter_window_end):
                 issues.append({
                     "code": "EXPORT_SAMPLE_SIGNAL_TIMESTAMP_INVALID",
                     "severity": "error", "stream_type": kind,
@@ -1596,17 +1831,19 @@ def inspect(path, *, require_audio=True, sample_seconds=8, full_decode=False,
                     "stream_ordinal": ordinal,
                     "sample_start_seconds": round(start, 6)})
             for signal_start, signal_end in _signal_ranges(
-                    decoded.stderr or "", start_name, end_name, signal_window_length):
-                signal_start = max(signal_start, signal_active_start)
+                    decoded.stderr or "", start_name, end_name, filter_window_end,
+                    black_tail_start=getattr(decoded, "black_tail_start", None),
+                    black_tail_minimum=sample_black_tail_minimum):
+                signal_start = max(signal_start, filter_window_start)
                 if signal_start >= signal_end:
                     continue
                 event = {"sample_start_seconds": round(start, 6),
                          "stream_ordinal": ordinal,
                          "filter_start_seconds": round(signal_start, 3),
                          "filter_end_seconds": round(signal_end, 3),
-                          "video_start_seconds": round(start + signal_start, 6),
-                          "video_end_seconds": round(start + signal_end, 6),
-                         "duration_seconds": round(signal_end - signal_start, 3)}
+                         "video_start_seconds": round(signal_offset + signal_start, 6),
+                         "video_end_seconds": round(signal_offset + signal_end, 6),
+                         "duration_seconds": round(signal_end - signal_start, 6)}
                 if kind == "video":
                     if not record_signal("video", event, "EXPORT_SAMPLE_BLACK_FRAMES",
                                          black_frames):
@@ -1627,7 +1864,7 @@ def inspect(path, *, require_audio=True, sample_seconds=8, full_decode=False,
                         "sample_start_seconds": round(start, 6)})
                 if _invalid_signal_timestamps(
                         decoded.stderr or "", "freeze_start", "freeze_end",
-                        signal_window_length):
+                        filter_window_end):
                     issues.append({
                         "code": "EXPORT_SAMPLE_SIGNAL_TIMESTAMP_INVALID",
                         "severity": "error", "stream_type": kind,
@@ -1656,17 +1893,17 @@ def inspect(path, *, require_audio=True, sample_seconds=8, full_decode=False,
                         "sample_start_seconds": round(start, 6)})
                 for freeze_start, freeze_end in _signal_ranges(
                         decoded.stderr or "", "freeze_start", "freeze_end",
-                        signal_window_length):
-                    freeze_start = max(freeze_start, signal_active_start)
+                        filter_window_end):
+                    freeze_start = max(freeze_start, filter_window_start)
                     if freeze_start >= freeze_end:
                         continue
                     event = {"sample_start_seconds": round(start, 6),
                              "stream_ordinal": ordinal,
                              "filter_start_seconds": round(freeze_start, 3),
                              "filter_end_seconds": round(freeze_end, 3),
-                              "video_start_seconds": round(start + freeze_start, 6),
-                              "video_end_seconds": round(start + freeze_end, 6),
-                             "duration_seconds": round(freeze_end - freeze_start, 3)}
+                             "video_start_seconds": round(signal_offset + freeze_start, 6),
+                             "video_end_seconds": round(signal_offset + freeze_end, 6),
+                             "duration_seconds": round(freeze_end - freeze_start, 6)}
                     if not record_signal("freeze", event, "EXPORT_SAMPLE_FROZEN_FRAMES",
                                          frozen_frames):
                         return failure("EXPORT_SIGNAL_LIMIT",
@@ -1681,24 +1918,35 @@ def inspect(path, *, require_audio=True, sample_seconds=8, full_decode=False,
                                "stream_ordinal": ordinal})
     full_decode_ok = False
     full_signal_scan_ok = False
+    full_audio_peaks = []
+    full_stereo_peaks = []
     if full_decode and videos:
         full_decode_ok = True
-        # -map 0:v / 0:a checks every video/audio stream, not only stream 0.
+        # Normally map every track of each kind in one pass. A frame-count
+        # requirement needs separate video outputs because FFmpeg publishes
+        # the progress frame count only for the first video output stream.
         # No signal filters are used here: sample-only diagnostics above remain
         # bounded, and full-file stderr is restricted to decoding errors.
         timeout = min(900, max(60, int(math.ceil(duration * 4))))
         # Both video and audio share a single full-decode budget.
         full_deadline = time.monotonic() + 900
-        for kind, present in (("video", bool(videos)), ("audio", bool(audios))):
-            if not present:
-                continue
-            mapping_args = ["-map", "0:v" if kind == "video" else "0:a"]
-            if kind == "video" and has_cover_art:
-                mapping_args = [part for stream in videos
-                                for part in ("-map", f"0:{stream['index']}")]
+        if expected_video_frames is not None:
+            decode_tracks = [
+                ("video", ordinal, ["-map", f"0:{stream['index']}" if has_cover_art else f"0:v:{ordinal}"])
+                for ordinal, stream in enumerate(videos)
+            ]
+        else:
+            video_mapping = (["-map", "0:v"] if not has_cover_art else
+                             [part for stream in videos for part in ("-map", f"0:{stream['index']}")])
+            decode_tracks = [("video", None, video_mapping)]
+        if audios:
+            decode_tracks.append(("audio", None, ["-map", "0:a"]))
+        for kind, ordinal, mapping_args in decode_tracks:
+            progress_args = (["-fps_mode", "passthrough", "-stats_period", "900", "-progress", "pipe:1"]
+                             if ordinal is not None else [])
             command = ["ffmpeg", "-hide_banner", "-nostdin", "-nostats",
                        "-v", "error", "-xerror", "-i", str(target),
-                       *mapping_args,
+                       *mapping_args, *progress_args,
                        # Every mapped stream must produce decoded output. A
                        # populated first track must not hide an empty second.
                        "-abort_on", "empty_output+empty_output_stream",
@@ -1728,6 +1976,17 @@ def inspect(path, *, require_audio=True, sample_seconds=8, full_decode=False,
                 issues.append({"code": "EXPORT_FULL_DECODE_FAILED",
                                "severity": "error", "stream_type": kind,
                                "details": (decoded.stderr or "")[-500:]})
+                continue
+            if ordinal is not None:
+                actual_frames = _final_video_frame_count(decoded.stdout)
+                video_details[ordinal]["decoded_frames"] = actual_frames
+                if actual_frames != expected_video_frames:
+                    issues.append({
+                        "code": ("EXPORT_VIDEO_FRAME_COUNT_UNKNOWN" if actual_frames is None
+                                 else "EXPORT_VIDEO_FRAME_COUNT_MISMATCH"),
+                        "severity": "error", "stream_type": kind, "stream_ordinal": ordinal,
+                        "basis": "decoded", "expected": expected_video_frames, "actual": actual_frames,
+                    })
     # Full decode proves stream decodability, but sample-only black/silence
     # filters cannot find a defect entirely between the sample windows.
     # Opt-in full signal scanning runs one bounded filter pass per stream,
@@ -1759,12 +2018,17 @@ def inspect(path, *, require_audio=True, sample_seconds=8, full_decode=False,
                 # The original track start is restored in public video-time
                 # coordinates below (late-starting audio is not at t=0).
                 filters = (
-                    "setpts=PTS-STARTPTS,"
-                    f"blackdetect=d={black_detect_seconds:.6f}:pix_th=0.10:pic_th=0.98,"
-                    f"freezedetect=n=-60dB:d={freeze_detect_seconds:.6f}"
-                    if kind == "video" else
-                    "asetpts=PTS-STARTPTS,"
-                    f"silencedetect=noise=-50dB:d={silence_detect_seconds:.6f}")
+                    "setpts=PTS-STARTPTS," + video_filters(black_detect_seconds, video_details[ordinal]["fps"])
+                    if kind == "video" else "asetpts=PTS-STARTPTS")
+                measure_peaks = kind == "audio" and (
+                    max_audio_peak_dbfs is not None or max_stereo_imbalance_db is not None)
+                if measure_peaks:
+                    filters += (",astats=metadata=0:reset=0:"
+                                "measure_overall=none:measure_perchannel=Peak_level")
+                if kind == "audio":
+                    filters += "," + _silence_filter(
+                        max(silence_floors[ordinal], silence_detect_seconds),
+                        compensate_timestamps=max_silence_seconds is not None)
                 selector = (f"0:{stream['index']}" if kind == "video" and has_cover_art
                             else f"0:v:{ordinal}" if kind == "video"
                             else f"0:a:{ordinal}")
@@ -1783,6 +2047,9 @@ def inspect(path, *, require_audio=True, sample_seconds=8, full_decode=False,
                                    "severity": "error", "stream_type": kind,
                                    "stream_ordinal": ordinal})
                     continue
+                except _BlackMetadataError:
+                    return failure("EXPORT_BLACK_SIGNAL_METADATA_INVALID",
+                                   "黒画面のフレームメタデータを確認できません")
                 except (OSError, UnicodeDecodeError):
                     full_signal_scan_ok = False
                     issues.append({"code": "EXPORT_FULL_SIGNAL_FAILED",
@@ -1799,6 +2066,48 @@ def inspect(path, *, require_audio=True, sample_seconds=8, full_decode=False,
                 offset = track_start - container_start
                 active_duration = track_duration
                 diagnostics = (scanned.stderr or "")
+                if measure_peaks:
+                    channels = audio_details[ordinal]["channels"]
+                    peaks = _audio_channel_peaks(diagnostics)
+                    headers, invalid_headers = _audio_channel_headers(diagnostics)
+                    complete = (channels is not None and bool(peaks) and not invalid_headers
+                                and headers == set(range(1, channels + 1)) == peaks.keys()
+                                and not _invalid_audio_peak_metrics(diagnostics))
+                    if not complete:
+                        full_signal_scan_ok = False
+                    if max_audio_peak_dbfs is not None:
+                        if not complete:
+                            issues.append({"code": "EXPORT_FULL_AUDIO_PEAK_UNVERIFIABLE",
+                                           "severity": "error", "stream_ordinal": ordinal})
+                        else:
+                            peak = max(peaks.values())
+                            measured = {"stream_ordinal": ordinal,
+                                        "peak_dbfs": peak if math.isfinite(peak) else None}
+                            full_audio_peaks.append(measured)
+                            if peak > max_audio_peak_dbfs:
+                                issues.append({"code": "EXPORT_FULL_AUDIO_PEAK_TOO_HIGH",
+                                               "severity": "error",
+                                               "max_dbfs": max_audio_peak_dbfs, **measured})
+                    if max_stereo_imbalance_db is not None:
+                        if channels != 2 or not complete:
+                            full_signal_scan_ok = False
+                            issues.append({"code": "EXPORT_FULL_STEREO_METRICS_UNAVAILABLE",
+                                           "severity": "error", "stream_ordinal": ordinal,
+                                           "declared_channels": channels})
+                        else:
+                            left, right = peaks[1], peaks[2]
+                            delta = _stereo_peak_difference(left, right)
+                            stereo = {
+                                "stream_ordinal": ordinal,
+                                "left_peak_dbfs": left if math.isfinite(left) else None,
+                                "right_peak_dbfs": right if math.isfinite(right) else None,
+                                "difference_db": round(delta, 3) if math.isfinite(delta) else None,
+                            }
+                            full_stereo_peaks.append(stereo)
+                            if delta > max_stereo_imbalance_db:
+                                issues.append({"code": "EXPORT_FULL_STEREO_IMBALANCE_EXCEEDED",
+                                               "severity": "error",
+                                               "max_db": max_stereo_imbalance_db, **stereo})
                 definitions = ([("black_start", "black_end", "video",
                                  "EXPORT_SAMPLE_BLACK_FRAMES", black_frames),
                                 ("freeze_start", "freeze_end", "freeze",
@@ -1839,8 +2148,19 @@ def inspect(path, *, require_audio=True, sample_seconds=8, full_decode=False,
                                        "severity": "error", "stream_type": kind,
                                        "stream_ordinal": ordinal})
                         continue
+                    if signal_kind == "freeze":
+                        # A continuous scan measures the actual transitions.
+                        # Sample boundaries cannot extend or join those spans.
+                        records = signal_records["freeze"]
+                        for event, issue in records[:]:
+                            if event["stream_ordinal"] == ordinal:
+                                records.remove((event, issue))
+                                frozen_frames.remove(event)
+                                issues.remove(issue)
                     for signal_start, signal_end in _signal_ranges(
-                            diagnostics, start_name, end_name, active_duration):
+                            diagnostics, start_name, end_name, active_duration,
+                            black_tail_start=getattr(scanned, "black_tail_start", None),
+                            black_tail_minimum=black_tail_minimum):
                         if signal_start >= signal_end:
                             continue
                         absolute_start = max(0.0, offset + signal_start)
@@ -1853,12 +2173,10 @@ def inspect(path, *, require_audio=True, sample_seconds=8, full_decode=False,
                                  "filter_end_seconds": round(signal_end, 3),
                                  "video_start_seconds": round(absolute_start, 6),
                                  "video_end_seconds": round(absolute_end, 6),
-                                 "duration_seconds": round(absolute_end - absolute_start, 3)}
+                                 "duration_seconds": round(absolute_end - absolute_start, 6)}
                         if not record_signal(signal_kind, event, issue_code, destination):
                             return failure("EXPORT_SIGNAL_LIMIT",
                                            "全尺信号検出イベント数が上限を超えました")
-            if full_deadline - time.monotonic() <= 0:
-                break
     # Measure integrated loudness over each complete audio track, not a peak
     # sampled from a few windows. This is opt-in because every track requires
     # an additional full-length FFmpeg loudnorm first pass.
@@ -1899,20 +2217,28 @@ def inspect(path, *, require_audio=True, sample_seconds=8, full_decode=False,
                 issues.append({"code": "EXPORT_LOUDNESS_UNVERIFIABLE",
                                "severity": "error", "stream_ordinal": ordinal})
                 continue
-            integrated_loudness.append({"stream_ordinal": ordinal,
-                                        "integrated_lufs": round(lufs, 2)})
-            true_peaks.append({"stream_ordinal": ordinal,
-                               "true_peak_dbtp": round(true_peak, 2)})
-            if min_integrated_lufs is not None and lufs < min_integrated_lufs:
-                issues.append({"code": "EXPORT_LOUDNESS_TOO_QUIET",
-                               "severity": "error", "stream_ordinal": ordinal,
-                               "integrated_lufs": round(lufs, 2),
-                               "minimum_lufs": min_integrated_lufs})
-            if max_integrated_lufs is not None and lufs > max_integrated_lufs:
-                issues.append({"code": "EXPORT_LOUDNESS_TOO_LOUD",
-                               "severity": "error", "stream_ordinal": ordinal,
-                               "integrated_lufs": round(lufs, 2),
-                               "maximum_lufs": max_integrated_lufs})
+            peak_result = {"stream_ordinal": ordinal,
+                           "true_peak_dbtp": round(true_peak, 2) if math.isfinite(true_peak) else None}
+            if true_peak == -math.inf:
+                peak_result["silent"] = True
+            true_peaks.append(peak_result)
+            if lufs is None:
+                if min_integrated_lufs is not None or max_integrated_lufs is not None:
+                    issues.append({"code": "EXPORT_LOUDNESS_UNVERIFIABLE",
+                                   "severity": "error", "stream_ordinal": ordinal})
+            else:
+                integrated_loudness.append({"stream_ordinal": ordinal,
+                                            "integrated_lufs": round(lufs, 2)})
+                if min_integrated_lufs is not None and lufs < min_integrated_lufs:
+                    issues.append({"code": "EXPORT_LOUDNESS_TOO_QUIET",
+                                   "severity": "error", "stream_ordinal": ordinal,
+                                   "integrated_lufs": round(lufs, 2),
+                                   "minimum_lufs": min_integrated_lufs})
+                if max_integrated_lufs is not None and lufs > max_integrated_lufs:
+                    issues.append({"code": "EXPORT_LOUDNESS_TOO_LOUD",
+                                   "severity": "error", "stream_ordinal": ordinal,
+                                   "integrated_lufs": round(lufs, 2),
+                                   "maximum_lufs": max_integrated_lufs})
             if max_true_peak_dbtp is not None and true_peak > max_true_peak_dbtp:
                 issues.append({"code": "EXPORT_TRUE_PEAK_EXCEEDED",
                                "severity": "error", "stream_ordinal": ordinal,
@@ -1928,7 +2254,7 @@ def inspect(path, *, require_audio=True, sample_seconds=8, full_decode=False,
         if threshold is None:
             continue
         for event in signal_events:
-            measured = event["video_end_seconds"] - event["video_start_seconds"]
+            measured = round(event["video_end_seconds"] - event["video_start_seconds"], 6)
             if measured > threshold:
                 issues.append({
                     "code": code, "severity": "error",
@@ -1964,6 +2290,8 @@ def inspect(path, *, require_audio=True, sample_seconds=8, full_decode=False,
                            else None),
             "fps": video_details[0]["fps"] if video_details else None,
             "long_silences": long_silences, "audio_peaks": audio_peaks,
+            "full_audio_peaks": full_audio_peaks,
+            "full_stereo_peaks": full_stereo_peaks,
             "integrated_loudness": integrated_loudness,
             "true_peaks": true_peaks,
             # Highest observed sample peak across every audio track/window.

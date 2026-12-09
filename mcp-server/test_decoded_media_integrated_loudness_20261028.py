@@ -54,6 +54,15 @@ class LoudnessTests(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     qa._integrated_lufs_from_loudnorm(diagnostic)
 
+    def test_inconsistent_unmeasured_loudness_record_does_not_confirm_peak(self):
+        baseline = json.loads(LOUDNORM)
+        baseline.update(input_i="-inf", output_i="-inf", target_offset="inf",
+                        input_tp="-inf", output_tp="-inf")
+        for change in ({"output_i": "-16.00"}, {"target_offset": "0.00"},
+                       {"output_tp": "-1.50"}, {"input_tp": "nan"}):
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                qa._loudnorm_measurements(json.dumps({**baseline, **change}))
+
     def test_loudness_gates_are_opt_in_and_require_full_decode(self):
         with self.assertRaises(ValueError):
             qa.inspect(str(self.video), min_integrated_lufs=-30)
@@ -131,6 +140,41 @@ class LoudnessTests(unittest.TestCase):
 @unittest.skipUnless(shutil.which("ffmpeg") and shutil.which("ffprobe"),
                      "FFmpeg is required for the real loudness integration test")
 class RealLoudnessTests(unittest.TestCase):
+    def test_short_audio_can_be_checked_for_true_peak_without_integrated_lufs(self):
+        with tempfile.TemporaryDirectory() as directory:
+            video = Path(directory) / "short.mp4"
+            subprocess.run(
+                ["ffmpeg", "-hide_banner", "-nostdin", "-loglevel", "error",
+                 "-f", "lavfi", "-i", "color=c=blue:s=160x90:r=24:d=0.25",
+                 "-f", "lavfi", "-i", "sine=frequency=1000:sample_rate=48000:duration=0.25",
+                 "-c:v", "mpeg4", "-c:a", "aac", "-shortest", "-y", str(video)],
+                check=True, capture_output=True, timeout=30)
+            peak_only = qa.inspect(str(video), full_decode=True, max_true_peak_dbtp=0)
+            self.assertTrue(peak_only["passed"], peak_only)
+            self.assertEqual([], peak_only["integrated_loudness"])
+            self.assertGreater(peak_only["true_peaks"][0]["true_peak_dbtp"], -60)
+            combined = qa.inspect(str(video), full_decode=True,
+                                  min_integrated_lufs=-40, max_true_peak_dbtp=-60)
+            self.assertFalse(combined["passed"], combined)
+            self.assertTrue({"EXPORT_LOUDNESS_UNVERIFIABLE", "EXPORT_TRUE_PEAK_EXCEEDED"}
+                            .issubset({issue["code"] for issue in combined["issues"]}),
+                            combined)
+
+    def test_silent_audio_has_no_finite_true_peak_and_satisfies_the_peak_ceiling(self):
+        with tempfile.TemporaryDirectory() as directory:
+            video = Path(directory) / "silence.mp4"
+            subprocess.run(
+                ["ffmpeg", "-hide_banner", "-nostdin", "-loglevel", "error",
+                 "-f", "lavfi", "-i", "color=c=blue:s=160x90:r=24:d=0.5",
+                 "-f", "lavfi", "-i", "anullsrc=r=48000:cl=mono:d=0.5",
+                 "-c:v", "mpeg4", "-c:a", "aac", "-shortest", "-y", str(video)],
+                check=True, capture_output=True, timeout=30)
+            report = qa.inspect(str(video), full_decode=True, max_true_peak_dbtp=-60)
+            self.assertTrue(report["passed"], report)
+            self.assertEqual([{"stream_ordinal": 0, "true_peak_dbtp": None, "silent": True}],
+                             report["true_peaks"])
+            json.dumps(report, allow_nan=False)
+
     def test_sine_audio_is_measured_over_complete_track(self):
         with tempfile.TemporaryDirectory() as directory:
             video = Path(directory) / "sine.mp4"
