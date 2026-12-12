@@ -45,6 +45,39 @@ namespace YMM4McpPlugin
                 "retrying an accepted request must return the original job");
         }
 
+        internal static void CheckRestoreWithMalformedRows(string directory, ExportProjectIdentity source,
+            Action<bool, string> check)
+        {
+            McpSettings.DirectoryPath = directory;
+            var registry = new McpHttpServer();
+            var request = new Dictionary<string, object?> { ["output_path"] = Path.Combine(directory, "export.mp4") };
+            var pending = registry.CreateJob("export", request, "pending", source, out _, out _)!;
+            var finished = registry.CreateJob("export", request, "finished", source, out _, out _)!;
+            registry.UpdateJob(finished, "completed", phase: "verify", progress: 100);
+
+            using var original = JsonDocument.Parse(File.ReadAllText(JobsFilePath));
+            var rows = original.RootElement.EnumerateArray().ToDictionary(row => row.GetProperty("id").GetString()!);
+            var malformed = JsonSerializer.SerializeToElement(new
+            {
+                id = "job_malformed1", kind = "export", status = "queued",
+                idempotencyKey = "malformed", progress = new { percent = 50 }
+            });
+            JobSnapshotSafety.WriteAtomic(JobsFilePath, JsonSerializer.Serialize(new[]
+            {
+                rows[pending.Id], malformed, JsonSerializer.SerializeToElement(42), rows[finished.Id]
+            }));
+
+            var restored = new McpHttpServer();
+            restored.RestorePersistedJobs();
+            check(restored.FindIdempotentJob("pending") is { Status: "interrupted" } resumed &&
+                resumed.Id == pending.Id && resumed.ExportSource == source,
+                "An invalid row must not discard recoverable jobs");
+            check(restored.FindIdempotentJob("finished") is { Status: "completed", Progress: 100 } completed &&
+                completed.Id == finished.Id, "Valid rows after invalid entries must still be restored");
+            check(restored.FindIdempotentJob("malformed") == null && restored._jobs.Count == 2,
+                "Invalid job rows must not enter the registry");
+        }
+
         internal static void CheckResumeHistory(string directory, ExportProjectIdentity source,
             Action<bool, string> check)
         {

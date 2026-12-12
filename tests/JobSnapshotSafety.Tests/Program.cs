@@ -79,6 +79,7 @@ Directory.CreateDirectory(directory);
 try
 {
     McpHttpServer.CheckAcceptance(Path.Combine(directory, "acceptance"), originalExport, Check);
+    McpHttpServer.CheckRestoreWithMalformedRows(Path.Combine(directory, "corrupt-rows"), originalExport, Check);
     McpHttpServer.CheckResumeHistory(Path.Combine(directory, "resume-history"), originalExport, Check);
     McpHttpServer.CheckLegacyResumeHistory(Path.Combine(directory, "legacy-resume"), originalExport, Check);
     McpHttpServer.CheckSnapshotRetention(Path.Combine(directory, "retention"), originalExport, Check);

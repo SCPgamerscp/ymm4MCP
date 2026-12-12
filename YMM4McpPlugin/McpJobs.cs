@@ -142,19 +142,21 @@ namespace YMM4McpPlugin
             try
             {
                 if (!File.Exists(JobsFilePath)) return;
-                var snapshots = JsonSerializer.Deserialize<List<JobSnapshot>>(File.ReadAllText(JobsFilePath), JobJson);
-                if (snapshots == null) return;
+                using var snapshots = JsonDocument.Parse(File.ReadAllText(JobsFilePath));
+                if (snapshots.RootElement.ValueKind == JsonValueKind.Null) return;
                 lock (_jobsLock)
                 {
-                    foreach (var snap in snapshots)
+                    foreach (var row in snapshots.RootElement.EnumerateArray())
                     {
-                        // A corrupt entry must not prevent restoring valid jobs.
-                        if (snap == null || !JobSnapshotSafety.IsRestorable(
-                            snap.Id, snap.Kind, snap.Status, snap.IdempotencyKey)
-                            || _jobs.ContainsKey(snap.Id))
-                            continue;
+                        if (row.ValueKind != JsonValueKind.Object) continue;
                         try
                         {
+                            // Deserialize independently so one corrupt row cannot discard valid jobs.
+                            var snap = row.Deserialize<JobSnapshot>(JobJson);
+                            if (snap == null || !JobSnapshotSafety.IsRestorable(
+                                snap.Id, snap.Kind, snap.Status, snap.IdempotencyKey)
+                                || _jobs.ContainsKey(snap.Id))
+                                continue;
                             var job = snap.ToJob();
                             if (job.Status is "queued" or "running")
                             {
@@ -167,9 +169,9 @@ namespace YMM4McpPlugin
                             if (!string.IsNullOrEmpty(job.IdempotencyKey))
                                 _jobKeys[job.IdempotencyKey] = job.Id;
                         }
-                        catch (Exception)
+                        catch (JsonException)
                         {
-                            // Ignore this malformed snapshot; retain other jobs.
+                            // Ignore this malformed row; retain other jobs.
                         }
                     }
                 }
