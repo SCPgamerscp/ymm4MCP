@@ -16,8 +16,8 @@ class StrictContainerCoverageTests(unittest.TestCase):
         self.path = Path(directory.name) / "export.mp4"
         self.path.write_bytes(b"fake media " * 16)
 
-    def inspect_tracks(self, streams, **options):
-        metadata = {"format": {"duration": "4", "start_time": "0"},
+    def inspect_tracks(self, streams, *, container_start="0", **options):
+        metadata = {"format": {"duration": "4", "start_time": container_start},
                     "streams": streams}
 
         def fake_run(command, timeout):
@@ -104,6 +104,30 @@ class StrictContainerCoverageTests(unittest.TestCase):
             {"codec_type": "video", "start_time": "0.12", "duration": "3.88"}],
             max_black_seconds=0.1)
         self.assertTrue(report["passed"], report)
+
+    def test_coverage_accepts_a_gap_at_the_exact_tolerance(self):
+        cases = (
+            ("head", "10", [{"start_time": "10.15", "duration": "3.85"}], 0.1),
+            ("tail", "0", [{"start_time": "0", "duration": "3.8"}], 0.15),
+            ("internal", "0", [{"start_time": "0", "duration": "2"},
+                               {"start_time": "2.2", "duration": "1.8"}], 0.15),
+        )
+        for gap, origin, intervals, limit in cases:
+            for kind, option in (("video", "max_black_seconds"),
+                                 ("audio", "max_silence_seconds")):
+                with self.subTest(gap=gap, kind=kind):
+                    streams = [{"codec_type": kind, **interval} for interval in intervals]
+                    if kind == "audio":
+                        streams.insert(0, {"codec_type": "video", "start_time": origin, "duration": "4"})
+                    report = self.inspect_tracks(streams, container_start=origin, **{option: limit})
+                    self.assertTrue(report["passed"], report["issues"])
+
+    def test_coverage_rejects_a_gap_just_above_the_tolerance(self):
+        report = self.inspect_tracks([
+            {"codec_type": "video", "start_time": "0", "duration": "3.799999"}],
+            max_black_seconds=0.15)
+        self.assertFalse(report["passed"], report)
+        self.assertIn("EXPORT_VIDEO_TAIL_GAP_EXCEEDED", self.codes(report))
 
 
     def test_video_gap_between_staggered_tracks_is_blocking(self):

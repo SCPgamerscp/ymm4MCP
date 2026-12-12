@@ -1352,15 +1352,18 @@ def inspect(path, *, require_audio=True, sample_seconds=8, full_decode=False,
             ("audio", audios, max_silence_seconds, "EXPORT_AUDIO")):
         if limit is None or not tracks:
             continue
+        # Use the same exact decimal comparisons as the track-tail check.
+        # Binary subtraction can put a gap exactly at the limit above it.
+        gap_tolerance = Fraction(str(limit)) + Fraction("0.05")
         starts_known = [
             _optional_stream_time(track.get("start_time"), signed=True)
             for track in tracks]
         if all(start is not None for start in starts_known):
-            missing_head = min(starts_known) - container_start
-            if missing_head > limit + 0.05:
+            missing_head = Fraction(str(min(starts_known))) - exact_container_start
+            if missing_head > gap_tolerance:
                 issues.append({"code": code_prefix + "_HEAD_GAP_EXCEEDED",
                                "severity": "error",
-                               "missing_head_seconds": round(missing_head, 6),
+                               "missing_head_seconds": round(float(missing_head), 6),
                                "max_seconds": limit})
         ends_known = [
             _optional_stream_time(track.get("duration"))
@@ -1379,31 +1382,30 @@ def inspect(path, *, require_audio=True, sample_seconds=8, full_decode=False,
                                length is None for length in ends_known)})
         if (all(start is not None for start in starts_known)
                 and all(length is not None for length in ends_known)):
-            last_end = max(start - container_start + length
-                           for start, length in zip(starts_known, ends_known))
-            missing_tail = duration - last_end
-            if missing_tail > limit + 0.05:
+            offsets = [Fraction(str(start)) - exact_container_start for start in starts_known]
+            ends = [start + Fraction(str(length)) for start, length in zip(offsets, ends_known)]
+            missing_tail = exact_duration - max(ends)
+            if missing_tail > gap_tolerance:
                 issues.append({"code": code_prefix + "_TAIL_GAP_EXCEEDED",
                                "severity": "error",
-                               "missing_tail_seconds": round(missing_tail, 6),
+                               "missing_tail_seconds": round(float(missing_tail), 6),
                                "max_seconds": limit})
             # Head/tail checks alone miss an empty interval *between*
             # staggered tracks. Merge overlapping track intervals and reject
             # uncovered interior gaps; a different track covering the gap
             # is sufficient, so intentional overlays are not penalized.
             intervals = sorted(
-                (max(0.0, start - container_start),
-                 min(duration, start - container_start + length))
-                for start, length in zip(starts_known, ends_known))
+                (max(0, start), min(exact_duration, end))
+                for start, end in zip(offsets, ends))
             covered_until = intervals[0][1]
             for next_start, next_end in intervals[1:]:
                 gap = next_start - covered_until
-                if gap > limit + 0.05:
+                if gap > gap_tolerance:
                     issues.append({"code": code_prefix + "_INTERNAL_GAP_EXCEEDED",
                                    "severity": "error",
-                                   "gap_start_seconds": round(covered_until, 6),
-                                   "gap_end_seconds": round(next_start, 6),
-                                   "gap_seconds": round(gap, 6),
+                                   "gap_start_seconds": round(float(covered_until), 6),
+                                   "gap_end_seconds": round(float(next_start), 6),
+                                   "gap_seconds": round(float(gap), 6),
                                    "max_seconds": limit})
                 covered_until = max(covered_until, next_end)
     if not videos:
