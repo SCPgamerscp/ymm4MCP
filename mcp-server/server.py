@@ -2387,7 +2387,7 @@ async def dispatch(args: dict) -> Any:
                 max_api_calls=args.get("max_api_calls"))
 
         case "add_script":
-            return await script_guard.apply(args, ymm4_get, add_script)
+            return await run_script(args)
 
         case "plan_edit":
             if args.get("dry_run", True) is not True:
@@ -2423,8 +2423,44 @@ def _script_append_start(plan: dict, args: dict, items: list) -> int | dict:
         return {"success": False, "error_code": "ITEMS_UNAVAILABLE", "error": str(exc)}
 
 
+_active_script: asyncio.Task[dict] | None = None
+
+
+async def run_script(args: dict) -> dict:
+    """Reserve script placement until the active native write has returned."""
+    global _active_script
+    if args.get("dry_run") is True:
+        return await script_guard.apply(args, ymm4_get, add_script)
+    if _active_script is not None:
+        return {"success": False, "error_code": "SCRIPT_IN_PROGRESS", "added": 0,
+                "error": "別の台本を追加中です。先に開始した処理の完了後に再試行してください"}
+
+    stop_requested = asyncio.Event()
+
+    async def apply_script(script, **guards):
+        return await add_script(script, stop_requested=stop_requested, **guards)
+
+    def release_reservation(finished: asyncio.Task[dict]) -> None:
+        global _active_script
+        _active_script = None
+        # A caller that cancelled may no longer be waiting for the result.
+        if not finished.cancelled():
+            finished.exception()
+
+    worker = asyncio.create_task(script_guard.apply(args, ymm4_get, apply_script))
+    _active_script = worker
+    worker.add_done_callback(release_reservation)
+    try:
+        return await asyncio.shield(worker)
+    except asyncio.CancelledError:
+        # Let a dispatched voice request settle, without sending the next line.
+        stop_requested.set()
+        raise
+
+
 async def add_script(args: dict, *, expected_snapshot: str | None = None,
-                     expected_timeline_id: str | None = None) -> dict:
+                     expected_timeline_id: str | None = None,
+                     stop_requested: asyncio.Event | None = None) -> dict:
     """Validate the entire script first; never continue after failed/unknown synthesis."""
     if "dry_run" in args and not isinstance(args["dry_run"], bool):
         raise ValueError("dry_run must be boolean")
@@ -2521,6 +2557,9 @@ async def add_script(args: dict, *, expected_snapshot: str | None = None,
     start_frame_used = frame
     results = []
     for index, line in enumerate(plan["details"]):
+        if stop_requested is not None and stop_requested.is_set():
+            return {"success": False, "error_code": "SCRIPT_CANCELLED",
+                    "added": len(results), "details": results, "rolled_back": False}
         requested_frame = frame
         payload = {"text": line["text"], "character": line["character"], "frame": frame, "layer": line["layer"]}
         if timeline_id is not None:
