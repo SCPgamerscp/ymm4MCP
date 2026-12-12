@@ -31,6 +31,8 @@ python mcp-server/check_keyframe_compat.py --item-id "native:YOUR-TEST-IMAGE" --
 
 スモークテストはZoom/Xの新規追加・同一フレームの値の再編集・削除を実行します。再編集値は元の値の90%（絶対値1以上）または元の値+0.5（絶対値1未満）です。**途中で失敗した場合は、同じプロジェクトを使い続けずバックアップから復元してください。** PASSした後も、コピー側プロジェクトで**プレビューの移動・ズーム、Zoom/Xのキーを追加して同一フレームで値を再編集した後の保存→YMM4で再読込後の再編集値の維持、clearを含む手動確認**を行ってください。これらがすべて成功し、関連PRがmainにマージされた場合にのみ #140 を完了扱いにします。
 
+`clear` の手動確認では、追加したキーが消えたことに加えて、明示キーとは別に保持されていた初期値が同じことも確認します。その初期値が変化したか取得できなくなった場合、プラグインは `KEYFRAME_READBACK_MISMATCH` を返します。
+
 `python -m unittest discover -s mcp-server -p 'test_check_keyframe_compat.py' -v` はHTTPモックによるプロトコルテストです。YMM4実機は使用しません。
 
 
