@@ -1,4 +1,5 @@
 """Preview QA boundaries, decode failures, and position restoration."""
+import asyncio
 import base64
 from io import BytesIO
 import unittest
@@ -56,6 +57,46 @@ class VisualQaTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([i["code"] for i in result["issues"]], ["BLACK_FRAME", "STATIC_PREVIEW", "WHITE_FRAME"])
         self.assertEqual(post.await_args_list[-1].args[1], {"frame": 15, "verify_frame": True})
 
+    async def test_concurrent_visual_qa_cannot_use_a_temporary_playhead_position(self):
+        current_frame = 8
+        image = png("white")
+        restoring = asyncio.Event()
+        allow_restore = asyncio.Event()
+
+        async def position(_path):
+            return {"success": True, "currentFrame": current_frame, "totalFrames": 100}
+
+        async def seek(_path, body, **_kwargs):
+            nonlocal current_frame
+            frame = body["frame"]
+            if frame == 8:
+                restoring.set()
+                await allow_restore.wait()
+            current_frame = frame
+            return {"success": True, "image": image, "currentFrame": frame}
+
+        first = {"action": "visual_qa", "start_frame": 12, "end_frame": 12}
+        second = {"action": "visual_qa", "start_frame": 20, "end_frame": 20}
+        with patch.object(server, "ymm4_get", AsyncMock(side_effect=position)) as get, \
+             patch.object(server, "ymm4_post", AsyncMock(side_effect=seek)) as post:
+            active = asyncio.create_task(server.dispatch(first))
+            try:
+                await asyncio.wait_for(restoring.wait(), timeout=5)
+                overlap = await asyncio.wait_for(server.dispatch(second), timeout=5)
+                self.assertEqual(overlap.get("error_code"), "VISUAL_QA_IN_PROGRESS")
+                self.assertFalse(overlap["success"])
+                self.assertFalse(overlap["passed"])
+                self.assertEqual(get.await_count, 1)
+                self.assertEqual([call.args[1]["frame"] for call in post.await_args_list], [12, 8])
+            finally:
+                allow_restore.set()
+                completed = await asyncio.wait_for(active, timeout=5)
+            self.assertTrue(completed["restored_position"])
+            self.assertEqual(current_frame, 8)
+            retried = await server.dispatch(second)
+            self.assertTrue(retried["restored_position"])
+            self.assertEqual(current_frame, 8)
+
     async def test_failed_capture_is_not_reported_as_pass(self):
         with patch.object(server, "ymm4_get", AsyncMock(return_value={"success": True, "currentFrame": 2})), \
              patch.object(server, "ymm4_post", AsyncMock(side_effect=[{"success": False, "error": "missing"},
@@ -79,6 +120,41 @@ class VisualQaTests(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(result["restored_position"])
             self.assertEqual(result["sample_count"], 0)
             self.assertEqual(post.await_args.args[1], {"frame": 2, "verify_frame": True})
+
+    async def test_qa_gate_requires_the_preview_on_the_inventoried_timeline(self):
+        timeline = "timeline:" + "a" * 32
+        other_timeline = "timeline:" + "b" * 32
+        preview_id = "c" * 32
+        inventory = {"items": [], "count": 0, "timeline_id": timeline}
+        position = {"success": True, "currentFrame": 8, "totalFrames": 100}
+        image = png("red")
+
+        async def seek(_path, payload, **_kwargs):
+            return {"success": True, "currentFrame": payload["frame"],
+                    "preview_timeline_id": preview_id, "image": image}
+
+        cases = [
+            ({"timeline_id": other_timeline, "preview_timeline_id": preview_id}, "PREVIEW_TIMELINE_CHANGED"),
+            ({"preview_timeline_id": preview_id}, "QA_PREVIEW_TIMELINE_UNAVAILABLE"),
+            ({"timeline_id": timeline}, "QA_PREVIEW_TIMELINE_UNAVAILABLE"),
+            ({"timeline_id": timeline, "preview_timeline_id": preview_id}, None),
+        ]
+        for evidence, expected in cases:
+            with self.subTest(evidence=evidence), patch.object(
+                    server, "ymm4_get", AsyncMock(side_effect=[inventory, {**position, **evidence}, inventory])) as get, \
+                 patch.object(server, "ymm4_post", AsyncMock(side_effect=seek)) as post:
+                report = await server.dispatch({"action": "qa_gate", "visual_check": {"end_frame": 0}})
+                if expected is None:
+                    self.assertEqual(report["decision"], "pass")
+                    self.assertEqual(get.await_count, 3)
+                    self.assertEqual([call.args[1]["expected_preview_timeline_id"]
+                                      for call in post.await_args_list], [preview_id, preview_id])
+                else:
+                    self.assertEqual(report.get("error_code"), "QA_CHECK_FAILED")
+                    self.assertEqual(report["details"]["error_code"], expected)
+                    self.assertFalse(report["passed"])
+                    self.assertEqual(get.await_count, 2)
+                    post.assert_not_awaited()
 
     async def test_a_wrong_restore_position_blocks_passing_qa(self):
         with patch.object(server, "ymm4_get", AsyncMock(return_value={"success": True, "currentFrame": 2})), \

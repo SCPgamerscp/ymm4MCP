@@ -28,13 +28,18 @@ namespace YMM4McpPlugin
 
         private static readonly ConditionalWeakTable<object, string> PreviewTimelineIds = new();
 
-        private static string? GetPreviewTimelineId()
+        private static object? GetPreviewTimelineModel()
         {
             var vm = GetMainViewModel();
             var timelineViewModel = vm == null ? null : GetPropObj(vm, "ActiveTimelineViewModel");
-            var timeline = timelineViewModel == null ? null : GetPropObj(timelineViewModel, "timeline");
-            return timeline == null ? null : PreviewTimelineIds.GetValue(timeline, static _ => Guid.NewGuid().ToString("N"));
+            return timelineViewModel == null ? null : GetPropObj(timelineViewModel, "timeline");
         }
+
+        private static string? GetPreviewTimelineId()
+            => GetPreviewTimelineId(GetPreviewTimelineModel());
+
+        private static string? GetPreviewTimelineId(object? timeline)
+            => timeline == null ? null : PreviewTimelineIds.GetValue(timeline, static _ => Guid.NewGuid().ToString("N"));
 
         /// <summary>現在のプレビュー画面をPNG(base64)で返す（GDI PrintWindow方式でDirectX対応）</summary>
         private static object CapturePreview(HttpListenerRequest req, object? expectedPreview = null,
@@ -203,8 +208,9 @@ namespace YMM4McpPlugin
                     object? totalFrames = GetPropValue(preview, "TotalFrames")
                                       ?? GetPropValue(preview, "Duration");
 
+                    var timeline = GetPreviewTimelineModel();
                     return (object)new { success = true, currentFrame = frame, totalFrames,
-                        preview_timeline_id = GetPreviewTimelineId() };
+                        timeline_id = GetTimelineId(timeline), preview_timeline_id = GetPreviewTimelineId(timeline) };
                 });
             }
             catch (Exception ex) { return new { success = false, error = ex.Message }; }
