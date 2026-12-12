@@ -513,16 +513,16 @@ async def _seek_visual_qa_frame(frame: int, timeline_id: str | None) -> dict | N
 _visual_qa_lock = asyncio.Lock()
 
 
-async def run_visual_qa(args: dict) -> dict:
+async def run_visual_qa(args: dict, *, expected_timeline_id: str | None = None) -> dict:
     """Keep another visual QA from sampling or resetting a temporary playhead."""
     if _visual_qa_lock.locked():
         return {"success": False, "passed": False, "error_code": "VISUAL_QA_IN_PROGRESS",
                 "error": "プレビュー検品中です。先に開始した検品の完了後に再試行してください"}
     async with _visual_qa_lock:
-        return await _run_visual_qa(args)
+        return await _run_visual_qa(args, expected_timeline_id)
 
 
-async def _run_visual_qa(args: dict) -> dict:
+async def _run_visual_qa(args: dict, expected_timeline_id: str | None) -> dict:
     scene_id = args.get("scene_id")
     if scene_id is not None:
         if "start_frame" in args or "end_frame" in args:
@@ -560,9 +560,18 @@ async def _run_visual_qa(args: dict) -> dict:
     original = position.get("currentFrame")
     total = position.get("totalFrames")
     timeline_id = position.get("preview_timeline_id")
-    if ("preview_timeline_id" in position and
+    if ((expected_timeline_id is not None or "preview_timeline_id" in position) and
             (not isinstance(timeline_id, str) or re.fullmatch(r"[0-9a-f]{32}", timeline_id) is None)):
-        return {"success": False, "passed": False, "error": "プレビューのタイムラインを確認できません"}
+        return {"success": False, "passed": False, "error_code": "QA_PREVIEW_TIMELINE_UNAVAILABLE",
+                "error": "プレビューのタイムラインを確認できません"}
+    if expected_timeline_id is not None:
+        observed_timeline_id = position.get("timeline_id")
+        if not editing.valid_live_timeline_id(observed_timeline_id):
+            return {"success": False, "passed": False, "error_code": "QA_PREVIEW_TIMELINE_UNAVAILABLE",
+                    "error": "タイムライン一覧とプレビューの対応を確認できません"}
+        if observed_timeline_id != expected_timeline_id:
+            return {"success": False, "passed": False, "error_code": "PREVIEW_TIMELINE_CHANGED",
+                    "error": "タイムライン一覧とプレビューの対象が一致しません"}
     if not isinstance(original, int) or isinstance(original, bool) or original < 0:
         return {"success": False, "passed": False, "error": "元のプレビュー位置が不明です"}
     if isinstance(total, int) and not isinstance(total, bool) and total > 0 and end >= total:
@@ -2331,7 +2340,7 @@ async def dispatch(args: dict) -> Any:
                     raise ValueError(f"{option} requires a valid configuration")
                 criteria[name] = config
                 report = await (asset_qa.inspect_timeline_assets(snapshot, ymm4_get) if name == "assets" else
-                                run_visual_qa(config) if name == "visual" else
+                                run_visual_qa(config, expected_timeline_id=timeline_id) if name == "visual" else
                                 dispatch({"action": "get_info", "sub_action": task, **config}))
                 if not editing.qa_result_confirmed(report):
                     return {"success": False, "passed": False, "error_code": "QA_CHECK_FAILED",

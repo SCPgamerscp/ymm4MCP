@@ -512,6 +512,8 @@ YMM4がタイムラインIDを返す場合、`validate` の結果と `qa_gate` �
 
 `visual_qa` は `start_frame`（既定0）から `end_frame` までを `step_frames`（既定30）間隔で最大40枚シーク・撮影し、元のプレビュー位置に戻します。代わりに `scene_ranges` と `scene_id` を指定すると、該当シーンの半開区間内を検査します。`qa_gate` の `visual_check` でも同じ指定が可能です。 同じMCPサーバーで元の位置への復元が終わる前に別のプレビュー検品を要求すると、`VISUAL_QA_IN_PROGRESS` を返します。RGBの色変化も比較します。ほぼ黒いサンプルを `BLACK_FRAME`、`min_static_frames`（既定60）以上変化が小さい区間を `STATIC_PREVIEW` として報告します。意図した演出の可能性があるため既定は warning です。`black_as_error=true` で黒画面を error にできます。取得失敗や位置の復元失敗時は `success=false`、`passed=false` を返します。サンプルの間のフレームは検査しません。
 
+`qa_gate` の `visual_check` は、アイテム一覧にタイムラインIDがある場合、プレビューが同じタイムラインを参照していることをシーク前に確認します。古いプラグインがプレビュー側のタイムラインIDを返さない場合は、プラグインを更新してから再試行してください。
+
 ---
 
 指定した `end_frame` が間隔に割り切れない場合も最終フレームを追加で撮影します（合計40枚以内）。検出区間の末尾は実際に撮影したフレームを示します。

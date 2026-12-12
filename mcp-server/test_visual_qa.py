@@ -121,6 +121,41 @@ class VisualQaTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(result["sample_count"], 0)
             self.assertEqual(post.await_args.args[1], {"frame": 2, "verify_frame": True})
 
+    async def test_qa_gate_requires_the_preview_on_the_inventoried_timeline(self):
+        timeline = "timeline:" + "a" * 32
+        other_timeline = "timeline:" + "b" * 32
+        preview_id = "c" * 32
+        inventory = {"items": [], "count": 0, "timeline_id": timeline}
+        position = {"success": True, "currentFrame": 8, "totalFrames": 100}
+        image = png("red")
+
+        async def seek(_path, payload, **_kwargs):
+            return {"success": True, "currentFrame": payload["frame"],
+                    "preview_timeline_id": preview_id, "image": image}
+
+        cases = [
+            ({"timeline_id": other_timeline, "preview_timeline_id": preview_id}, "PREVIEW_TIMELINE_CHANGED"),
+            ({"preview_timeline_id": preview_id}, "QA_PREVIEW_TIMELINE_UNAVAILABLE"),
+            ({"timeline_id": timeline}, "QA_PREVIEW_TIMELINE_UNAVAILABLE"),
+            ({"timeline_id": timeline, "preview_timeline_id": preview_id}, None),
+        ]
+        for evidence, expected in cases:
+            with self.subTest(evidence=evidence), patch.object(
+                    server, "ymm4_get", AsyncMock(side_effect=[inventory, {**position, **evidence}, inventory])) as get, \
+                 patch.object(server, "ymm4_post", AsyncMock(side_effect=seek)) as post:
+                report = await server.dispatch({"action": "qa_gate", "visual_check": {"end_frame": 0}})
+                if expected is None:
+                    self.assertEqual(report["decision"], "pass")
+                    self.assertEqual(get.await_count, 3)
+                    self.assertEqual([call.args[1]["expected_preview_timeline_id"]
+                                      for call in post.await_args_list], [preview_id, preview_id])
+                else:
+                    self.assertEqual(report.get("error_code"), "QA_CHECK_FAILED")
+                    self.assertEqual(report["details"]["error_code"], expected)
+                    self.assertFalse(report["passed"])
+                    self.assertEqual(get.await_count, 2)
+                    post.assert_not_awaited()
+
     async def test_a_wrong_restore_position_blocks_passing_qa(self):
         with patch.object(server, "ymm4_get", AsyncMock(return_value={"success": True, "currentFrame": 2})), \
              patch.object(server, "ymm4_post", AsyncMock(side_effect=[
