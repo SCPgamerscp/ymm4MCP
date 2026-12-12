@@ -41,11 +41,11 @@ class ScriptSnapshotTests(unittest.IsolatedAsyncioTestCase):
         post.assert_not_awaited()
 
     async def test_overlapping_appends_cannot_use_the_same_start_frame(self):
-        for cancel_first in (False, True):
-            with self.subTest(cancel_first=cancel_first):
-                await self._check_overlapping_appends(cancel_first)
+        for cancel_first, response_ready in ((False, False), (True, False), (True, True)):
+            with self.subTest(cancel_first=cancel_first, response_ready=response_ready):
+                await self._check_overlapping_appends(cancel_first, response_ready)
 
-    async def _check_overlapping_appends(self, cancel_first):
+    async def _check_overlapping_appends(self, cancel_first, response_ready):
         items = []
         synthesis_started = asyncio.Event()
         allow_synthesis = asyncio.Event()
@@ -81,14 +81,18 @@ class ScriptSnapshotTests(unittest.IsolatedAsyncioTestCase):
                 await asyncio.wait_for(synthesis_started.wait(), timeout=5)
                 if cancel_first:
                     worker = server._active_script
+                    if response_ready:
+                        # Wake the worker before queuing caller cancellation.
+                        allow_synthesis.set()
                     first.cancel()
                     with self.assertRaises(asyncio.CancelledError):
                         await first
                 dry_run = await server.dispatch({**second, "dry_run": True})
                 self.assertTrue(dry_run["success"])
-                overlap = await asyncio.wait_for(server.dispatch(second), timeout=5)
-                self.assertEqual(overlap.get("error_code"), "SCRIPT_IN_PROGRESS")
-                self.assertEqual(overlap["added"], 0)
+                if not response_ready:
+                    overlap = await asyncio.wait_for(server.dispatch(second), timeout=5)
+                    self.assertEqual(overlap.get("error_code"), "SCRIPT_IN_PROGRESS")
+                    self.assertEqual(overlap["added"], 0)
                 host.assert_awaited_once()
             finally:
                 allow_synthesis.set()

@@ -30,7 +30,7 @@ import re
 import struct
 import sys
 from datetime import datetime
-from typing import Any
+from typing import Any, Callable
 from urllib.parse import quote
 import httpx
 from ymm4_connection import connection_settings, advanced_enabled
@@ -2435,32 +2435,36 @@ async def run_script(args: dict) -> dict:
         return {"success": False, "error_code": "SCRIPT_IN_PROGRESS", "added": 0,
                 "error": "別の台本を追加中です。先に開始した処理の完了後に再試行してください"}
 
-    stop_requested = asyncio.Event()
+    # Cancelling a caller awaiting this future marks it cancelled immediately,
+    # even if the caller has not resumed. The worker remains independent.
+    completion = asyncio.get_running_loop().create_future()
 
     async def apply_script(script, **guards):
-        return await add_script(script, stop_requested=stop_requested, **guards)
+        return await add_script(script, stop_requested=completion.cancelled, **guards)
 
     def release_reservation(finished: asyncio.Task[dict]) -> None:
         global _active_script
         _active_script = None
-        # A caller that cancelled may no longer be waiting for the result.
-        if not finished.cancelled():
-            finished.exception()
+        if finished.cancelled():
+            completion.cancel()
+            return
+        error = finished.exception()
+        if completion.done():
+            return
+        if error is not None:
+            completion.set_exception(error)
+        else:
+            completion.set_result(finished.result())
 
     worker = asyncio.create_task(script_guard.apply(args, ymm4_get, apply_script))
     _active_script = worker
     worker.add_done_callback(release_reservation)
-    try:
-        return await asyncio.shield(worker)
-    except asyncio.CancelledError:
-        # Let a dispatched voice request settle, without sending the next line.
-        stop_requested.set()
-        raise
+    return await completion
 
 
 async def add_script(args: dict, *, expected_snapshot: str | None = None,
                      expected_timeline_id: str | None = None,
-                     stop_requested: asyncio.Event | None = None) -> dict:
+                     stop_requested: Callable[[], bool] | None = None) -> dict:
     """Validate the entire script first; never continue after failed/unknown synthesis."""
     if "dry_run" in args and not isinstance(args["dry_run"], bool):
         raise ValueError("dry_run must be boolean")
@@ -2557,7 +2561,7 @@ async def add_script(args: dict, *, expected_snapshot: str | None = None,
     start_frame_used = frame
     results = []
     for index, line in enumerate(plan["details"]):
-        if stop_requested is not None and stop_requested.is_set():
+        if stop_requested is not None and stop_requested():
             return {"success": False, "error_code": "SCRIPT_CANCELLED",
                     "added": len(results), "details": results, "rolled_back": False}
         requested_frame = frame
