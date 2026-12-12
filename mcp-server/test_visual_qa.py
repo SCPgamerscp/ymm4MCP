@@ -106,6 +106,58 @@ class VisualQaTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(result["passed"])
         self.assertEqual(post.await_count, 2)
 
+    async def test_cancelled_visual_qa_waits_for_the_inflight_seek_and_restores(self):
+        for cancelled_during in (12, 8):
+            with self.subTest(cancelled_during=cancelled_during):
+                await self._check_cancelled_visual_qa(cancelled_during)
+
+    async def _check_cancelled_visual_qa(self, cancelled_during):
+        current_frame = 8
+        seeks = []
+        started = asyncio.Event()
+        finish = asyncio.Event()
+        image = png("white")
+
+        async def position(_path):
+            return {"success": True, "currentFrame": current_frame, "totalFrames": 100}
+
+        async def seek(_path, body, **_kwargs):
+            nonlocal current_frame
+            frame = body["frame"]
+            seeks.append(frame)
+            if frame == cancelled_during and not started.is_set():
+                started.set()
+                await finish.wait()
+            current_frame = frame
+            return {"success": True, "image": image, "currentFrame": frame}
+
+        end_frame = 13 if cancelled_during == 12 else 12
+        request = {"action": "visual_qa", "start_frame": 12, "end_frame": end_frame}
+        retry = {"action": "visual_qa", "start_frame": 20, "end_frame": 20}
+        with (patch.object(server, "ymm4_get", AsyncMock(side_effect=position)),
+              patch.object(server, "ymm4_post", AsyncMock(side_effect=seek))):
+            caller = asyncio.create_task(server.dispatch(request))
+            worker = None
+            try:
+                await asyncio.wait_for(started.wait(), timeout=5)
+                worker = getattr(server, "_active_visual_qa", None)
+                caller.cancel()
+                with self.assertRaises(asyncio.CancelledError):
+                    await asyncio.wait_for(caller, timeout=5)
+                overlap = await asyncio.wait_for(server.dispatch(retry), timeout=5)
+                self.assertEqual(overlap.get("error_code"), "VISUAL_QA_IN_PROGRESS")
+                self.assertEqual(seeks, [12] if cancelled_during == 12 else [12, 8])
+            finally:
+                finish.set()
+                if worker is not None:
+                    await asyncio.wait_for(worker, timeout=5)
+                if not caller.done():
+                    caller.cancel()
+                    await asyncio.gather(caller, return_exceptions=True)
+            self.assertEqual(seeks, [12, 8])
+            self.assertEqual(current_frame, 8)
+            self.assertTrue((await server.dispatch(retry))["restored_position"])
+
     async def test_wrong_or_uncertain_captured_position_does_not_count_as_a_sample(self):
         image = {"success": True, "image": png("white")}
         for invalid in ({"currentFrame": 1}, {"currentFrame": False},

@@ -30,7 +30,7 @@ import re
 import struct
 import sys
 from datetime import datetime
-from typing import Any
+from typing import Any, Callable
 from urllib.parse import quote
 import httpx
 from ymm4_connection import connection_settings, advanced_enabled
@@ -510,19 +510,41 @@ async def _seek_visual_qa_frame(frame: int, timeline_id: str | None) -> dict | N
     return None
 
 
-_visual_qa_lock = asyncio.Lock()
+_active_visual_qa: asyncio.Task[dict] | None = None
 
 
 async def run_visual_qa(args: dict, *, expected_timeline_id: str | None = None) -> dict:
     """Keep another visual QA from sampling or resetting a temporary playhead."""
-    if _visual_qa_lock.locked():
+    global _active_visual_qa
+    if _active_visual_qa is not None:
         return {"success": False, "passed": False, "error_code": "VISUAL_QA_IN_PROGRESS",
                 "error": "プレビュー検品中です。先に開始した検品の完了後に再試行してください"}
-    async with _visual_qa_lock:
-        return await _run_visual_qa(args, expected_timeline_id)
+    # Caller cancellation marks this future immediately. The independent
+    # worker waits for the sent seek to return, then restores the playhead.
+    completion = asyncio.get_running_loop().create_future()
+
+    def finish(finished: asyncio.Task[dict]) -> None:
+        global _active_visual_qa
+        _active_visual_qa = None
+        if finished.cancelled():
+            completion.cancel()
+            return
+        error = finished.exception()
+        if completion.done():
+            return
+        if error is not None:
+            completion.set_exception(error)
+        else:
+            completion.set_result(finished.result())
+
+    worker = asyncio.create_task(_run_visual_qa(args, expected_timeline_id, completion.cancelled))
+    _active_visual_qa = worker
+    worker.add_done_callback(finish)
+    return await completion
 
 
-async def _run_visual_qa(args: dict, expected_timeline_id: str | None) -> dict:
+async def _run_visual_qa(args: dict, expected_timeline_id: str | None,
+                         stop_requested: Callable[[], bool]) -> dict:
     scene_id = args.get("scene_id")
     if scene_id is not None:
         if "start_frame" in args or "end_frame" in args:
@@ -576,11 +598,15 @@ async def _run_visual_qa(args: dict, expected_timeline_id: str | None) -> dict:
         return {"success": False, "passed": False, "error": "元のプレビュー位置が不明です"}
     if isinstance(total, int) and not isinstance(total, bool) and total > 0 and end >= total:
         raise ValueError("end_frame is outside the preview")
+    if stop_requested():
+        return {"success": False, "passed": False, "error_code": "VISUAL_QA_CANCELLED"}
     samples = []
     failure = None
     restoration = None
     try:
         for frame in frames:
+            if stop_requested():
+                return {"success": False, "passed": False, "error_code": "VISUAL_QA_CANCELLED"}
             data = await _seek_visual_qa_frame(frame, timeline_id)
             if data is None:
                 failure = f"frame {frame}: 指定位置のプレビューを確認できません"
