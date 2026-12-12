@@ -440,8 +440,8 @@ def pick_binding(bindings, key):
     return record
 
 
-def text_item_mismatches(kind, expected_text, observed):
-    """Check the native kind and visible text, allowing Windows line endings."""
+def text_item_mismatches(kind, expected_text, observed, *, expected_character=None):
+    """Check the native kind, visible text, and any observed dialogue speaker."""
     if expected_text is None:
         return []
     fields = []
@@ -450,6 +450,9 @@ def text_item_mismatches(kind, expected_text, observed):
     actual = observed.get("text")
     if not isinstance(actual, str) or actual.replace("\r\n", "\n") != expected_text.replace("\r\n", "\n"):
         fields.append("text")
+    # Older hosts omit character; an explicit unknown or different value cannot verify a speaker.
+    if expected_character is not None and "character" in observed and observed["character"] != expected_character:
+        fields.append("character")
     return fields
 
 
@@ -521,7 +524,8 @@ def binding_conflict(plan, current_items, record):
                     reason = "MEDIA_TIMING_UNVERIFIED"
             if reason is not None:
                 changed.append({"id": item["id"], "item_id": bound["item_id"], "reason": reason})
-        elif fields := text_item_mismatches(item["kind"], item.get("text"), current):
+        elif fields := text_item_mismatches(item["kind"], item.get("text"), current,
+                                             expected_character=item.get("character")):
             changed.append({"id": item["id"], "item_id": bound["item_id"],
                             "reason": "TEXT_CONTENT_UNVERIFIED", "fields": fields})
         elif "text" in item:
@@ -602,7 +606,8 @@ def verify_applied_items(details, current_items):
                 mismatches.append("type")
             if not _matches_media_source(current, source):
                 mismatches.append("source_path")
-        mismatches.extend(text_item_mismatches(detail.get("kind"), detail.get("requested_text"), current))
+        mismatches.extend(text_item_mismatches(detail.get("kind"), detail.get("requested_text"), current,
+                                               expected_character=detail.get("requested_character")))
         if mismatches:
             failures.append({"id": detail["id"], "item_id": item_id,
                              "reason": "STATE_MISMATCH", "fields": mismatches})

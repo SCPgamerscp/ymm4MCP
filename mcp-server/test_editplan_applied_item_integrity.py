@@ -1,7 +1,9 @@
 """Reject ambiguous or malformed native additions during EditPlan verification."""
 import unittest
+from unittest.mock import AsyncMock, patch
 
 import editplan
+import server
 
 
 def detail(item_id="native:1", **overrides):
@@ -64,6 +66,49 @@ class AppliedItemIntegrityTests(unittest.TestCase):
         malformed = {**detail(), "result": None}
         failures = editplan.verify_applied_items([malformed], [current()])
         self.assertEqual(failures[0]["reason"], "STATE_MISMATCH")
+
+    def test_voice_verification_distinguishes_legacy_and_unknown_speakers(self):
+        claim = {**detail(), "kind": "voice", "requested_text": "Hello",
+                 "requested_character": "Alice"}
+        voice = current(type="VoiceItem", text="Hello")
+        for item in (voice, {**voice, "character": "Alice"}):
+            self.assertEqual(editplan.verify_applied_items([claim], [item]), [])
+        failures = editplan.verify_applied_items([claim], [{**voice, "character": None}])
+        self.assertEqual(failures[0]["fields"], ["character"])
+
+
+class EditPlanVoiceCharacterTests(unittest.IsolatedAsyncioTestCase):
+    async def test_apply_and_replay_check_the_observed_speaker(self):
+        args = {"action": "apply_edit", "idempotency_key": "episode",
+                "plan": {"scenes": [{"id": "intro", "items": [
+                    {"id": "line", "type": "dialogue", "text": "Hello",
+                     "character": "Alice", "layer": 1, "frame": 0},
+                ]}]}}
+        voice = current(type="VoiceItem", text="Hello", character="Bob")
+        timeline_id = "timeline:" + "a" * 32
+        characters = {"success": True, "characters": [{"name": "Alice"}, {"name": "Bob"}]}
+        empty = {"success": True, "items": [], "count": 0, "timeline_id": timeline_id}
+        observed = {**empty, "items": [voice], "count": 1}
+        unbound = {"success": True, "bindings": []}
+        receipt = {"success": True, "verified": True, **voice, "character": "Alice"}
+        with (patch.object(server, "ymm4_get",
+                           AsyncMock(side_effect=[characters, empty, unbound, observed])),
+              patch.object(server, "ymm4_post", AsyncMock(return_value=receipt)) as post):
+            applied = await server.dispatch(args)
+            self.assertEqual(applied.get("error_code"), "EDIT_VERIFY_FAILED", applied)
+            self.assertEqual(applied["verification_failures"][0]["fields"], ["character"])
+            self.assertEqual([entry.args[0] for entry in post.await_args_list], ["/items/voice"])
+
+        binding = {"success": True, "bindings": [
+            {"idempotency_key": "episode", "plan_hash": editplan.plan_hash(editplan.parse_plan(args)),
+             "items": [{"id": "line", "item_id": voice["item_id"], "revision": voice["revision"]}]},
+        ]}
+        with (patch.object(server, "ymm4_get", AsyncMock(side_effect=[characters, observed, binding])),
+              patch.object(server, "ymm4_post", AsyncMock()) as post):
+            replay = await server.dispatch(args)
+            self.assertEqual(replay.get("error_code"), "EDIT_STATE_CONFLICT", replay)
+            self.assertEqual(replay["conflicts"][0]["fields"], ["character"])
+            post.assert_not_awaited()
 
 
 if __name__ == "__main__":

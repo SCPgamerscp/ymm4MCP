@@ -123,7 +123,7 @@ PRではWindowsのGitHub Actionsが公式YMM4 LiteのDLLを参照して `.ymme` 
 |---|---|
 | `GET  /api/status` | サーバー生存確認 |
 | `GET  /api/project` | プロジェクト情報（FPS・解像度等） |
-| `GET  /api/items` | タイムラインの全アイテム取得 |
+| `GET  /api/items` | タイムラインの全アイテム取得。音声アイテムは `character` に実際の話者名を返す |
 | `GET  /api/media/assets` | YMM4側の素材フォルダ検索。`directory` 必須、`query`・`recursive`・`hash`・`max_results` を指定可能 |
 | `POST /api/project/save` | プロジェクト保存 |
 | `POST /api/project/open` | `.ymmp` をパス指定で開く |
