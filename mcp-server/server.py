@@ -510,7 +510,19 @@ async def _seek_visual_qa_frame(frame: int, timeline_id: str | None) -> dict | N
     return None
 
 
+_visual_qa_lock = asyncio.Lock()
+
+
 async def run_visual_qa(args: dict) -> dict:
+    """Keep another visual QA from sampling or resetting a temporary playhead."""
+    if _visual_qa_lock.locked():
+        return {"success": False, "passed": False, "error_code": "VISUAL_QA_IN_PROGRESS",
+                "error": "プレビュー検品中です。先に開始した検品の完了後に再試行してください"}
+    async with _visual_qa_lock:
+        return await _run_visual_qa(args)
+
+
+async def _run_visual_qa(args: dict) -> dict:
     scene_id = args.get("scene_id")
     if scene_id is not None:
         if "start_frame" in args or "end_frame" in args:
