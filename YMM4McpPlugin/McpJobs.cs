@@ -24,6 +24,8 @@ namespace YMM4McpPlugin
         private readonly object _persistJobsLock = new();
         private readonly Dictionary<string, McpJob> _jobs = new();
         private readonly Dictionary<string, string> _jobKeys = new();
+        // Protected by _jobsLock. Restoring a snapshot is not a local edit.
+        private bool _jobsNeedPersistence;
 
         private static string JobsFilePath => Path.Combine(McpSettings.DirectoryPath, "jobs.json");
 
@@ -186,8 +188,9 @@ namespace YMM4McpPlugin
             {
                 running = _jobs.Values.Where(IsActiveJob).ToList();
                 // Exit also runs before startup and after an earlier stop.
-                // An idle registry has no transition to persist and can be stale.
-                if (running.Count == 0) return;
+                // An unchanged idle registry can be stale, but an earlier
+                // local write may have failed and still need a retry.
+                if (running.Count == 0 && !_jobsNeedPersistence) return;
                 // Record the shutdown before cancellation wakes old workers.
                 foreach (var job in running)
                 {
@@ -197,6 +200,7 @@ namespace YMM4McpPlugin
                     job.ErrorCode = "JOB_INTERRUPTED";
                     job.UpdatedAt = DateTime.UtcNow.ToString("o");
                 }
+                _jobsNeedPersistence = true;
             }
             foreach (var job in running)
             {
@@ -213,7 +217,8 @@ namespace YMM4McpPlugin
             {
                 lock (_jobsLock)
                 {
-                    TryWriteJobsSnapshot(_jobs.Values);
+                    if (_jobsNeedPersistence)
+                        TryWriteJobsSnapshot(_jobs.Values);
                 }
             }
         }
@@ -232,6 +237,7 @@ namespace YMM4McpPlugin
                         ReferenceEquals(job, resumedFrom) ? resumedJobId : job.ResumedJobId))
                     .ToArray();
                 JobSnapshotSafety.WriteAtomic(JobsFilePath, JsonSerializer.Serialize(snapshots, JobJson));
+                _jobsNeedPersistence = false;
                 return true;
             }
             catch (Exception ex)
@@ -364,6 +370,7 @@ namespace YMM4McpPlugin
                 if (result != null) job.Result = result;
                 if (checkpoint != null) job.Checkpoint = checkpoint;
                 job.UpdatedAt = DateTime.UtcNow.ToString("o");
+                _jobsNeedPersistence = true;
             }
             PersistJobs();
             return true;

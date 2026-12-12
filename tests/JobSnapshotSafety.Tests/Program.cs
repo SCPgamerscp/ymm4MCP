@@ -85,6 +85,7 @@ try
     McpHttpServer.CheckSnapshotRetention(Path.Combine(directory, "retention"), originalExport, Check);
     await McpHttpServer.CheckCancellation(Path.Combine(directory, "cancellation"), originalExport, Check);
     McpHttpServer.CheckShutdownWithoutActiveJobs(Path.Combine(directory, "inactive-shutdown"), originalExport, Check);
+    McpHttpServer.CheckShutdownRetriesPendingJobState(Path.Combine(directory, "pending-shutdown"), originalExport, Check);
     McpHttpServer.CheckCancellationPersistence(Path.Combine(directory, "cancel-persistence"), originalExport, Check);
     var path = Path.Combine(directory, "jobs.json");
     JobSnapshotSafety.WriteAtomic(path, "{\"version\":1}");

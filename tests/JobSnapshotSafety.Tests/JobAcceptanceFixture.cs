@@ -240,6 +240,36 @@ namespace YMM4McpPlugin
                 "Shutdown without active work must not write an older snapshot over a newer one");
         }
 
+        internal static void CheckShutdownRetriesPendingJobState(string directory, ExportProjectIdentity source,
+            Action<bool, string> check)
+        {
+            McpSettings.DirectoryPath = directory;
+            var registry = new McpHttpServer();
+            var request = new Dictionary<string, object?> { ["output_path"] = Path.Combine(directory, "export.mp4") };
+            var job = registry.CreateJob("export", request, "finished-export", source, out _, out _)!;
+            registry.UpdateJob(job, "running", phase: "render");
+
+            var priorSnapshot = JobsFilePath + ".saved";
+            File.Move(JobsFilePath, priorSnapshot);
+            Directory.CreateDirectory(JobsFilePath);
+            registry.UpdateJob(job, "completed", phase: "verify", progress: 100, result: new { bytes = 123 });
+            Directory.Delete(JobsFilePath);
+            File.Move(priorSnapshot, JobsFilePath);
+
+            registry.CancelAndPersistJobs();
+            var restored = new McpHttpServer();
+            restored.RestorePersistedJobs();
+            check(restored.FindIdempotentJob("finished-export") is
+                  { Status: "completed", Progress: 100, Result: JsonElement result } &&
+                  result.GetProperty("bytes").GetInt32() == 123,
+                "Shutdown must retry a failed write of the last job's completed state");
+            restored.CreateJob("export", request, "newer-export", source, out _, out _);
+            var newer = File.ReadAllBytes(JobsFilePath);
+            registry.CancelAndPersistJobs();
+            check(File.ReadAllBytes(JobsFilePath).SequenceEqual(newer),
+                "A successful retry must leave a second idle shutdown with nothing to persist");
+        }
+
         internal static void CheckCancellationPersistence(string directory, ExportProjectIdentity source,
             Action<bool, string> check)
         {
