@@ -405,7 +405,9 @@ namespace YMM4McpPlugin
                 if (beforeSave == null && !ProjectBackup.IsNewSaveDestinationAvailable(path))
                     return Failure("SAVE_DESTINATION_UNAVAILABLE", "保存先に新しいプロジェクトを作成できることを確認できません");
                 if (overwrite && (beforeSave != originalDestination || (beforeSave != null && backupPath == null)))
-                    return Failure("SAVE_DESTINATION_CHANGED", "保存先がバックアップの前後で変更されたため、上書きせず停止しました");
+                    return (object)new { success = false, error_code = "SAVE_DESTINATION_CHANGED",
+                        error = "保存先がバックアップの前後で変更されたため、上書きせず停止しました",
+                        retryable = false, outcome_unknown = false, path, backup_path = backupPath };
                 var invoked = InvokeNamed(SaveAsMethodHints, path);
                 if (!invoked.ok)
                     return (object)new { success = false, error_code = "SAVE_AS_METHOD_UNAVAILABLE",
