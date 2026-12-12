@@ -2431,9 +2431,9 @@ async def run_script(args: dict) -> dict:
     global _active_script
     if args.get("dry_run") is True:
         return await script_guard.apply(args, ymm4_get, add_script)
-    if _active_script is not None:
+    if _active_script is not None or _active_edit_plan is not None:
         return {"success": False, "error_code": "SCRIPT_IN_PROGRESS", "added": 0,
-                "error": "別の台本を追加中です。先に開始した処理の完了後に再試行してください"}
+                "error": "台本またはEditPlanを適用中です。先に開始した処理の完了後に再試行してください"}
 
     # Cancelling a caller awaiting this future marks it cancelled immediately,
     # even if the caller has not resumed. The worker remains independent.
@@ -2886,7 +2886,7 @@ _active_edit_plan: asyncio.Task[dict] | None = None
 
 
 async def run_edit_plan(args: dict, dry_run: bool) -> dict:
-    """Keep EditPlan writes from overlapping in this MCP server."""
+    """Keep EditPlan and script writes from overlapping in this MCP server."""
     global _active_edit_plan
     plan = editplan.parse_plan(args)
     key = plan.get("idempotency_key")
@@ -2894,9 +2894,9 @@ async def run_edit_plan(args: dict, dry_run: bool) -> dict:
         return await _run_edit_plan(args, plan, dry_run)
     # Distinct requests may reconcile against the same native items. Reserve
     # the write path before reading the snapshot and keep it through binding save.
-    if _active_edit_plan is not None:
+    if _active_edit_plan is not None or _active_script is not None:
         return {"success": False, "error_code": "EDIT_PLAN_IN_PROGRESS", "idempotency_key": key,
-                "error": "EditPlanを適用中です。先に開始した処理の結果を確認してください",
+                "error": "台本またはEditPlanを適用中です。先に開始した処理の完了後に再試行してください",
                 "added": 0, "rolled_back": False}
 
     write_phase = asyncio.Event()
