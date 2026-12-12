@@ -301,7 +301,11 @@ namespace YMM4McpPlugin
                     valuesAfter = KeyframeMutationVerification.ReadValues(anim);
                     // A throwing default getter must invalidate the revision
                     // too: it executes after the host has already mutated.
-                    defaultAfter = action == "set" ? KeyframeMutationVerification.ReadDefaultValue(anim) : null;
+                    // Some hosts expose the surviving start value as a
+                    // standalone property rather than as a Values entry.
+                    bool readDefault = action == "set" || (action == "clear" &&
+                        valuesAfter.Count == 0 && valuesBefore.Count == framesBefore.Count + 1);
+                    defaultAfter = readDefault ? KeyframeMutationVerification.ReadDefaultValue(anim) : null;
                 }
                 catch (Exception)
                 {
@@ -334,7 +338,7 @@ namespace YMM4McpPlugin
                         valuesAfter, defaultAfter) ||
                     !KeyframeMutationVerification.PreservesUnrelatedKeys(
                         action, relativeFrame, framesBefore, valuesBefore,
-                        framesAfter, valuesAfter))
+                        framesAfter, valuesAfter, defaultAfter))
                 {
                     MarkItemChanged(item);
                     return Failure("KEYFRAME_READBACK_MISMATCH",

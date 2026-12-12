@@ -265,6 +265,21 @@ Check(Preserved("set", 10, new[] { 20 }, new[] { 1.0, 3.0 },
 Check(Preserved("clear", 0, new[] { 0, 10 }, new[] { 1.0, 2.5 },
         Array.Empty<int>(), Array.Empty<double>()),
     "clear intentionally removes all unrelated keys");
+Check(Preserved("clear", 0, new[] { 10, 20 }, new[] { 1.0, 2.5, 4.0 },
+        Array.Empty<int>(), new[] { 1.0 }),
+    "clear must accept the original implicit start value");
+Check(!Preserved("clear", 0, new[] { 10, 20 }, new[] { 1.0, 2.5, 4.0 },
+        Array.Empty<int>(), new[] { 0.0 }),
+    "clear must reject a changed implicit start value");
+Check(!Preserved("clear", 0, new[] { 10 }, new[] { 1.0, 2.5 },
+        Array.Empty<int>(), Array.Empty<double>()),
+    "clear must reject a disappeared implicit start value");
+Check(KeyframeMutationVerification.PreservesUnrelatedKeys("clear", 0,
+        new[] { 10 }, new[] { 1.0, 2.5 }, Array.Empty<int>(), Array.Empty<double>(), defaultAfter: 1.0),
+    "clear may expose the same implicit start via the default property");
+Check(!KeyframeMutationVerification.PreservesUnrelatedKeys("clear", 0,
+        new[] { 10 }, new[] { 1.0, 2.5 }, Array.Empty<int>(), Array.Empty<double>(), defaultAfter: 0.0),
+    "clear must reject a changed default property");
 Check(Verified("remove", 10, null, new[] { 0 }, new[] { 1.0 }),
     "native removal must confirm frame absence");
 Check(!Verified("remove", 10, null, new[] { 0, 10 }, new[] { 1.0, 2.5 }),

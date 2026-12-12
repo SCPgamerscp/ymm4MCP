@@ -162,9 +162,18 @@ namespace YMM4McpPlugin
         internal static bool PreservesUnrelatedKeys(
             string action, int at,
             IReadOnlyList<int> beforeFrames, IReadOnlyList<double> beforeValues,
-            IReadOnlyList<int> afterFrames, IReadOnlyList<double> afterValues)
+            IReadOnlyList<int> afterFrames, IReadOnlyList<double> afterValues,
+            double? defaultAfter = null)
         {
-            if (action == "clear") return true; // Clearing all keys is intentional.
+            if (action == "clear")
+            {
+                // Clear removes explicit keys. The implicit start value belongs
+                // to the animation itself and must still be readable afterward.
+                if (beforeValues.Count != beforeFrames.Count + 1) return true;
+                if (afterFrames.Count != 0 || afterValues.Count > 1) return false;
+                double? startAfter = afterValues.Count == 1 ? afterValues[0] : defaultAfter;
+                return startAfter.HasValue && beforeValues[0].Equals(startAfter.Value);
+            }
             if (action != "set" && action != "remove") return false;
             if (!TrySnapshot(beforeFrames, beforeValues, out var before) ||
                 !TrySnapshot(afterFrames, afterValues, out var after))
