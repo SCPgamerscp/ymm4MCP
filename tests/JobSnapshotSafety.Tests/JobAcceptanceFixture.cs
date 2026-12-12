@@ -214,6 +214,32 @@ namespace YMM4McpPlugin
             }
         }
 
+        internal static void CheckShutdownWithoutActiveJobs(string directory, ExportProjectIdentity source,
+            Action<bool, string> check)
+        {
+            McpSettings.DirectoryPath = directory;
+            var writer = new McpHttpServer();
+            var request = new Dictionary<string, object?> { ["output_path"] = Path.Combine(directory, "export.mp4") };
+            var queued = writer.CreateJob("export", request, "pending-export", source, out _, out _)!;
+            var saved = File.ReadAllBytes(JobsFilePath);
+
+            // With auto-start disabled, YMM4 can exit without ever loading jobs.
+            var neverStarted = new McpHttpServer();
+            neverStarted.CancelAndPersistJobs();
+            check(File.ReadAllBytes(JobsFilePath).SequenceEqual(saved),
+                "Shutdown without startup must not overwrite recoverable history");
+
+            var inactive = new McpHttpServer();
+            inactive.RestorePersistedJobs();
+            check(inactive.FindIdempotentJob("pending-export") is { Status: "interrupted" } restored &&
+                  restored.Id == queued.Id, "The original export must still be recoverable");
+            writer.CreateJob("export", request, "newer-export", source, out _, out _);
+            var newer = File.ReadAllBytes(JobsFilePath);
+            inactive.CancelAndPersistJobs();
+            check(File.ReadAllBytes(JobsFilePath).SequenceEqual(newer),
+                "Shutdown without active work must not write an older snapshot over a newer one");
+        }
+
         internal static void CheckCancellationPersistence(string directory, ExportProjectIdentity source,
             Action<bool, string> check)
         {

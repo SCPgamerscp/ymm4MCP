@@ -185,6 +185,9 @@ namespace YMM4McpPlugin
             lock (_jobsLock)
             {
                 running = _jobs.Values.Where(IsActiveJob).ToList();
+                // Exit also runs before startup and after an earlier stop.
+                // An idle registry has no transition to persist and can be stale.
+                if (running.Count == 0) return;
                 // Record the shutdown before cancellation wakes old workers.
                 foreach (var job in running)
                 {
