@@ -344,6 +344,9 @@ namespace YMM4McpPlugin
                     return Failure("OPEN_METHOD_UNAVAILABLE", "プロジェクトをパス指定で開く方法が見つかりません");
                 if (!await ExportInvocationPolicy.WaitForProjectOperation(invoked.task))
                     return Failure("OPEN_PROJECT_FAILED", "YMM4がプロジェクトの読み込み失敗を返しました", true);
+                if (!EditCheckpointSafety.SameProject(path, CurrentProjectPath()))
+                    return Failure("OPEN_PROJECT_UNVERIFIED",
+                        "指定されたプロジェクトが開かれたことを確認できません", true);
                 return (object)new { success = true, action = "open", path, method = invoked.method, target = invoked.target };
             });
         }

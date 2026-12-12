@@ -126,7 +126,7 @@ PRではWindowsのGitHub Actionsが公式YMM4 LiteのDLLを参照して `.ymme` 
 | `GET  /api/items` | タイムラインの全アイテム取得 |
 | `GET  /api/media/assets` | YMM4側の素材フォルダ検索。`directory` 必須、`query`・`recursive`・`hash`・`max_results` を指定可能 |
 | `POST /api/project/save` | プロジェクト保存 |
-| `POST /api/project/open` | `.ymmp` をパス指定で開く |
+| `POST /api/project/open` | `.ymmp` をパス指定で開き、YMM4でアクティブなプロジェクトのパスを照合する。照合できない場合は `OPEN_PROJECT_UNVERIFIED`（`outcome_unknown: true`） |
 | `POST /api/project/save-as` | 別名保存（`overwrite`で上書き）。既存ファイルは先にバックアップし、保存先の作成・更新を確認してから成功を返す |
 | `POST /api/project/save-template-as` | `expected_template_path` が保存済みのまま開かれていることを確認して別名保存。上書き不可 |
 | `POST /api/project/export` | 完成動画書き出しを**ジョブとして投入**。すぐ `job_id` を返す |
