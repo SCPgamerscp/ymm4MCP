@@ -181,6 +181,47 @@ namespace YMM4McpPlugin
             }
         }
 
+        internal static void CheckCancellationPersistence(string directory, ExportProjectIdentity source,
+            Action<bool, string> check)
+        {
+            foreach (var status in new[] { "queued", "running" })
+            {
+                McpSettings.DirectoryPath = Path.Combine(directory, status);
+                var registry = new McpHttpServer();
+                var request = new Dictionary<string, object?> { ["output_path"] = Path.Combine(directory, "export.mp4") };
+                var job = registry.CreateJob("export", request, "test", source, out _, out _)!;
+                if (status == "running")
+                    registry.UpdateJob(job, "running", phase: "export", progress: 25, message: "Exporting");
+                var before = (job.Status, job.Phase, job.Progress, job.Message, job.UpdatedAt);
+                bool persistedBeforeCancellation = false;
+                using var notification = job.Cts.Token.Register(() =>
+                {
+                    using var saved = JsonDocument.Parse(File.ReadAllText(JobsFilePath));
+                    var row = saved.RootElement.EnumerateArray()
+                        .Single(item => item.GetProperty("id").GetString() == job.Id);
+                    persistedBeforeCancellation = row.GetProperty("cancelRequested").GetBoolean()
+                        && row.GetProperty("status").GetString() == (status == "queued" ? "cancelled" : "running");
+                });
+
+                // Make atomic replacement fail while retaining the previously accepted snapshot.
+                string backup = JobsFilePath + ".saved";
+                File.Move(JobsFilePath, backup);
+                Directory.CreateDirectory(JobsFilePath);
+                var rejection = JsonSerializer.SerializeToElement(registry.CancelJob(job.Id));
+                check(!job.CancelRequested && !job.Cts.IsCancellationRequested &&
+                    before == (job.Status, job.Phase, job.Progress, job.Message, job.UpdatedAt),
+                    "A failed cancellation write must leave the " + status + " job untouched");
+                check(rejection.GetProperty("code").GetString() == "JOB_PERSIST_FAILED",
+                    "A failed cancellation write must report a retryable persistence error");
+
+                Directory.Delete(JobsFilePath);
+                File.Move(backup, JobsFilePath);
+                registry.CancelJob(job.Id);
+                check(job.CancelRequested && job.Cts.IsCancellationRequested && persistedBeforeCancellation,
+                    "A cancellation retry must save the request before notifying the worker");
+            }
+        }
+
         internal static async Task CheckCancellation(string directory, ExportProjectIdentity source,
             Action<bool, string> check)
         {

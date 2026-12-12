@@ -90,12 +90,14 @@ namespace YMM4McpPlugin
         private object CancelJob(string id)
         {
             McpJob? job;
+            lock (_persistJobsLock)
             lock (_jobsLock)
             {
                 if (!_jobs.TryGetValue(id, out job))
                     return Failure("JOB_NOT_FOUND", "ジョブが見つかりません: " + id);
                 if (!IsActiveJob(job) || job.CancelRequested)
                     return DescribeJob(job);
+                var before = (job.Status, job.Phase, job.Message, job.UpdatedAt);
                 job.CancelRequested = true;
                 if (job.Status == "queued")
                 {
@@ -104,9 +106,16 @@ namespace YMM4McpPlugin
                 }
                 job.Message = "キャンセル要求を受け付けました";
                 job.UpdatedAt = DateTime.UtcNow.ToString("o");
+                // The worker must only observe an accepted cancellation after it is durable.
+                if (!TryWriteJobsSnapshot(_jobs.Values))
+                {
+                    (job.Status, job.Phase, job.Message, job.UpdatedAt) = before;
+                    job.CancelRequested = false;
+                    return Failure("JOB_PERSIST_FAILED", "キャンセル要求を保存できなかったため、ジョブは中止していません");
+                }
             }
+            // Cancellation callbacks can update the job, so signal outside both locks.
             try { job.Cts.Cancel(); } catch { }
-            PersistJobs();
             lock (_jobsLock)
                 return DescribeJob(job);
         }
