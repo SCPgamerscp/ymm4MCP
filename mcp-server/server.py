@@ -30,7 +30,7 @@ import re
 import struct
 import sys
 from datetime import datetime
-from typing import Any
+from typing import Any, Callable
 from urllib.parse import quote
 import httpx
 from ymm4_connection import connection_settings, advanced_enabled
@@ -2387,7 +2387,7 @@ async def dispatch(args: dict) -> Any:
                 max_api_calls=args.get("max_api_calls"))
 
         case "add_script":
-            return await script_guard.apply(args, ymm4_get, add_script)
+            return await run_script(args)
 
         case "plan_edit":
             if args.get("dry_run", True) is not True:
@@ -2423,8 +2423,48 @@ def _script_append_start(plan: dict, args: dict, items: list) -> int | dict:
         return {"success": False, "error_code": "ITEMS_UNAVAILABLE", "error": str(exc)}
 
 
+_active_script: asyncio.Task[dict] | None = None
+
+
+async def run_script(args: dict) -> dict:
+    """Reserve script placement until the active native write has returned."""
+    global _active_script
+    if args.get("dry_run") is True:
+        return await script_guard.apply(args, ymm4_get, add_script)
+    if _active_script is not None or _active_edit_plan is not None:
+        return {"success": False, "error_code": "SCRIPT_IN_PROGRESS", "added": 0,
+                "error": "台本またはEditPlanを適用中です。先に開始した処理の完了後に再試行してください"}
+
+    # Cancelling a caller awaiting this future marks it cancelled immediately,
+    # even if the caller has not resumed. The worker remains independent.
+    completion = asyncio.get_running_loop().create_future()
+
+    async def apply_script(script, **guards):
+        return await add_script(script, stop_requested=completion.cancelled, **guards)
+
+    def release_reservation(finished: asyncio.Task[dict]) -> None:
+        global _active_script
+        _active_script = None
+        if finished.cancelled():
+            completion.cancel()
+            return
+        error = finished.exception()
+        if completion.done():
+            return
+        if error is not None:
+            completion.set_exception(error)
+        else:
+            completion.set_result(finished.result())
+
+    worker = asyncio.create_task(script_guard.apply(args, ymm4_get, apply_script))
+    _active_script = worker
+    worker.add_done_callback(release_reservation)
+    return await completion
+
+
 async def add_script(args: dict, *, expected_snapshot: str | None = None,
-                     expected_timeline_id: str | None = None) -> dict:
+                     expected_timeline_id: str | None = None,
+                     stop_requested: Callable[[], bool] | None = None) -> dict:
     """Validate the entire script first; never continue after failed/unknown synthesis."""
     if "dry_run" in args and not isinstance(args["dry_run"], bool):
         raise ValueError("dry_run must be boolean")
@@ -2521,6 +2561,9 @@ async def add_script(args: dict, *, expected_snapshot: str | None = None,
     start_frame_used = frame
     results = []
     for index, line in enumerate(plan["details"]):
+        if stop_requested is not None and stop_requested():
+            return {"success": False, "error_code": "SCRIPT_CANCELLED",
+                    "added": len(results), "details": results, "rolled_back": False}
         requested_frame = frame
         payload = {"text": line["text"], "character": line["character"], "frame": frame, "layer": line["layer"]}
         if timeline_id is not None:
@@ -2843,7 +2886,7 @@ _active_edit_plan: asyncio.Task[dict] | None = None
 
 
 async def run_edit_plan(args: dict, dry_run: bool) -> dict:
-    """Keep EditPlan writes from overlapping in this MCP server."""
+    """Keep EditPlan and script writes from overlapping in this MCP server."""
     global _active_edit_plan
     plan = editplan.parse_plan(args)
     key = plan.get("idempotency_key")
@@ -2851,9 +2894,9 @@ async def run_edit_plan(args: dict, dry_run: bool) -> dict:
         return await _run_edit_plan(args, plan, dry_run)
     # Distinct requests may reconcile against the same native items. Reserve
     # the write path before reading the snapshot and keep it through binding save.
-    if _active_edit_plan is not None:
+    if _active_edit_plan is not None or _active_script is not None:
         return {"success": False, "error_code": "EDIT_PLAN_IN_PROGRESS", "idempotency_key": key,
-                "error": "EditPlanを適用中です。先に開始した処理の結果を確認してください",
+                "error": "台本またはEditPlanを適用中です。先に開始した処理の完了後に再試行してください",
                 "added": 0, "rolled_back": False}
 
     write_phase = asyncio.Event()
