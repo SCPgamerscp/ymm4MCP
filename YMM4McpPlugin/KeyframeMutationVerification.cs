@@ -178,6 +178,11 @@ namespace YMM4McpPlugin
             if (!TrySnapshot(beforeFrames, beforeValues, out var before) ||
                 !TrySnapshot(afterFrames, afterValues, out var after))
                 return false;
+            // Removing the last explicit key can move an implicit start
+            // value from Values to the standalone default property.
+            if (action == "remove" && at > 0 && beforeValues.Count == beforeFrames.Count + 1 &&
+                afterFrames.Count == 0 && afterValues.Count == 0 && defaultAfter.HasValue)
+                after.Add(0, defaultAfter.Value);
             foreach (var pair in before)
             {
                 if (pair.Key == at) continue;

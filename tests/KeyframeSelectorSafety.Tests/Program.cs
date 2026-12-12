@@ -280,6 +280,21 @@ Check(KeyframeMutationVerification.PreservesUnrelatedKeys("clear", 0,
 Check(!KeyframeMutationVerification.PreservesUnrelatedKeys("clear", 0,
         new[] { 10 }, new[] { 1.0, 2.5 }, Array.Empty<int>(), Array.Empty<double>(), defaultAfter: 0.0),
     "clear must reject a changed default property");
+Check(KeyframeMutationVerification.PreservesUnrelatedKeys("remove", 10,
+        new[] { 10 }, new[] { 1.0, 2.5 }, Array.Empty<int>(), Array.Empty<double>(), defaultAfter: 1.0),
+    "removing the last key may expose the same implicit start via the default property");
+Check(!KeyframeMutationVerification.PreservesUnrelatedKeys("remove", 10,
+        new[] { 10 }, new[] { 1.0, 2.5 }, Array.Empty<int>(), Array.Empty<double>(), defaultAfter: 0.0),
+    "removing the last key must reject a changed default property");
+Check(!Preserved("remove", 10, new[] { 10 }, new[] { 1.0, 2.5 },
+        Array.Empty<int>(), Array.Empty<double>()),
+    "removing the last key must reject a missing default property");
+Check(!KeyframeMutationVerification.PreservesUnrelatedKeys("remove", 10,
+        new[] { 10, 20 }, new[] { 1.0, 2.5, 3.0 }, new[] { 20 }, new[] { 3.0 }, defaultAfter: 1.0),
+    "the standalone default must not hide a missing start in an animated layout");
+Check(!KeyframeMutationVerification.PreservesUnrelatedKeys("remove", 10,
+        new[] { 10, 20 }, new[] { 1.0, 2.5, 3.0 }, Array.Empty<int>(), Array.Empty<double>(), defaultAfter: 1.0),
+    "preserving the default must not hide the removal of another key");
 Check(Verified("remove", 10, null, new[] { 0 }, new[] { 1.0 }),
     "native removal must confirm frame absence");
 Check(!Verified("remove", 10, null, new[] { 0, 10 }, new[] { 1.0, 2.5 }),

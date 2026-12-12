@@ -303,8 +303,10 @@ namespace YMM4McpPlugin
                     // too: it executes after the host has already mutated.
                     // Some hosts expose the surviving start value as a
                     // standalone property rather than as a Values entry.
-                    bool readDefault = action == "set" || (action == "clear" &&
-                        valuesAfter.Count == 0 && valuesBefore.Count == framesBefore.Count + 1);
+                    bool readDefault = action == "set" ||
+                        ((action == "clear" || (action == "remove" && relativeFrame > 0)) &&
+                         framesAfter.Count == 0 && valuesAfter.Count == 0 &&
+                         valuesBefore.Count == framesBefore.Count + 1);
                     defaultAfter = readDefault ? KeyframeMutationVerification.ReadDefaultValue(anim) : null;
                 }
                 catch (Exception)
