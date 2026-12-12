@@ -45,6 +45,39 @@ namespace YMM4McpPlugin
                 "retrying an accepted request must return the original job");
         }
 
+        internal static void CheckRestoreWithMalformedRows(string directory, ExportProjectIdentity source,
+            Action<bool, string> check)
+        {
+            McpSettings.DirectoryPath = directory;
+            var registry = new McpHttpServer();
+            var request = new Dictionary<string, object?> { ["output_path"] = Path.Combine(directory, "export.mp4") };
+            var pending = registry.CreateJob("export", request, "pending", source, out _, out _)!;
+            var finished = registry.CreateJob("export", request, "finished", source, out _, out _)!;
+            registry.UpdateJob(finished, "completed", phase: "verify", progress: 100);
+
+            using var original = JsonDocument.Parse(File.ReadAllText(JobsFilePath));
+            var rows = original.RootElement.EnumerateArray().ToDictionary(row => row.GetProperty("id").GetString()!);
+            var malformed = JsonSerializer.SerializeToElement(new
+            {
+                id = "job_malformed1", kind = "export", status = "queued",
+                idempotencyKey = "malformed", progress = new { percent = 50 }
+            });
+            JobSnapshotSafety.WriteAtomic(JobsFilePath, JsonSerializer.Serialize(new[]
+            {
+                rows[pending.Id], malformed, JsonSerializer.SerializeToElement(42), rows[finished.Id]
+            }));
+
+            var restored = new McpHttpServer();
+            restored.RestorePersistedJobs();
+            check(restored.FindIdempotentJob("pending") is { Status: "interrupted" } resumed &&
+                resumed.Id == pending.Id && resumed.ExportSource == source,
+                "An invalid row must not discard recoverable jobs");
+            check(restored.FindIdempotentJob("finished") is { Status: "completed", Progress: 100 } completed &&
+                completed.Id == finished.Id, "Valid rows after invalid entries must still be restored");
+            check(restored.FindIdempotentJob("malformed") == null && restored._jobs.Count == 2,
+                "Invalid job rows must not enter the registry");
+        }
+
         internal static void CheckResumeHistory(string directory, ExportProjectIdentity source,
             Action<bool, string> check)
         {
@@ -178,6 +211,47 @@ namespace YMM4McpPlugin
                         restored.FindIdempotentJob("finished-52") != null,
                     "Only the most recent thirty finished jobs should be kept in history");
                 restored.PersistJobs();
+            }
+        }
+
+        internal static void CheckCancellationPersistence(string directory, ExportProjectIdentity source,
+            Action<bool, string> check)
+        {
+            foreach (var status in new[] { "queued", "running" })
+            {
+                McpSettings.DirectoryPath = Path.Combine(directory, status);
+                var registry = new McpHttpServer();
+                var request = new Dictionary<string, object?> { ["output_path"] = Path.Combine(directory, "export.mp4") };
+                var job = registry.CreateJob("export", request, "test", source, out _, out _)!;
+                if (status == "running")
+                    registry.UpdateJob(job, "running", phase: "export", progress: 25, message: "Exporting");
+                var before = (job.Status, job.Phase, job.Progress, job.Message, job.UpdatedAt);
+                bool persistedBeforeCancellation = false;
+                using var notification = job.Cts.Token.Register(() =>
+                {
+                    using var saved = JsonDocument.Parse(File.ReadAllText(JobsFilePath));
+                    var row = saved.RootElement.EnumerateArray()
+                        .Single(item => item.GetProperty("id").GetString() == job.Id);
+                    persistedBeforeCancellation = row.GetProperty("cancelRequested").GetBoolean()
+                        && row.GetProperty("status").GetString() == (status == "queued" ? "cancelled" : "running");
+                });
+
+                // Make atomic replacement fail while retaining the previously accepted snapshot.
+                string backup = JobsFilePath + ".saved";
+                File.Move(JobsFilePath, backup);
+                Directory.CreateDirectory(JobsFilePath);
+                var rejection = JsonSerializer.SerializeToElement(registry.CancelJob(job.Id));
+                check(!job.CancelRequested && !job.Cts.IsCancellationRequested &&
+                    before == (job.Status, job.Phase, job.Progress, job.Message, job.UpdatedAt),
+                    "A failed cancellation write must leave the " + status + " job untouched");
+                check(rejection.GetProperty("code").GetString() == "JOB_PERSIST_FAILED",
+                    "A failed cancellation write must report a retryable persistence error");
+
+                Directory.Delete(JobsFilePath);
+                File.Move(backup, JobsFilePath);
+                registry.CancelJob(job.Id);
+                check(job.CancelRequested && job.Cts.IsCancellationRequested && persistedBeforeCancellation,
+                    "A cancellation retry must save the request before notifying the worker");
             }
         }
 

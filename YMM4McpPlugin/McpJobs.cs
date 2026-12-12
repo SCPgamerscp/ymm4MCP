@@ -90,12 +90,14 @@ namespace YMM4McpPlugin
         private object CancelJob(string id)
         {
             McpJob? job;
+            lock (_persistJobsLock)
             lock (_jobsLock)
             {
                 if (!_jobs.TryGetValue(id, out job))
                     return Failure("JOB_NOT_FOUND", "ジョブが見つかりません: " + id);
                 if (!IsActiveJob(job) || job.CancelRequested)
                     return DescribeJob(job);
+                var before = (job.Status, job.Phase, job.Message, job.UpdatedAt);
                 job.CancelRequested = true;
                 if (job.Status == "queued")
                 {
@@ -104,9 +106,16 @@ namespace YMM4McpPlugin
                 }
                 job.Message = "キャンセル要求を受け付けました";
                 job.UpdatedAt = DateTime.UtcNow.ToString("o");
+                // The worker must only observe an accepted cancellation after it is durable.
+                if (!TryWriteJobsSnapshot(_jobs.Values))
+                {
+                    (job.Status, job.Phase, job.Message, job.UpdatedAt) = before;
+                    job.CancelRequested = false;
+                    return Failure("JOB_PERSIST_FAILED", "キャンセル要求を保存できなかったため、ジョブは中止していません");
+                }
             }
+            // Cancellation callbacks can update the job, so signal outside both locks.
             try { job.Cts.Cancel(); } catch { }
-            PersistJobs();
             lock (_jobsLock)
                 return DescribeJob(job);
         }
@@ -133,19 +142,21 @@ namespace YMM4McpPlugin
             try
             {
                 if (!File.Exists(JobsFilePath)) return;
-                var snapshots = JsonSerializer.Deserialize<List<JobSnapshot>>(File.ReadAllText(JobsFilePath), JobJson);
-                if (snapshots == null) return;
+                using var snapshots = JsonDocument.Parse(File.ReadAllText(JobsFilePath));
+                if (snapshots.RootElement.ValueKind == JsonValueKind.Null) return;
                 lock (_jobsLock)
                 {
-                    foreach (var snap in snapshots)
+                    foreach (var row in snapshots.RootElement.EnumerateArray())
                     {
-                        // A corrupt entry must not prevent restoring valid jobs.
-                        if (snap == null || !JobSnapshotSafety.IsRestorable(
-                            snap.Id, snap.Kind, snap.Status, snap.IdempotencyKey)
-                            || _jobs.ContainsKey(snap.Id))
-                            continue;
+                        if (row.ValueKind != JsonValueKind.Object) continue;
                         try
                         {
+                            // Deserialize independently so one corrupt row cannot discard valid jobs.
+                            var snap = row.Deserialize<JobSnapshot>(JobJson);
+                            if (snap == null || !JobSnapshotSafety.IsRestorable(
+                                snap.Id, snap.Kind, snap.Status, snap.IdempotencyKey)
+                                || _jobs.ContainsKey(snap.Id))
+                                continue;
                             var job = snap.ToJob();
                             if (job.Status is "queued" or "running")
                             {
@@ -158,9 +169,9 @@ namespace YMM4McpPlugin
                             if (!string.IsNullOrEmpty(job.IdempotencyKey))
                                 _jobKeys[job.IdempotencyKey] = job.Id;
                         }
-                        catch (Exception)
+                        catch (JsonException)
                         {
-                            // Ignore this malformed snapshot; retain other jobs.
+                            // Ignore this malformed row; retain other jobs.
                         }
                     }
                 }

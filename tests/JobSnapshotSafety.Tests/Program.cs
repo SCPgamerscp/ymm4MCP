@@ -79,10 +79,12 @@ Directory.CreateDirectory(directory);
 try
 {
     McpHttpServer.CheckAcceptance(Path.Combine(directory, "acceptance"), originalExport, Check);
+    McpHttpServer.CheckRestoreWithMalformedRows(Path.Combine(directory, "corrupt-rows"), originalExport, Check);
     McpHttpServer.CheckResumeHistory(Path.Combine(directory, "resume-history"), originalExport, Check);
     McpHttpServer.CheckLegacyResumeHistory(Path.Combine(directory, "legacy-resume"), originalExport, Check);
     McpHttpServer.CheckSnapshotRetention(Path.Combine(directory, "retention"), originalExport, Check);
     await McpHttpServer.CheckCancellation(Path.Combine(directory, "cancellation"), originalExport, Check);
+    McpHttpServer.CheckCancellationPersistence(Path.Combine(directory, "cancel-persistence"), originalExport, Check);
     var path = Path.Combine(directory, "jobs.json");
     JobSnapshotSafety.WriteAtomic(path, "{\"version\":1}");
     JobSnapshotSafety.WriteAtomic(path, "{\"version\":2}");
