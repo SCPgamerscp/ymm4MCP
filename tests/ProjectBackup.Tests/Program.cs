@@ -51,14 +51,28 @@ try
         var expected = TemplateFileState.Parse(json.RootElement);
         Check(TemplateFileState.Read(template) == expected, "capture the exact saved size and UTC timestamp");
         Check(expected.Matches(template), "an unchanged source must still be usable");
+        Check(TemplateFileState.ReadChanged(template, expected) == null,
+            "an unchanged overwrite destination must not verify a new save");
+        Check(TemplateFileState.ReadChanged(template, null) == expected,
+            "a new nonempty destination must expose its saved metadata");
         File.AppendAllText(template, "-updated");
         File.SetLastWriteTimeUtc(template, expected.LastWriteUtc);
         Check(!expected.Matches(template), "a source with changed length must block opening");
+        Check(TemplateFileState.ReadChanged(template, expected)?.Bytes > expected.Bytes,
+            "a length change must verify an overwrite");
         File.WriteAllText(template, "replaced");
         File.SetLastWriteTimeUtc(template, expected.LastWriteUtc.AddSeconds(10));
         Check(!expected.Matches(template), "a same-size replacement must block opening");
+        Check(TemplateFileState.ReadChanged(template, expected) is { } changed &&
+              changed.Bytes == expected.Bytes && changed.LastWriteUtc > expected.LastWriteUtc,
+            "a same-size overwrite with a different modification time must verify");
+        File.WriteAllText(template, "");
+        Check(TemplateFileState.ReadChanged(template, expected) == null,
+            "an overwrite leaving an empty file must not verify");
         File.Delete(template);
         Check(!expected.Matches(template), "a missing source must block opening");
+        Check(TemplateFileState.ReadChanged(template, expected) == null,
+            "an overwrite leaving no file must not verify");
     }
     Check(ProjectBackup.CanUseSaveDestination(source, overwrite: false),
         "a new destination must pass the initial save check");

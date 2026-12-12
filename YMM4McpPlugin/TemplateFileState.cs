@@ -31,5 +31,11 @@ namespace YMM4McpPlugin
         }
 
         internal bool Matches(string path) => Read(path) == this;
+
+        internal static TemplateFileState? ReadChanged(string path, TemplateFileState? previous)
+        {
+            var written = Read(path);
+            return written == previous ? null : written;
+        }
     }
 }

@@ -371,6 +371,7 @@ namespace YMM4McpPlugin
             var parent = Path.GetDirectoryName(path);
             if (string.IsNullOrEmpty(parent) || !Directory.Exists(parent))
                 return Failure("DIRECTORY_NOT_FOUND", "保存先フォルダがありません: " + parent);
+            var originalDestination = overwrite ? TemplateFileState.Read(path) : null;
             string? backupPath;
             try { backupPath = overwrite ? BackupProjectFile(path) : null; }
             catch (Exception ex) { return Failure("BACKUP_FAILED", "既存プロジェクトを退避できません: " + ex.Message); }
@@ -398,8 +399,13 @@ namespace YMM4McpPlugin
                     return Failure("DIRECTORY_NOT_FOUND", "保存先フォルダがありません: " + parent);
                 if (!ProjectBackup.CanUseSaveDestination(path, overwrite))
                     return Failure("FILE_EXISTS", "保存先に既存のファイルまたはフォルダがあります");
-                if (templateCopy && !ProjectBackup.IsNewSaveDestinationAvailable(path))
-                    return Failure("SAVE_DESTINATION_UNAVAILABLE", "保存先に新しいテンプレートを作成できることを確認できません");
+                var beforeSave = TemplateFileState.Read(path);
+                if (beforeSave != null && !overwrite)
+                    return Failure("FILE_EXISTS", "保存先に既存のファイルまたはフォルダがあります");
+                if (beforeSave == null && !ProjectBackup.IsNewSaveDestinationAvailable(path))
+                    return Failure("SAVE_DESTINATION_UNAVAILABLE", "保存先に新しいプロジェクトを作成できることを確認できません");
+                if (overwrite && (beforeSave != originalDestination || (beforeSave != null && backupPath == null)))
+                    return Failure("SAVE_DESTINATION_CHANGED", "保存先がバックアップの前後で変更されたため、上書きせず停止しました");
                 var invoked = InvokeNamed(SaveAsMethodHints, path);
                 if (!invoked.ok)
                     return (object)new { success = false, error_code = "SAVE_AS_METHOD_UNAVAILABLE",
@@ -409,18 +415,14 @@ namespace YMM4McpPlugin
                     return (object)new { success = false, error_code = "SAVE_AS_FAILED",
                         error = "YMM4が別名保存の失敗を返しました", retryable = false,
                         outcome_unknown = true, backup_path = backupPath };
+                if (TemplateFileState.ReadChanged(path, beforeSave) is not TemplateFileState written)
+                    return (object)new { success = false, error_code = "SAVE_AS_UNVERIFIED",
+                        error = "別名保存後のファイル作成または更新を確認できません。再実行せず保存先を確認してください",
+                        retryable = false, outcome_unknown = true, path, backup_path = backupPath };
                 return (object)new { success = true, action = "save-as", path, method = invoked.method,
                     target = invoked.target, backup_path = backupPath,
-                    saved_file = templateCopy ? ReadTemplateSaveMetadata(path) : null };
+                    saved_file = new { bytes = written.Bytes, last_write_utc = written.LastWriteUtc.ToString("O") } };
             });
-        }
-
-        private static object ReadTemplateSaveMetadata(string path)
-        {
-            if (TemplateFileState.Read(path) is not TemplateFileState written)
-                throw new IOException("保存直後のテンプレートのファイル情報を確認できません");
-
-            return new { bytes = written.Bytes, last_write_utc = written.LastWriteUtc.ToString("O") };
         }
 
         private object SaveCurrentProject()
