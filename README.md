@@ -150,7 +150,7 @@ PRではWindowsのGitHub Actionsが公式YMM4 LiteのDLLを参照して `.ymme` 
 ### セリフ・アイテム操作系
 | エンドポイント | 説明 |
 |---|---|
-| `POST /api/items/voice` | VoiceItemを1件追加し、実際の長さ・`item_id`・`revision`を返す |
+| `POST /api/items/voice` | VoiceItemを1件追加し、実際の長さ・話者・`item_id`・`revision`を返す。話者を確認できない場合は `verified: false` |
 | MCP `add_script` | 複数セリフを一括追加（HTTPの独立エンドポイントではありません） |
 | `POST /api/items/prop` | `item_id`（推奨）またはframe+layerでプロパティを変更。`expected_revision`対応 |
 | `GET  /api/items/keyframes` | Animationプロパティのキーフレーム一覧。`item_id`またはframe+layer、任意で`prop` |

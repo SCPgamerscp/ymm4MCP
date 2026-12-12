@@ -1500,15 +1500,24 @@ class EditPlanDispatchTests(unittest.IsolatedAsyncioTestCase):
             {"id": "voice", "type": "dialogue", "character": "ゆっくり霊夢", "text": "こんにちは", "layer": 1},
             {"id": "caption", "type": "subtitle", "text": "こんにちは", "length": 10, "layer": 2},
         ]}])
-        reply = {"success": True, "verified": True, "item_id": "native:voice", "revision": "r1",
-                 "type": "VoiceItem", "text": "別のセリフ", "frame": 0, "layer": 1, "length": 20}
-        get, post = self._patches([], [{"name": "ゆっくり霊夢"}], reply)
-        with get, post as posted:
-            result = await server.dispatch({"action": "apply_edit", **request})
-        self.assertEqual(result["error_code"], "EDIT_ADD_CONTENT_UNVERIFIED")
-        self.assertEqual(result["content"]["fields"], ["text"])
-        posted.assert_awaited_once()
-        self.assertEqual(posted.await_args.args[0], "/items/voice")
+        receipt = {"success": True, "verified": True, "item_id": "native:voice", "revision": "r1",
+                   "type": "VoiceItem", "text": "こんにちは", "frame": 0, "layer": 1, "length": 20}
+        for changes, fields in (
+            ({"text": "別のセリフ"}, ["text"]),
+            ({"character": "ゆっくり魔理沙", "verified": False}, ["verified", "character"]),
+            ({"character": None, "verified": False}, ["verified", "character"]),
+        ):
+            with self.subTest(changes=changes):
+                get, post = self._patches([], [{"name": "ゆっくり霊夢"}], {**receipt, **changes})
+                with get, post as posted:
+                    result = await server.dispatch({"action": "apply_edit", **request})
+                self.assertEqual(result["error_code"], "EDIT_ADD_CONTENT_UNVERIFIED")
+                self.assertEqual(result["content"]["fields"], fields)
+                if "character" in changes:
+                    self.assertEqual(result["content"]["requested"]["character"], "ゆっくり霊夢")
+                    self.assertEqual(result["content"]["observed"]["character"], changes["character"])
+                posted.assert_awaited_once()
+                self.assertEqual(posted.await_args.args[0], "/items/voice")
 
     async def test_media_receipt_accepts_the_same_windows_path(self):
         with patch.object(server, "ymm4_get", AsyncMock(side_effect=[
