@@ -536,7 +536,7 @@ def binding_conflict(plan, current_items, record):
             reason = "ITEM_TYPE_UNVERIFIED" if item["kind"] in ("face", "tachie") else "TEXT_CONTENT_UNVERIFIED"
             changed.append({"id": item["id"], "item_id": bound["item_id"],
                             "reason": reason, "fields": fields})
-        elif "text" in item:
+        elif item["kind"] in ("text", "voice", "face", "tachie"):
             try:
                 observed_next_frame(current, plan["gap"])
                 layer = integer(current.get("layer"), "actual layer")
@@ -550,8 +550,9 @@ def binding_conflict(plan, current_items, record):
             if layer != item["layer"]:
                 fields.append("layer")
             if fields:
+                reason = "TEXT_PLACEMENT_MISMATCH" if "text" in item else "ITEM_PLACEMENT_MISMATCH"
                 changed.append({"id": item["id"], "item_id": bound["item_id"],
-                                "reason": "TEXT_PLACEMENT_MISMATCH", "fields": fields})
+                                "reason": reason, "fields": fields})
     if changed:
         return {
             "success": False, "error_code": "EDIT_STATE_CONFLICT",

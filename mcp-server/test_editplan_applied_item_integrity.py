@@ -145,6 +145,44 @@ class EditPlanVoiceCharacterTests(unittest.IsolatedAsyncioTestCase):
 
 
 class EditPlanFaceTypeTests(unittest.IsolatedAsyncioTestCase):
+    async def test_replay_checks_bound_portrait_and_face_placement(self):
+        for kind, native_type in (("tachie", "TachieItem"), ("face", "TachieFaceItem")):
+            args = {"idempotency_key": "episode",
+                    "plan": {"scenes": [{"id": "intro", "items": [
+                        {"id": "character", "type": kind, "character": "Alice",
+                         "layer": 1, "frame": 0, "length": 20},
+                    ]}]}}
+            item = current(type=native_type)
+            bindings = {"bindings": [
+                {"idempotency_key": "episode", "plan_hash": editplan.plan_hash(editplan.parse_plan(args)),
+                 "items": [{"id": "character", "item_id": item["item_id"], "revision": item["revision"]}]},
+            ]}
+            for action in ("apply_edit", "reconcile_edit"):
+                for changes in ({}, {"frame": 1}, {"layer": 2}, {"length": 21}):
+                    with self.subTest(kind=kind, action=action, changes=changes):
+                        gets = [{"characters": [{"name": "Alice"}]},
+                                {"items": [{**item, **changes}]}, bindings]
+                        with (patch.object(server, "ymm4_get", AsyncMock(side_effect=gets)),
+                              patch.object(server, "ymm4_post", AsyncMock()) as post):
+                            result = await server.dispatch({"action": action, **args})
+                        post.assert_not_awaited()
+                        if changes:
+                            self.assertEqual(result.get("error_code"), "EDIT_STATE_CONFLICT", result)
+                            self.assertEqual(result["conflicts"][0]["reason"], "ITEM_PLACEMENT_MISMATCH")
+                            self.assertEqual(result["conflicts"][0]["fields"], list(changes))
+                        else:
+                            self.assertTrue(result.get("replayed"), result)
+
+    def test_replay_accepts_host_timing_for_implicit_portrait_placement(self):
+        plan = editplan.parse_plan({"plan": {"scenes": [{"id": "intro", "items": [
+            {"id": "portrait", "type": "tachie", "character": "Alice"},
+        ]}]}})
+        item = current(type="TachieItem", frame=5, length=25, layer=0)
+        record = {"plan_hash": editplan.plan_hash(plan), "items": [
+            {"id": "portrait", "item_id": item["item_id"], "revision": item["revision"]},
+        ]}
+        self.assertTrue(editplan.replay_record(plan, [item], record)["replayed"])
+
     async def test_wrong_face_type_stops_apply_before_saving_bindings(self):
         args = {"action": "apply_edit", "idempotency_key": "episode",
                 "plan": {"scenes": [{"id": "intro", "items": [
