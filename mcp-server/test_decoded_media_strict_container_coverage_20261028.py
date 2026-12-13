@@ -154,6 +154,40 @@ class StrictContainerCoverageTests(unittest.TestCase):
                 ], container_start="0.2", container_duration="0.1")
                 self.assertTrue(report["passed"], report)
 
+    def test_large_container_origin_rejects_track_at_exact_end(self):
+        origin = "1000000000000.000001"
+        duration = "0.123456"
+        report = self.inspect_tracks([
+            {"codec_type": "video", "start_time": origin, "duration": duration},
+            {"codec_type": "audio", "start_time": "1000000000000.123457", "duration": "0.01"},
+        ], container_start=origin, container_duration=duration)
+        self.assertEqual(report.get("error_code"), "EXPORT_PROBE_FAILED", report)
+
+    def test_large_container_origin_distinguishes_last_microsecond_of_overlap(self):
+        origin = "1000000000000.000001"
+        report = self.inspect_tracks([
+            {"codec_type": "video", "start_time": origin, "duration": "0.1"},
+            {"codec_type": "audio", "start_time": "1000000000000.1", "duration": "0.04"},
+        ], container_start=origin, container_duration="0.1")
+        self.assertTrue(report["passed"], report)
+        self.assertEqual(report["audio_details"][0]["start_seconds"], 0.099999)
+
+    def test_large_container_origin_preserves_a_microsecond_above_gap_tolerance(self):
+        origin = "1000000000000.000000"
+        report = self.inspect_tracks([
+            {"codec_type": "video", "start_time": origin, "duration": "4"},
+            {"codec_type": "audio", "start_time": "1000000000000.200001", "duration": "3.8"},
+        ], container_start=origin, max_silence_seconds=0.15)
+        self.assertFalse(report["passed"], report)
+        gap = next(issue for issue in report["issues"]
+                   if issue["code"] == "EXPORT_AUDIO_HEAD_GAP_EXCEEDED")
+        self.assertEqual(gap["missing_head_seconds"], 0.200001)
+
+    def test_out_of_range_timestamp_exponent_is_rejected(self):
+        report = self.inspect_tracks([
+            {"codec_type": "video", "start_time": "1e-999999999", "duration": "4"},
+        ])
+        self.assertEqual(report.get("error_code"), "EXPORT_PROBE_FAILED", report)
 
     def test_video_gap_between_staggered_tracks_is_blocking(self):
         report = self.inspect_tracks([
