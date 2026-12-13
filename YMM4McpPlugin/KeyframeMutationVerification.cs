@@ -172,7 +172,7 @@ namespace YMM4McpPlugin
             string action, int at,
             IReadOnlyList<int> beforeFrames, IReadOnlyList<double> beforeValues,
             IReadOnlyList<int> afterFrames, IReadOnlyList<double> afterValues,
-            double? defaultAfter = null)
+            double? defaultAfter = null, double? standaloneStartBefore = null)
         {
             if (action == "clear")
             {
@@ -187,6 +187,10 @@ namespace YMM4McpPlugin
             if (!TrySnapshot(beforeFrames, beforeValues, out var before) ||
                 !TrySnapshot(afterFrames, afterValues, out var after))
                 return false;
+            // A first insertion can move the standalone default into Values.
+            // Treat it as the original frame-zero value in the comparison.
+            if (action == "set" && at > 0 && before.Count == 0 && standaloneStartBefore is double start)
+                before.Add(0, start);
             // Removing the last explicit key can move an implicit start
             // value from Values to the standalone default property.
             if (action == "remove" && at > 0 && beforeValues.Count == beforeFrames.Count + 1 &&

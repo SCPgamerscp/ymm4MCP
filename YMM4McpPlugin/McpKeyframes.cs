@@ -242,10 +242,14 @@ namespace YMM4McpPlugin
                 // native methods. They can partially mutate then return false.
                 List<int> framesBefore;
                 List<double> valuesBefore;
+                double? standaloneStartBefore;
                 try
                 {
                     framesBefore = KeyframeMutationVerification.ReadFrames(anim);
                     valuesBefore = KeyframeMutationVerification.ReadValues(anim);
+                    standaloneStartBefore = action == "set" && relativeFrame > 0 &&
+                        framesBefore.Count == 0 && valuesBefore.Count == 0
+                        ? KeyframeMutationVerification.ReadDefaultValue(anim) : null;
                 }
                 catch (Exception)
                 {
@@ -297,7 +301,7 @@ namespace YMM4McpPlugin
                     {
                         "clear" => ClearKeyframes(anim),
                         "remove" => RemoveKeyframe(anim, relativeFrame),
-                        _ => UpsertKeyframe(anim, relativeFrame, value!.Value)
+                        _ => UpsertKeyframe(anim, relativeFrame, value!.Value, standaloneStartBefore)
                     });
                     // Both readbacks must succeed before a native result is trusted.
                     framesAfter = KeyframeMutationVerification.ReadFrames(anim);
@@ -306,10 +310,10 @@ namespace YMM4McpPlugin
                     // too: it executes after the host has already mutated.
                     // Some hosts expose the surviving start value as a
                     // standalone property rather than as a Values entry.
-                    bool readDefault = action == "set" ||
-                        ((action == "clear" || (action == "remove" && relativeFrame > 0)) &&
-                         framesAfter.Count == 0 && valuesAfter.Count == 0 &&
-                         valuesBefore.Count == framesBefore.Count + 1);
+                    bool readDefault = framesAfter.Count == 0 && valuesAfter.Count == 0 &&
+                        (action == "set" ||
+                         ((action == "clear" || (action == "remove" && relativeFrame > 0)) &&
+                          valuesBefore.Count == framesBefore.Count + 1));
                     defaultAfter = readDefault ? KeyframeMutationVerification.ReadDefaultValue(anim) : null;
                 }
                 catch (Exception)
@@ -326,7 +330,8 @@ namespace YMM4McpPlugin
                 if (!changed)
                 {
                     if (KeyframeMutationVerification.HasObservableChange(
-                            framesBefore, valuesBefore, framesAfter, valuesAfter))
+                            framesBefore, valuesBefore, framesAfter, valuesAfter) ||
+                        (standaloneStartBefore.HasValue && standaloneStartBefore != defaultAfter))
                     {
                         // Even a failed call can have changed the host model.
                         // Invalidate optimistic revisions and require inspection.
@@ -345,7 +350,7 @@ namespace YMM4McpPlugin
                         valuesAfter, defaultAfter) ||
                     !KeyframeMutationVerification.PreservesUnrelatedKeys(
                         action, relativeFrame, framesBefore, valuesBefore,
-                        framesAfter, valuesAfter, defaultAfter))
+                        framesAfter, valuesAfter, defaultAfter, standaloneStartBefore))
                 {
                     if (!editRequired)
                         return Failure("KEYFRAME_READBACK_MISMATCH", "現在のキーフレームを確認できません");
@@ -542,7 +547,7 @@ namespace YMM4McpPlugin
             return result;
         }
 
-        private static bool UpsertKeyframe(object anim, int frame, double value)
+        private static bool UpsertKeyframe(object anim, int frame, double value, double? standaloneStartBefore)
         {
             var before = KeyframeMutationVerification.ReadFrames(anim);
             var valuesBefore = KeyframeMutationVerification.ReadValues(anim);
@@ -554,17 +559,33 @@ namespace YMM4McpPlugin
             // AnimationValue. In that state Values.Count == Frames.Count can
             // look like a valid no-implicit-start layout, and TrySetValueAt
             // would overwrite the *original* start value and claim success.
-            bool Complete() => !isNew || KeyframeInsertionSafety.IsComplete(
-                before, valueCountBefore, KeyframeMutationVerification.ReadFrames(anim), KeyframeMutationVerification.ReadValues(anim).Count, frame);
+            bool materializesStart = before.Count == 0 && valueCountBefore == 0 && standaloneStartBefore.HasValue;
+            bool Complete()
+            {
+                if (!isNew) return true;
+                var currentFrames = KeyframeMutationVerification.ReadFrames(anim);
+                var currentValues = KeyframeMutationVerification.ReadValues(anim);
+                if (materializesStart)
+                    return currentFrames.Contains(frame) && KeyframeMutationVerification.PreservesUnrelatedKeys(
+                        "set", frame, before, valuesBefore, currentFrames, currentValues,
+                        standaloneStartBefore: standaloneStartBefore);
+                return KeyframeInsertionSafety.IsComplete(
+                    before, valueCountBefore, currentFrames, currentValues.Count, frame);
+            }
 
             bool UndoIncomplete(bool force = false)
             {
-                var currentFrames = KeyframeMutationVerification.ReadFrames(anim);
                 if (!isNew) return true;
+                var currentFrames = KeyframeMutationVerification.ReadFrames(anim);
+                if (!force && Complete()) return true;
+                // The single-insertion rollback cannot restore a standalone
+                // default that has already moved into the keyframe collection.
+                if (materializesStart)
+                    return currentFrames.Count == 0 && KeyframeMutationVerification.ReadValues(anim).Count == 0
+                        && KeyframeMutationVerification.ReadDefaultValue(anim) == standaloneStartBefore;
                 if (!currentFrames.Contains(frame))
                     return currentFrames.SequenceEqual(before)
                         && KeyframeMutationVerification.ReadValues(anim).SequenceEqual(valuesBefore);
-                if (!force && Complete()) return true;
                 int insertedIndex = currentFrames.IndexOf(frame);
                 int valueIndex = insertedIndex + valueCountBefore - before.Count;
                 if (keyFrames != null)

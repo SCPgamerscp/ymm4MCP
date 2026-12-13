@@ -232,6 +232,23 @@ static bool Preserved(string action, int at, int[] beforeFrames, double[] before
 Check(Preserved("set", 10, Array.Empty<int>(), new[] { 1.0 },
         new[] { 10 }, new[] { 1.0, 2.5 }),
     "new key insertion must preserve implicit base value");
+var defaultOnlyHost = new { DefaultValue = 1.25 };
+double? standaloneStart = KeyframeMutationVerification.ReadDefaultValue(defaultOnlyHost);
+static bool FirstKeyPreservesStart(int[] frames, double[] values, double? start)
+    => KeyframeMutationVerification.Confirm("set", 10, 2.5, frames, values, null) &&
+        KeyframeMutationVerification.PreservesUnrelatedKeys("set", 10,
+            Array.Empty<int>(), Array.Empty<double>(), frames, values, standaloneStartBefore: start);
+Check(standaloneStart == 1.25 &&
+      FirstKeyPreservesStart(new[] { 10 }, new[] { 1.25, 2.5 }, standaloneStart),
+    "first insertion may move the standalone default into the implicit start slot");
+Check(FirstKeyPreservesStart(new[] { 0, 10 }, new[] { 1.25, 2.5 }, standaloneStart),
+    "first insertion may represent the original default as an explicit zero key");
+Check(!FirstKeyPreservesStart(new[] { 10 }, new[] { 9.0, 2.5 }, standaloneStart),
+    "correct target value cannot hide a changed starting value");
+Check(!FirstKeyPreservesStart(new[] { 10 }, new[] { 2.5 }, standaloneStart),
+    "correct target value cannot hide a missing starting value");
+Check(!FirstKeyPreservesStart(new[] { 10, 20 }, new[] { 1.25, 2.5, 3.5 }, standaloneStart),
+    "correct first key and start cannot hide an unrelated added key");
 Check(Preserved("set", 10, new[] { 0, 10, 20 }, new[] { 1.0, 2.0, 3.0 },
         new[] { 0, 10, 20 }, new[] { 1.0, 2.5, 3.0 }),
     "editing a key may change only the requested value");
