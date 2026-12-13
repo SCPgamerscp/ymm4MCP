@@ -119,16 +119,24 @@ try
     Check(ProjectBackup.BeforeOverwrite(source, backups) == null,
         "missing project must not create a backup");
     File.WriteAllText(source, "original project");
+    var original = TemplateFileState.Read(source);
     string? snapshot = ProjectBackup.BeforeOverwrite(source, backups);
     Check(snapshot != null && File.Exists(snapshot) && File.ReadAllText(snapshot) == "original project",
         "a completed backup must contain the original project bytes");
     Check(Directory.GetFiles(backups, "*.partial").Length == 0,
         "a successful backup must not leave a partial file");
+    Check(TemplateFileState.CheckSaveAsDestination(source, root, true, original, snapshot, out var ready) == null &&
+          ready == original, "an unchanged backed-up destination can proceed to Save As");
     File.WriteAllText(source, "modified project");
     Check(File.ReadAllText(snapshot!) == "original project",
         "later project edits must not mutate the recovery snapshot");
 
     File.WriteAllBytes(source, Array.Empty<byte>());
+    Check(TemplateFileState.CheckSaveAsDestination(source, root, true, original, snapshot, out var truncated)?.Code
+          == "SAVE_DESTINATION_CHANGED" && truncated == null,
+        "a destination truncated after backup must be treated as a changed overwrite");
+    Check(!TemplateFileState.CanOverwriteAfterBackup(null, truncated, snapshot),
+        "an existing backup must block overwriting an unverified destination");
     bool emptyRejected = false;
     try { ProjectBackup.BeforeOverwrite(source, backups); }
     catch (InvalidDataException) { emptyRejected = true; }
@@ -150,6 +158,17 @@ try
     Check(Directory.GetFiles(backups, "*.ymmp").Length == 1
         && Directory.GetFiles(backups, "*.partial").Length == 0,
         "a locked source must not leave a misleading recovery point");
+
+    File.Delete(source);
+    Check(TemplateFileState.CheckSaveAsDestination(source, root, true, original, snapshot, out _)?.Code
+          == "SAVE_DESTINATION_CHANGED",
+        "a destination deleted after backup must not be recreated by the pending overwrite");
+    Directory.CreateDirectory(source);
+    Check(TemplateFileState.CheckSaveAsDestination(source, root, true, original, snapshot, out _)?.Code
+          == "SAVE_DESTINATION_CHANGED",
+        "a directory replacing the backed-up file must block the overwrite");
+    Check(File.ReadAllText(snapshot!) == "original project",
+        "the backup remains available after the destination disappears");
 }
 finally { Directory.Delete(root, recursive: true); }
 

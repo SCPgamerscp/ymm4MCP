@@ -397,33 +397,21 @@ namespace YMM4McpPlugin
                     !file.Matches(expectedTemplate))
                     return Failure("TEMPLATE_SOURCE_FILE_CHANGED",
                         "保存直前に元のテンプレートファイルが変更されたか、状態を確認できません");
-                // The destination or its parent may have changed while the UI was busy.
-                if (!Directory.Exists(parent))
-                    return Failure("DIRECTORY_NOT_FOUND", "保存先フォルダがありません: " + parent);
-                if (!ProjectBackup.CanUseSaveDestination(path, overwrite))
-                    return Failure("FILE_EXISTS", "保存先に既存のファイルまたはフォルダがあります");
-                var beforeSave = TemplateFileState.Read(path);
-                if (beforeSave != null && !overwrite)
-                    return Failure("FILE_EXISTS", "保存先に既存のファイルまたはフォルダがあります");
-                if (beforeSave == null && !ProjectBackup.IsNewSaveDestinationAvailable(path))
-                    return Failure("SAVE_DESTINATION_UNAVAILABLE", "保存先に新しいプロジェクトを作成できることを確認できません");
-                if (overwrite && !TemplateFileState.CanOverwriteAfterBackup(originalDestination, beforeSave, backupPath))
-                    return (object)new { success = false, error_code = "SAVE_DESTINATION_CHANGED",
-                        error = "保存先がバックアップの前後で変更されたため、上書きせず停止しました",
-                        retryable = false, outcome_unknown = false, path, backup_path = backupPath };
+                var destinationError = TemplateFileState.CheckSaveAsDestination(
+                    path, parent, overwrite, originalDestination, backupPath, out var beforeSave);
+                if (destinationError is { } rejected)
+                    return ProjectSaveFailure(rejected.Code, rejected.Message, path, backupPath);
                 var invoked = InvokeNamed(SaveAsMethodHints, path);
                 if (!invoked.ok)
-                    return (object)new { success = false, error_code = "SAVE_AS_METHOD_UNAVAILABLE",
-                        error = "別名保存のパス指定メソッドが見つかりません", retryable = false,
-                        outcome_unknown = false, backup_path = backupPath };
+                    return ProjectSaveFailure("SAVE_AS_METHOD_UNAVAILABLE",
+                        "別名保存のパス指定メソッドが見つかりません", path, backupPath);
                 if (!await ExportInvocationPolicy.WaitForProjectOperation(invoked.task))
-                    return (object)new { success = false, error_code = "SAVE_AS_FAILED",
-                        error = "YMM4が別名保存の失敗を返しました", retryable = false,
-                        outcome_unknown = true, backup_path = backupPath };
+                    return ProjectSaveFailure("SAVE_AS_FAILED",
+                        "YMM4が別名保存の失敗を返しました", path, backupPath, outcomeUnknown: true);
                 if (TemplateFileState.ReadChanged(path, beforeSave) is not TemplateFileState written)
-                    return (object)new { success = false, error_code = "SAVE_AS_UNVERIFIED",
-                        error = "別名保存後のファイル作成または更新を確認できません。再実行せず保存先を確認してください",
-                        retryable = false, outcome_unknown = true, path, backup_path = backupPath };
+                    return ProjectSaveFailure("SAVE_AS_UNVERIFIED",
+                        "別名保存後のファイル作成または更新を確認できません。再実行せず保存先を確認してください",
+                        path, backupPath, outcomeUnknown: true);
                 return (object)new { success = true, action = "save-as", path, method = invoked.method,
                     target = invoked.target, backup_path = backupPath,
                     saved_file = new { bytes = written.Bytes, last_write_utc = written.LastWriteUtc.ToString("O") } };
@@ -441,36 +429,47 @@ namespace YMM4McpPlugin
             return Application.Current.Dispatcher.Invoke(() =>
             {
                 var vm = GetMainViewModel();
-                if (vm == null) return Failure("NO_MAIN_VIEW_MODEL", "MainViewModel取得失敗");
+                if (vm == null)
+                    return ProjectSaveFailure("NO_MAIN_VIEW_MODEL", "MainViewModel取得失敗", target.path, backupPath);
                 // Do not save a project that was selected or reopened while its
                 // predecessor's file was being backed up off the dispatcher.
                 if (!EditCheckpointSafety.IsSameSaveTarget(
                     target.path, target.timeline, CurrentProjectPath(), GetSaveTimeline(vm)))
-                    return (object)new { success = false, error_code = "SAVE_PROJECT_CHANGED",
-                        error = "バックアップ中に保存対象のプロジェクトが切り替わったため、保存を中止しました",
-                        retryable = false, outcome_unknown = false, path = target.path, backup_path = backupPath };
+                    return ProjectSaveFailure("SAVE_PROJECT_CHANGED",
+                        "バックアップ中に保存対象のプロジェクトが切り替わったため、保存を中止しました",
+                        target.path, backupPath);
                 if (target.path is string path)
                 {
                     var beforeSave = TemplateFileState.Read(path);
                     if (!TemplateFileState.CanOverwriteAfterBackup(original, beforeSave, backupPath) ||
                         (beforeSave == null && !ProjectBackup.IsNewSaveDestinationAvailable(path)))
-                        return (object)new { success = false, error_code = "SAVE_DESTINATION_CHANGED",
-                            error = "バックアップ後の保存先ファイルを確認できないため、上書きせず停止しました",
-                            retryable = false, outcome_unknown = false, path, backup_path = backupPath };
+                        return ProjectSaveFailure("SAVE_DESTINATION_CHANGED",
+                            "バックアップ後の保存先ファイルを確認できないため、上書きせず停止しました",
+                            path, backupPath);
                 }
                 if (vm.GetType().GetProperty("SaveProjectCommand")?.GetValue(vm) is not ICommand command)
-                    return (object)new { success = false, error_code = "SAVE_COMMAND_UNAVAILABLE",
-                        error = "SaveProjectCommand が見つかりません", retryable = false,
-                        outcome_unknown = false, backup_path = backupPath };
+                    return ProjectSaveFailure("SAVE_COMMAND_UNAVAILABLE",
+                        "SaveProjectCommand が見つかりません", target.path, backupPath);
                 try
                 {
-                    if (!command.CanExecute(null)) return Failure("SAVE_COMMAND_UNAVAILABLE", "保存コマンドを実行できません");
+                    if (!command.CanExecute(null))
+                        return ProjectSaveFailure("SAVE_COMMAND_UNAVAILABLE",
+                            "保存コマンドを実行できません", target.path, backupPath);
                     command.Execute(null);
                 }
-                catch (Exception ex) { return Failure("SAVE_COMMAND_FAILED", ex.InnerException?.Message ?? ex.Message, true); }
+                catch (Exception ex)
+                {
+                    return ProjectSaveFailure("SAVE_COMMAND_FAILED", ex.InnerException?.Message ?? ex.Message,
+                        target.path, backupPath, outcomeUnknown: true);
+                }
                 return (object)new { success = true, action = "save", backup_path = backupPath };
             });
         }
+
+        private static object ProjectSaveFailure(
+            string code, string message, string? path, string? backupPath, bool outcomeUnknown = false)
+            => new { success = false, error_code = code, error = message, retryable = false,
+                outcome_unknown = outcomeUnknown, path, backup_path = backupPath };
 
         private static object? GetSaveTimeline(object? vm)
         {
