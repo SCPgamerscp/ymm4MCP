@@ -158,6 +158,52 @@ class VisualQaTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(current_frame, 8)
             self.assertTrue((await server.dispatch(retry))["restored_position"])
 
+    async def test_guarded_visual_qa_preserves_playhead_if_someone_moves_it(self):
+        for moved_before in (None, 13, 8):
+            with self.subTest(moved_before=moved_before):
+                current = 8
+                requests = []
+                image = png("white")
+
+                async def seek(_path, body, **_kwargs):
+                    nonlocal current
+                    target = body["frame"]
+                    requests.append((target, body.get("expected_current_frame")))
+                    if target == moved_before:
+                        # The new position can even match the sample target.
+                        current = 13 if moved_before == 13 else 21
+                    if body.get("expected_current_frame") != current:
+                        return {"success": False, "error_code": "PREVIEW_POSITION_CHANGED"}
+                    current = target
+                    return {"success": True, "currentFrame": current, "image": image}
+
+                position = {"success": True, "currentFrame": 8, "totalFrames": 100,
+                            "supports_expected_current_frame": True}
+                with (patch.object(server, "ymm4_get", AsyncMock(return_value=position)),
+                      patch.object(server, "ymm4_post", AsyncMock(side_effect=seek))):
+                    result = await server.dispatch({"action": "visual_qa",
+                                                    "start_frame": 12, "end_frame": 13})
+                if moved_before is None:
+                    self.assertTrue(result["restored_position"])
+                    self.assertEqual(current, 8)
+                else:
+                    self.assertEqual(result.get("error_code"), "PREVIEW_POSITION_CHANGED", result)
+                    self.assertFalse(result["restored_position"])
+                    self.assertEqual(current, 13 if moved_before == 13 else 21)
+                expected = [(12, 8), (13, 12)]
+                if moved_before != 13:
+                    expected.append((8, 13))
+                self.assertEqual(requests, expected)
+
+    async def test_unrestorable_original_frame_prevents_seeking(self):
+        position = {"success": True, "currentFrame": 2_147_483_648,
+                    "supports_expected_current_frame": True}
+        with (patch.object(server, "ymm4_get", AsyncMock(return_value=position)),
+              patch.object(server, "ymm4_post", AsyncMock()) as post):
+            result = await server.dispatch({"action": "visual_qa", "end_frame": 12})
+        self.assertFalse(result["success"])
+        post.assert_not_awaited()
+
     async def test_wrong_or_uncertain_captured_position_does_not_count_as_a_sample(self):
         image = {"success": True, "image": png("white")}
         for invalid in ({"currentFrame": 1}, {"currentFrame": False},

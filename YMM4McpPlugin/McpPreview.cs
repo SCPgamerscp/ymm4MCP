@@ -63,10 +63,8 @@ namespace YMM4McpPlugin
                         if (expectedFrame is int requested)
                         {
                             var activePreview = GetPreviewViewModel();
-                            var frame = GetPreviewFrame(activePreview);
                             if (!ReferenceEquals(activePreview, expectedPreview)
-                                || !(frame is int actual && actual == requested
-                                     || frame is long actualLong && actualLong == requested))
+                                || !PreviewIsAtFrame(activePreview, requested))
                             {
                                 err = "指定したプレビューフレームを確認できません";
                                 return;
@@ -164,6 +162,8 @@ namespace YMM4McpPlugin
                     ? GetStr(body, "expected_preview_timeline_id", "") : null;
                 if (expectedTimelineId != null && !Guid.TryParseExact(expectedTimelineId, "N", out _))
                     throw new ArgumentException("expected_preview_timeline_id must be a preview timeline identifier");
+                int? expectedCurrentFrame = body.ContainsKey("expected_current_frame")
+                    ? NonNegative(body, "expected_current_frame") : null;
 
                 return await RunOnUi<object>(async () =>
                 {
@@ -171,6 +171,8 @@ namespace YMM4McpPlugin
                     if (preview == null) return new { success = false, error = "PreviewViewModel not found" };
                     if (expectedTimelineId != null && GetPreviewTimelineId() != expectedTimelineId)
                         return Failure("PREVIEW_TIMELINE_CHANGED", "シーク前にプレビューのタイムラインが切り替わりました");
+                    if (expectedCurrentFrame is int current && !PreviewIsAtFrame(preview, current))
+                        return Failure("PREVIEW_POSITION_CHANGED", "シーク前に再生位置が変更されたか、現在位置を確認できません");
                     try
                     {
                         // Validate and start seeking in the same dispatcher callback.
@@ -193,6 +195,14 @@ namespace YMM4McpPlugin
                 ?? GetPropValue(preview, "Frame")
                 ?? GetPropValue(preview, "Position");
 
+        private static bool PreviewIsAtFrame(object? preview, int requested)
+            => GetPreviewFrame(preview) switch
+            {
+                int position => position == requested,
+                long position => position == requested,
+                _ => false
+            };
+
         /// <summary>現在の再生位置(フレーム)を返す</summary>
         private static object GetPlaybackPosition()
         {
@@ -210,7 +220,8 @@ namespace YMM4McpPlugin
 
                     var timeline = GetPreviewTimelineModel();
                     return (object)new { success = true, currentFrame = frame, totalFrames,
-                        timeline_id = GetTimelineId(timeline), preview_timeline_id = GetPreviewTimelineId(timeline) };
+                        timeline_id = GetTimelineId(timeline), preview_timeline_id = GetPreviewTimelineId(timeline),
+                        supports_expected_current_frame = true };
                 });
             }
             catch (Exception ex) { return new { success = false, error = ex.Message }; }
