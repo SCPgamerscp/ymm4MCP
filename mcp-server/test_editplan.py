@@ -633,6 +633,37 @@ class EditPlanDispatchTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual((recovered["added"], recovered["kept"]), (0, 1))
                 self.assertEqual([call.args[0] for call in writes.await_args_list].count("/items/text"), 1)
 
+    async def test_cancelled_edit_before_write_wins_when_last_preflight_read_finishes_first(self):
+        binding_started = asyncio.Event()
+        binding = asyncio.get_running_loop().create_future()
+
+        async def load_binding(_key):
+            binding_started.set()
+            return await binding
+
+        request = {"action": "apply_edit", **one_text_plan()}
+        with (patch.object(server, "ymm4_get", AsyncMock(side_effect=[
+                  {"characters": []}, {"items": []}])),
+              patch.object(server, "_load_edit_binding", side_effect=load_binding),
+              patch.object(server, "ymm4_post", AsyncMock(return_value={
+                  "success": False, "error_code": "TEST_UNEXPECTED_WRITE"})) as post):
+            pending = asyncio.create_task(server.dispatch(request))
+            try:
+                await asyncio.wait_for(binding_started.wait(), timeout=5)
+                worker = server._active_edit_plan
+                # Queue the worker's continuation before the caller can resume.
+                binding.set_result(None)
+                pending.cancel()
+                with self.assertRaises(asyncio.CancelledError):
+                    await pending
+                await asyncio.wait_for(worker, timeout=5)
+            finally:
+                if not pending.done():
+                    pending.cancel()
+                    await asyncio.gather(pending, return_exceptions=True)
+            post.assert_not_awaited()
+            self.assertIsNone(server._active_edit_plan)
+
     async def test_cancelled_edit_before_the_first_write_releases_the_key(self):
         host_started = asyncio.Event()
 

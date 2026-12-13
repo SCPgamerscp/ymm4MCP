@@ -2900,19 +2900,30 @@ async def run_edit_plan(args: dict, dry_run: bool) -> dict:
                 "added": 0, "rolled_back": False}
 
     write_phase = asyncio.Event()
-    worker = asyncio.create_task(_run_edit_plan(args, plan, dry_run, write_phase=write_phase))
+    # Cancellation marks the awaited future before either coroutine resumes.
+    # A completed preflight read cannot outrun that signal into a native write.
+    completion = asyncio.get_running_loop().create_future()
+    worker = asyncio.create_task(_run_edit_plan(
+        args, plan, dry_run, write_phase=write_phase, stop_requested=completion.cancelled))
     _active_edit_plan = worker
 
     def release_reservation(finished: asyncio.Task[dict]) -> None:
         global _active_edit_plan
         _active_edit_plan = None
-        # A cancelled caller may no longer be around to collect the exception.
-        if not finished.cancelled():
-            finished.exception()
+        if finished.cancelled():
+            completion.cancel()
+            return
+        error = finished.exception()
+        if completion.done():
+            return
+        if error is not None:
+            completion.set_exception(error)
+        else:
+            completion.set_result(finished.result())
 
     worker.add_done_callback(release_reservation)
     try:
-        return await asyncio.shield(worker)
+        return await completion
     except asyncio.CancelledError:
         if not write_phase.is_set():
             worker.cancel()
@@ -2923,7 +2934,8 @@ async def run_edit_plan(args: dict, dry_run: bool) -> dict:
 
 
 async def _run_edit_plan(
-    args: dict, plan: dict, dry_run: bool, *, write_phase: asyncio.Event | None = None
+    args: dict, plan: dict, dry_run: bool, *, write_phase: asyncio.Event | None = None,
+    stop_requested: Callable[[], bool] | None = None,
 ) -> dict:
     """Replay an applied plan or add the items that are still missing."""
     expected_hash = args.get("expected_plan_hash")
@@ -3073,6 +3085,9 @@ async def _run_edit_plan(
     op_index = -1
     previous_scene_id = None
     planned_starts = {scene["id"]: scene["start_frame"] for scene in plan["scenes"]}
+    if stop_requested is not None and stop_requested():
+        return {"success": False, "error_code": "EDIT_PLAN_CANCELLED",
+                "idempotency_key": plan.get("idempotency_key"), "added": 0, "rolled_back": False}
     if write_phase is not None:
         write_phase.set()
     for scene in editplan.group_ops_by_scene(preview["ops"]):
