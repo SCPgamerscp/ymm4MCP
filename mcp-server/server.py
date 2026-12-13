@@ -3064,14 +3064,12 @@ async def _run_edit_plan(
                 next_frame = editplan.observed_next_frame(current, gap)
                 cursor[scene_id] = max(cursor[scene_id], next_frame)
                 row = {"id": op["id"], "op": "keep", "item_id": op.get("item_id"),
-                       "revision": op.get("revision"), "scene_id": scene_id,
+                       "revision": op.get("revision"), "scene_id": scene_id, "kind": op["kind"],
                        "frame": current["frame"], "layer": current["layer"], "length": current["length"]}
                 if "source" in op:
                     row["requested_source_path"] = op["source"]
-                    row["kind"] = op["kind"]
                 if "text" in op:
                     row["requested_text"] = op["text"]
-                    row["kind"] = op["kind"]
                 if op["kind"] == "voice":
                     row["requested_character"] = op["character"]
                 scene_bindings.append({"id": op["id"], "item_id": op.get("item_id"), "revision": op.get("revision")})
@@ -3141,7 +3139,7 @@ async def _run_edit_plan(
                     mismatches.append("timing")
             if res.get("verified", True) is not True:
                 mismatches.append("verified")
-            content_mismatches = editplan.text_item_mismatches(
+            content_mismatches = editplan.item_content_mismatches(
                 op["kind"], op.get("text"), res,
                 expected_character=op.get("character")) if "verified" in res else []
             if content_mismatches:

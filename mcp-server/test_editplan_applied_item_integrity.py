@@ -76,6 +76,39 @@ class AppliedItemIntegrityTests(unittest.TestCase):
         failures = editplan.verify_applied_items([claim], [{**voice, "character": None}])
         self.assertEqual(failures[0]["fields"], ["character"])
 
+    def test_face_and_portrait_reuse_their_own_native_types(self):
+        face = current("native:face", type="YukkuriMovieMaker.Project.Items.TachieFaceItem", text="霊夢")
+        portrait = {**face, "item_id": "native:portrait", "type": "TachieItem", "layer": 2}
+        plan = editplan.parse_plan({"plan": {"scenes": [{"id": "scene", "items": [
+            {"id": kind, "type": kind, "character": "霊夢", "frame": 0, "layer": layer, "length": 20}
+            for kind, layer in (("face", 1), ("tachie", 2))
+        ]}]}})
+        preview = editplan.diff_plan(plan, [face, portrait])
+        self.assertTrue(preview["passed"])
+        self.assertEqual([op["item_id"] for op in preview["ops"]], ["native:face", "native:portrait"])
+        state = editplan.to_edit_state([face, portrait])
+        self.assertEqual([item["type"] for item in state["scenes"][0]["items"]], ["face", "tachie"])
+
+    def test_record_cannot_replay_a_face_as_a_portrait(self):
+        plan = editplan.parse_plan({"plan": {"scenes": [{"id": "scene", "items": [
+            {"id": "portrait", "type": "tachie", "character": "霊夢", "frame": 0, "layer": 1, "length": 20}
+        ]}]}})
+        face = current(type="TachieFaceItem", text="霊夢")
+        record = {"plan_hash": editplan.plan_hash(plan), "items": [
+            {"id": "portrait", "item_id": face["item_id"], "revision": face["revision"]}]}
+        conflict = editplan.binding_conflict(plan, [face], record)
+        self.assertEqual(conflict["conflicts"][0]["reason"], "ITEM_TYPE_UNVERIFIED")
+        self.assertEqual(conflict["conflicts"][0]["fields"], ["type"])
+        self.assertIsNone(editplan.replay_record(plan, [face], record))
+
+    def test_readback_rejects_wrong_native_face_type(self):
+        claim = {**detail(), "kind": "face"}
+        self.assertEqual(editplan.verify_applied_items([claim], [current(type="TachieFaceItem")]), [])
+        for native_type in ("TachieItem", "NotTachieFaceItem", None):
+            with self.subTest(native_type=native_type):
+                failures = editplan.verify_applied_items([claim], [current(type=native_type)])
+                self.assertEqual(failures[0]["fields"], ["type"])
+
 
 class EditPlanVoiceCharacterTests(unittest.IsolatedAsyncioTestCase):
     async def test_apply_and_replay_check_the_observed_speaker(self):
@@ -109,6 +142,33 @@ class EditPlanVoiceCharacterTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(replay.get("error_code"), "EDIT_STATE_CONFLICT", replay)
             self.assertEqual(replay["conflicts"][0]["fields"], ["character"])
             post.assert_not_awaited()
+
+
+class EditPlanFaceTypeTests(unittest.IsolatedAsyncioTestCase):
+    async def test_wrong_face_type_stops_apply_before_saving_bindings(self):
+        args = {"action": "apply_edit", "idempotency_key": "episode",
+                "plan": {"scenes": [{"id": "intro", "items": [
+                    {"id": "expression", "type": "face", "character": "Alice",
+                     "layer": 1, "frame": 0, "length": 20},
+                ]}]}}
+        empty = {"success": True, "items": [], "count": 0, "timeline_id": "timeline:" + "a" * 32}
+        wrong_item = current(type="TachieItem", text="Alice")
+        for stage in ("receipt", "readback"):
+            with self.subTest(stage=stage):
+                gets = [{"characters": [{"name": "Alice"}]}, empty, {"bindings": []}]
+                receipt = {"success": True, "verified": True, **wrong_item}
+                if stage == "readback":
+                    receipt["type"] = "TachieFaceItem"
+                    gets.append({**empty, "items": [wrong_item], "count": 1})
+                with (patch.object(server, "ymm4_get", AsyncMock(side_effect=gets)),
+                      patch.object(server, "ymm4_post", AsyncMock(return_value=receipt)) as post):
+                    result = await server.dispatch(args)
+                if stage == "receipt":
+                    self.assertEqual(result.get("error_code"), "EDIT_ADD_CONTENT_UNVERIFIED", result)
+                else:
+                    self.assertEqual(result.get("error_code"), "EDIT_VERIFY_FAILED", result)
+                    self.assertEqual(result["verification_failures"][0]["fields"], ["type"])
+                self.assertEqual([call.args[0] for call in post.await_args_list], ["/items/face"])
 
 
 if __name__ == "__main__":
