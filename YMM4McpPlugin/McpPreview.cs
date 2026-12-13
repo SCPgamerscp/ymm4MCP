@@ -49,6 +49,7 @@ namespace YMM4McpPlugin
             {
                 string? b64 = null;
                 string? err = null;
+                int? verifiedPosition = null;
                 int captureW = 0, captureH = 0;
 
                 Application.Current.Dispatcher.Invoke(() =>
@@ -138,8 +139,24 @@ namespace YMM4McpPlugin
                         captureW = cropW; captureH = cropH;
                     }
                     catch (Exception ex) { err = ex.Message; }
+                    finally
+                    {
+                        // A failed image capture can follow a successful seek.
+                        // Report the frame only while the same preview still owns it.
+                        if (err != null && expectedTimelineId != null &&
+                            expectedFrame is int requested && GetPreviewTimelineId() == expectedTimelineId)
+                        {
+                            var activePreview = GetPreviewViewModel();
+                            if (ReferenceEquals(activePreview, expectedPreview) &&
+                                PreviewIsAtFrame(activePreview, requested))
+                                verifiedPosition = requested;
+                        }
+                    }
                 });
 
+                if (err != null && verifiedPosition is int observed)
+                    return new { success = false, error_code = "PREVIEW_CAPTURE_FAILED", error = err,
+                        seek_position_confirmed = true, currentFrame = observed, preview_timeline_id = expectedTimelineId };
                 if (err != null) return new { success = false, error = err };
                 if (expectedFrame is int verifiedFrame)
                     return new { success = true, format = "png", width = captureW, height = captureH,

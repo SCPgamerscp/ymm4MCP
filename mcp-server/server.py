@@ -497,9 +497,15 @@ async def _seek_visual_qa_frame(frame: int, timeline_id: str | None, *,
     try:
         capture = await ymm4_post("/preview/seek", payload, timeout=PREVIEW_OVERHEAD_SECONDS)
         if (expected_current_frame is not None and isinstance(capture, dict)
-                and capture.get("success") is False
-                and capture.get("error_code") == "PREVIEW_POSITION_CHANGED"):
-            return capture
+                and capture.get("success") is False):
+            if capture.get("error_code") == "PREVIEW_POSITION_CHANGED":
+                return capture
+            if (capture.get("error_code") == "PREVIEW_CAPTURE_FAILED"
+                    and capture.get("seek_position_confirmed") is True
+                    and capture.get("outcome_unknown", False) is False
+                    and timeline_id is not None and capture.get("preview_timeline_id") == timeline_id
+                    and type(capture.get("currentFrame")) is int and capture["currentFrame"] == frame):
+                return capture
         if not editing.qa_result_confirmed(capture):
             return None
         if timeline_id is not None and (capture.get("preview_timeline_id") != timeline_id
@@ -625,6 +631,9 @@ async def _run_visual_qa(args: dict, expected_timeline_id: str | None,
                 break
             if last_confirmed_frame is not None:
                 last_confirmed_frame = frame
+            if data.get("success") is False:
+                failure = f"frame {frame}: 指定位置への移動を確認しましたが、画像を取得できません"
+                break
             try:
                 samples.append((frame, visual_qa.thumbnail(data.get("image"))))
             except ValueError as exc:
