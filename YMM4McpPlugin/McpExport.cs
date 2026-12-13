@@ -91,7 +91,8 @@ namespace YMM4McpPlugin
             if (errorCode == "IDEMPOTENCY_KEY_CONFLICT")
                 return Failure("IDEMPOTENCY_KEY_CONFLICT", "idempotency_key は別の書き出し要求に使用されています");
             if (job == null)
-                return Failure("JOB_PERSIST_FAILED", "書き出しジョブを保存できなかったため、開始しませんでした");
+                return JobPersistenceFailure(errorCode ?? "JOB_PERSIST_FAILED",
+                    "書き出しジョブを保存できなかったため、開始しませんでした");
             if (created)
                 _ = RunJob(job, (running, token) => ExecuteExportJob(running, parsed.path, parsed.format, parsed.timeout, token));
             return DescribeJob(job);
@@ -124,7 +125,8 @@ namespace YMM4McpPlugin
             if (errorCode == "IDEMPOTENCY_KEY_CONFLICT")
                 return Failure(errorCode, "再開キーは別の書き出し要求に使用されています");
             if (job == null)
-                return Failure("JOB_PERSIST_FAILED", "再開ジョブを保存できなかったため、開始しませんでした");
+                return JobPersistenceFailure(errorCode ?? "JOB_PERSIST_FAILED",
+                    "再開ジョブを保存できなかったため、開始しませんでした");
             if (created)
                 _ = RunJob(job, (running, token) => ExecuteExportJob(running, path, format, timeout, token));
             return DescribeJob(job);

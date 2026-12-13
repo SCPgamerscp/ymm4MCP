@@ -26,6 +26,7 @@ namespace YMM4McpPlugin
         private readonly Dictionary<string, string> _jobKeys = new();
         // Protected by _jobsLock. Restoring a snapshot is not a local edit.
         private bool _jobsNeedPersistence;
+        private string? _jobSnapshotVersion;
 
         private static string JobsFilePath => Path.Combine(McpSettings.DirectoryPath, "jobs.json");
 
@@ -114,11 +115,11 @@ namespace YMM4McpPlugin
                 job.Message = "キャンセル要求を受け付けました";
                 job.UpdatedAt = DateTime.UtcNow.ToString("o");
                 // The worker must only observe an accepted cancellation after it is durable.
-                if (!TryWriteJobsSnapshot(_jobs.Values))
+                if (WriteJobsSnapshot(_jobs.Values) is string errorCode)
                 {
                     (job.Status, job.Phase, job.Message, job.UpdatedAt) = before;
                     job.CancelRequested = false;
-                    return Failure("JOB_PERSIST_FAILED", "キャンセル要求を保存できなかったため、ジョブは中止していません");
+                    return JobPersistenceFailure(errorCode, "キャンセル要求を保存できなかったため、ジョブは中止していません");
                 }
             }
             // Cancellation callbacks can update the job, so signal outside both locks.
@@ -148,12 +149,21 @@ namespace YMM4McpPlugin
         {
             try
             {
-                if (!File.Exists(JobsFilePath)) return;
-                using var snapshots = JsonDocument.Parse(File.ReadAllText(JobsFilePath));
-                if (snapshots.RootElement.ValueKind == JsonValueKind.Null) return;
+                lock (_persistJobsLock)
                 lock (_jobsLock)
                 {
-                    foreach (var row in snapshots.RootElement.EnumerateArray())
+                    if (_jobsNeedPersistence || _jobs.Values.Any(IsActiveJob)) return;
+                    var saved = JobSnapshotSafety.ReadSnapshot(JobsFilePath);
+                    if (saved is not { } snapshot || snapshot.Version == _jobSnapshotVersion) return;
+                    using var snapshots = JsonDocument.Parse(snapshot.Content);
+                    IEnumerable<JsonElement> rows = snapshots.RootElement.ValueKind == JsonValueKind.Null
+                        ? Enumerable.Empty<JsonElement>()
+                        : snapshots.RootElement.EnumerateArray();
+                    foreach (var job in _jobs.Values)
+                        job.Cts.Dispose();
+                    _jobs.Clear();
+                    _jobKeys.Clear();
+                    foreach (var row in rows)
                     {
                         if (row.ValueKind != JsonValueKind.Object) continue;
                         try
@@ -165,7 +175,7 @@ namespace YMM4McpPlugin
                                 || _jobs.ContainsKey(snap.Id))
                                 continue;
                             var job = snap.ToJob();
-                            if (job.Status is "queued" or "running")
+                            if (IsActiveJob(job))
                             {
                                 job.Status = "interrupted";
                                 job.Phase = "interrupted";
@@ -181,6 +191,7 @@ namespace YMM4McpPlugin
                             // Ignore this malformed row; retain other jobs.
                         }
                     }
+                    _jobSnapshotVersion = snapshot.Version;
                 }
             }
             catch (Exception ex) { Log("ジョブ復元に失敗: " + ex.Message); }
@@ -223,12 +234,17 @@ namespace YMM4McpPlugin
                 lock (_jobsLock)
                 {
                     if (_jobsNeedPersistence)
-                        TryWriteJobsSnapshot(_jobs.Values);
+                        WriteJobsSnapshot(_jobs.Values);
                 }
             }
         }
 
-        private bool TryWriteJobsSnapshot(IEnumerable<McpJob> jobs, McpJob? resumedFrom = null,
+        private static object JobPersistenceFailure(string errorCode, string message)
+            => errorCode == "JOB_SNAPSHOT_CHANGED"
+                ? Failure(errorCode, "ジョブ履歴が別のインスタンスで更新されました。使用中のジョブを確認し、YMM4を再起動してください")
+                : Failure(errorCode, message);
+
+        private string? WriteJobsSnapshot(IEnumerable<McpJob> jobs, McpJob? resumedFrom = null,
             string? resumedJobId = null)
         {
             try
@@ -241,14 +257,21 @@ namespace YMM4McpPlugin
                     .Select(job => JobSnapshot.From(job,
                         ReferenceEquals(job, resumedFrom) ? resumedJobId : job.ResumedJobId))
                     .ToArray();
-                JobSnapshotSafety.WriteAtomic(JobsFilePath, JsonSerializer.Serialize(snapshots, JobJson));
+                var version = JobSnapshotSafety.TryWriteAtomic(
+                    JobsFilePath, JsonSerializer.Serialize(snapshots, JobJson), _jobSnapshotVersion);
+                if (version == null)
+                {
+                    Log("ジョブ保存に失敗: 別のインスタンスによって履歴が更新されています");
+                    return "JOB_SNAPSHOT_CHANGED";
+                }
+                _jobSnapshotVersion = version;
                 _jobsNeedPersistence = false;
-                return true;
+                return null;
             }
             catch (Exception ex)
             {
                 Log("ジョブ保存に失敗: " + ex.Message);
-                return false;
+                return "JOB_PERSIST_FAILED";
             }
         }
 
@@ -311,11 +334,8 @@ namespace YMM4McpPlugin
                     // indexed by the original synthetic resume key.
                     if (resumedFrom != null)
                     {
-                        if (!TryWriteJobsSnapshot(_jobs.Values, resumedFrom, existing.Id))
-                        {
-                            errorCode = "JOB_PERSIST_FAILED";
-                            return null;
-                        }
+                        errorCode = WriteJobsSnapshot(_jobs.Values, resumedFrom, existing.Id);
+                        if (errorCode != null) return null;
                         resumedFrom.ResumedJobId = existing.Id;
                     }
                     return existing;
@@ -334,10 +354,10 @@ namespace YMM4McpPlugin
                 };
                 // Publish only after saving. An idempotent retry may otherwise
                 // return this job before the worker has recorded it on disk.
-                if (!TryWriteJobsSnapshot(_jobs.Values.Prepend(job), resumedFrom, job.Id))
+                errorCode = WriteJobsSnapshot(_jobs.Values.Prepend(job), resumedFrom, job.Id);
+                if (errorCode != null)
                 {
                     job.Cts.Dispose();
-                    errorCode = "JOB_PERSIST_FAILED";
                     return null;
                 }
                 if (resumedFrom != null)

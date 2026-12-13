@@ -9,7 +9,7 @@ if (args.Length == 3 && args[0] == "--snapshot-writer")
 {
     int count = int.Parse(args[2]);
     for (int i = 0; i < count; i++)
-        JobSnapshotSafety.WriteAtomic(args[1],
+        ReplaceSnapshot(args[1],
             "{\"writer\":" + Environment.ProcessId + ",\"sequence\":" + i + "}");
     return;
 }
@@ -17,6 +17,19 @@ if (args.Length == 3 && args[0] == "--snapshot-writer")
 static void Check(bool condition, string message)
 {
     if (!condition) throw new Exception(message);
+}
+
+static void ReplaceSnapshot(string path, string content)
+{
+    var deadline = Stopwatch.StartNew();
+    do
+    {
+        var version = JobSnapshotSafety.ReadSnapshot(path)?.Version;
+        if (JobSnapshotSafety.TryWriteAtomic(path, content, version) != null)
+            return;
+    }
+    while (deadline.Elapsed < TimeSpan.FromSeconds(30));
+    throw new IOException("The test writer did not obtain an unchanged job snapshot.");
 }
 
 string projectPath = Path.Combine(Path.GetTempPath(), "original.ymmp");
@@ -85,19 +98,20 @@ try
     McpHttpServer.CheckSnapshotRetention(Path.Combine(directory, "retention"), originalExport, Check);
     await McpHttpServer.CheckCancellation(Path.Combine(directory, "cancellation"), originalExport, Check);
     McpHttpServer.CheckShutdownWithoutActiveJobs(Path.Combine(directory, "inactive-shutdown"), originalExport, Check);
+    McpHttpServer.CheckConcurrentRegistryWrites(Path.Combine(directory, "concurrent-registry"), originalExport, Check);
     McpHttpServer.CheckStoppedListenerRejectsDelayedWrites(Path.Combine(directory, "stopped-listener"), originalExport, Check);
     McpHttpServer.CheckShutdownRetriesPendingJobState(Path.Combine(directory, "pending-shutdown"), originalExport, Check);
     McpHttpServer.CheckCancellationPersistence(Path.Combine(directory, "cancel-persistence"), originalExport, Check);
     var path = Path.Combine(directory, "jobs.json");
-    JobSnapshotSafety.WriteAtomic(path, "{\"version\":1}");
-    JobSnapshotSafety.WriteAtomic(path, "{\"version\":2}");
+    ReplaceSnapshot(path, "{\"version\":1}");
+    ReplaceSnapshot(path, "{\"version\":2}");
     Check(JsonDocument.Parse(File.ReadAllText(path)).RootElement.GetProperty("version").GetInt32() == 2,
         "New snapshots must atomically replace old snapshots");
     // Repeated parallel replacements used to throw UnauthorizedAccessException
     // on Windows even though each writer had a unique staging filename.
     for (int round = 0; round < 4; round++)
     {
-        Parallel.For(0, 32, i => JobSnapshotSafety.WriteAtomic(
+        Parallel.For(0, 32, i => ReplaceSnapshot(
             path, "{\"version\":" + (round * 32 + i) + "}"));
     }
     var version = JsonDocument.Parse(File.ReadAllText(path)).RootElement.GetProperty("version").GetInt32();
@@ -151,7 +165,7 @@ try
     var destinationDirectory = Path.Combine(directory, "occupied");
     Directory.CreateDirectory(destinationDirectory);
     bool failed = false;
-    try { JobSnapshotSafety.WriteAtomic(destinationDirectory, "test"); }
+    try { JobSnapshotSafety.TryWriteAtomic(destinationDirectory, "test", expectedVersion: null); }
     catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
     {
         // Windows may report a directory destination as access denied.

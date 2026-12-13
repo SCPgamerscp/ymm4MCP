@@ -69,10 +69,11 @@ namespace YMM4McpPlugin
                 id = "job_malformed1", kind = "export", status = "queued",
                 idempotencyKey = "malformed", progress = new { percent = 50 }
             });
-            JobSnapshotSafety.WriteAtomic(JobsFilePath, JsonSerializer.Serialize(new[]
+            var version = JobSnapshotSafety.TryWriteAtomic(JobsFilePath, JsonSerializer.Serialize(new[]
             {
                 rows[pending.Id], malformed, JsonSerializer.SerializeToElement(42), rows[finished.Id]
-            }));
+            }), registry._jobSnapshotVersion);
+            check(version != null, "Test fixture must replace the original snapshot");
 
             var restored = new McpHttpServer();
             restored.RestorePersistedJobs();
@@ -245,6 +246,61 @@ namespace YMM4McpPlugin
             inactive.CancelAndPersistJobs();
             check(File.ReadAllBytes(JobsFilePath).SequenceEqual(newer),
                 "Shutdown without active work must not write an older snapshot over a newer one");
+        }
+
+        internal static void CheckConcurrentRegistryWrites(string directory, ExportProjectIdentity source,
+            Action<bool, string> check)
+        {
+            McpSettings.DirectoryPath = directory;
+            var writer = new McpHttpServer();
+            var stale = new McpHttpServer();
+            var request = new Dictionary<string, object?> { ["output_path"] = Path.Combine(directory, "export.mp4") };
+            writer.RestorePersistedJobs();
+            stale.RestorePersistedJobs();
+            var first = writer.CreateJob("export", request, "first", source, out _, out _)!;
+            var rejected = stale.CreateJob("export", request, "stale", source, out bool created, out string? code);
+            check(rejected == null && !created && code == "JOB_SNAPSHOT_CHANGED",
+                "two registries starting with no file must not both replace the initial snapshot");
+
+            stale.RestorePersistedJobs();
+            check(stale.FindIdempotentJob("first")?.Status == "interrupted",
+                "a restart can load the first accepted job");
+            writer.UpdateJob(first, "completed", phase: "verify", progress: 100);
+            var second = writer.CreateJob("export", request, "second", source, out _, out _)!;
+            var newer = File.ReadAllBytes(JobsFilePath);
+            rejected = stale.CreateJob("export", request, "stale", source, out created, out code);
+            check(rejected == null && !created && code == "JOB_SNAPSHOT_CHANGED" &&
+                  stale.FindIdempotentJob("stale") == null && File.ReadAllBytes(JobsFilePath).SequenceEqual(newer),
+                "a loaded but older registry cannot acknowledge a write or drop a newer accepted job");
+            var interrupted = stale.FindIdempotentJob("first")!;
+            rejected = stale.CreateJob("export", request, interrupted.Id + ":resume", source,
+                out created, out code, resumedFrom: interrupted);
+            check(rejected == null && !created && code == "JOB_SNAPSHOT_CHANGED" &&
+                  interrupted.ResumedJobId == null && File.ReadAllBytes(JobsFilePath).SequenceEqual(newer),
+                "a stale resume must not record a successor or replace the completed job state");
+
+            stale.RestorePersistedJobs();
+            check(stale.FindIdempotentJob("first") is { Status: "completed", Progress: 100 } &&
+                  stale.FindIdempotentJob("second")?.Id == second.Id,
+                "reloading must refresh existing rows as well as loading new IDs");
+            var third = stale.CreateJob("export", request, "third", source, out created, out code);
+            check(created && code == null && third != null, "a refreshed registry can accept a new job");
+            var refreshed = File.ReadAllBytes(JobsFilePath);
+
+            var cancellation = JsonSerializer.SerializeToElement(writer.CancelJob(second.Id));
+            check(cancellation.GetProperty("code").GetString() == "JOB_SNAPSHOT_CHANGED" &&
+                  !second.CancelRequested && second.Status == "queued",
+                "a stale writer must roll back a cancellation that could not be persisted");
+            writer.CancelAndPersistJobs();
+            check(File.ReadAllBytes(JobsFilePath).SequenceEqual(refreshed),
+                "shutdown of a stale writer must keep jobs accepted by a newer writer");
+
+            var restored = new McpHttpServer();
+            restored.RestorePersistedJobs();
+            check(restored.FindIdempotentJob("first")?.Id == first.Id &&
+                  restored.FindIdempotentJob("second")?.Id == second.Id &&
+                  restored.FindIdempotentJob("third")?.Id == third?.Id,
+                "every accepted job ID must still be available after restart");
         }
 
         internal static void CheckStoppedListenerRejectsDelayedWrites(string directory, ExportProjectIdentity source,

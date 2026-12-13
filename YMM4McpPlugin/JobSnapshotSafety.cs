@@ -26,8 +26,27 @@ namespace YMM4McpPlugin
             return key == null || ExportInvocationPolicy.IsValidIdempotencyKey(key);
         }
 
-        internal static void WriteAtomic(string path, string content)
+        internal static (string Content, string Version)? ReadSnapshot(string path)
         {
+            try
+            {
+                // A reader can retain the old complete snapshot while another
+                // server atomically publishes a new one on Windows.
+                using var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+                using var reader = new StreamReader(stream);
+                string content = reader.ReadToEnd();
+                return (content, SnapshotVersion(content));
+            }
+            catch (FileNotFoundException) { return null; }
+            catch (DirectoryNotFoundException) { return null; }
+        }
+
+        private static string SnapshotVersion(string content) =>
+            Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(content)));
+
+        internal static string? TryWriteAtomic(string path, string content, string? expectedVersion)
+        {
+            string nextVersion = SnapshotVersion(content);
             // Unique temp files prevent a previous failed write from corrupting
             // the next snapshot. The caller serializes snapshot generation/writes.
             string temp = path + "." + Guid.NewGuid().ToString("N") + ".tmp";
@@ -52,7 +71,12 @@ namespace YMM4McpPlugin
                         catch (AbandonedMutexException) { acquired = true; }
                         if (!acquired)
                             throw new IOException("Timed out waiting to replace the job snapshot.");
+                        // The current file must match the state used to build
+                        // this registry. Serializing moves alone loses jobs.
+                        if (ReadSnapshot(path)?.Version != expectedVersion)
+                            return null;
                         File.Move(temp, path, overwrite: true);
+                        return nextVersion;
                     }
                     finally
                     {
