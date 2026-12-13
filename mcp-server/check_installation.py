@@ -10,6 +10,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import stat
 import sys
 from urllib.parse import urlsplit
@@ -147,10 +148,15 @@ def _authenticated_status_for_profile(status_check, profile_env):
 
 def inspect_installation(local_appdata: Path, appdata: Path, *,
                          expected_port: int | None = None,
+                         expected_version: str | None = None,
                          status_check=check_connection, mcp_probe=check_stdio):
     """Verify real installed paths and authenticated status without mutation."""
     if expected_port is not None and (type(expected_port) is not int or not 1024 <= expected_port <= 65535):
         raise InstallationError("Expected YMM4 port must be an integer in 1024..65535")
+    if expected_version is not None and (
+            not isinstance(expected_version, str) or len(expected_version) > 128
+            or re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", expected_version) is None):
+        raise InstallationError("Expected plugin version must have the form MAJOR.MINOR.PATCH")
     root = local_appdata / "YMM4MCP" / "mcp-server"
     venv = root / ".venv"
     python = venv / "Scripts" / "python.exe"
@@ -251,6 +257,8 @@ def inspect_installation(local_appdata: Path, appdata: Path, *,
             raise InstallationError("Claude Desktop profiles disagree on the running version")
         if expected_port is not None and current["port"] != expected_port:
             raise InstallationError("Running YMM4 port differs from the expected port")
+        if expected_version is not None and current.get("version") != expected_version:
+            raise InstallationError("Running YMM4 plugin version differs from the expected release version")
         status = current
     # Verify the installed process can read YMM4 status with each profile's
     # actual environment. A successful handshake alone only lists tools.
@@ -324,6 +332,8 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--expected-port", type=int,
                         help="verify that profiles and the default plugin connection use this port")
+    parser.add_argument("--expected-version", metavar="MAJOR.MINOR.PATCH",
+                        help="verify that the running YMM4 plugin matches this release version")
     args = parser.parse_args(argv)
     if args.expected_port is not None and not 1024 <= args.expected_port <= 65535:
         parser.error("--expected-port must be in 1024..65535")
@@ -335,7 +345,8 @@ def main(argv: list[str] | None = None) -> int:
         return 1
     try:
         result = inspect_installation(Path(os.environ["LOCALAPPDATA"]),
-                                      Path(os.environ["APPDATA"]), expected_port=args.expected_port)
+                                      Path(os.environ["APPDATA"]), expected_port=args.expected_port,
+                                      expected_version=args.expected_version)
     except InstallationError as exc:
         print(f"FAIL: {exc}", file=sys.stderr)
         return 1

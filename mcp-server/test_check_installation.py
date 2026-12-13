@@ -6,6 +6,7 @@ import tempfile
 import unittest
 from unittest.mock import Mock, patch
 
+import check_installation
 from check_installation import InstallationError, inspect_installation
 
 
@@ -545,6 +546,42 @@ class InstallationAcceptanceTests(unittest.TestCase):
                 else:
                     with self.assertRaisesRegex(InstallationError, "status version"):
                         self.inspect()
+
+    def test_expected_release_version_rejects_stale_or_missing_version(self):
+        for version in ("1.4.9", None):
+            with self.subTest(version=version):
+                self.status.return_value = {"status": "running", "port": 8765, "version": version}
+                self.mcp.side_effect = None
+                self.mcp.return_value = {"tool_count": 4, "status_port": 8765,
+                                         "status_version": version}
+                with self.assertRaisesRegex(InstallationError, "expected release version"):
+                    self.inspect(expected_version="1.5.0")
+                self.mcp.assert_not_called()
+
+    def test_expected_release_version_matches_all_profiles_and_stdio(self):
+        self.write_config(self.store)
+        self.status.return_value = {"status": "running", "port": 8765, "version": "1.5.0"}
+        self.mcp.side_effect = None
+        self.mcp.return_value = {"tool_count": 4, "status_port": 8765, "status_version": "1.5.0"}
+        self.assertEqual(self.inspect(expected_version="1.5.0")["version"], "1.5.0")
+        self.assertEqual(self.status.call_count, 2)
+        self.assertEqual(self.mcp.call_count, 2)
+
+    def test_invalid_expected_version_fails_before_probing(self):
+        for version in ("v1.5.0", "1.5", "1.5.0\n", 150):
+            with self.subTest(version=version):
+                with self.assertRaisesRegex(InstallationError, "MAJOR.MINOR.PATCH"):
+                    self.inspect(expected_version=version)
+        self.status.assert_not_called()
+        self.mcp.assert_not_called()
+
+    def test_command_line_passes_expected_version_to_inspection(self):
+        with (patch.object(check_installation.sys, "platform", "win32"),
+              patch.dict(os.environ, LOCALAPPDATA=str(self.local), APPDATA=str(self.appdata)),
+              patch.object(check_installation, "inspect_installation", return_value={"success": True}) as inspect,
+              patch("builtins.print")):
+            self.assertEqual(check_installation.main(["--expected-version", "1.5.0"]), 0)
+        inspect.assert_called_once_with(self.local, self.appdata, expected_port=None, expected_version="1.5.0")
 
     def test_profiles_cannot_pass_with_different_versions_on_the_same_port(self):
         self.write_config(self.store)
