@@ -33,16 +33,16 @@ namespace YMM4McpPlugin
             => path.Equals("/api/project/export", StringComparison.OrdinalIgnoreCase)
                || path.StartsWith("/api/jobs", StringComparison.OrdinalIgnoreCase);
 
-        private async Task<object?> TryRouteJobs(HttpListenerRequest req, string path)
+        private async Task<object?> TryRouteJobs(HttpListenerRequest req, string path, HttpListener listener)
         {
             if (path.Equals("/api/project/export", StringComparison.OrdinalIgnoreCase) && req.HttpMethod == "POST")
-                return await EnqueueExport(req);
+                return await EnqueueExport(req, listener);
             if (!path.StartsWith("/api/jobs", StringComparison.OrdinalIgnoreCase))
                 return null;
             if (path.Equals("/api/jobs", StringComparison.OrdinalIgnoreCase) || path.Equals("/api/jobs/", StringComparison.OrdinalIgnoreCase))
             {
                 if (req.HttpMethod == "GET") return ListJobs();
-                if (req.HttpMethod == "POST") return await EnqueueExport(req);
+                if (req.HttpMethod == "POST") return await EnqueueExport(req, listener);
                 throw new ArgumentException("Unsupported jobs method");
             }
             var rest = path.Length > 10 ? path[10..].Trim('/') : "";
@@ -53,9 +53,9 @@ namespace YMM4McpPlugin
             if (parts.Length == 1 && req.HttpMethod == "GET")
                 return GetJob(id);
             if (parts.Length == 2 && parts[1].Equals("cancel", StringComparison.OrdinalIgnoreCase) && req.HttpMethod == "POST")
-                return CancelJob(id);
+                return CancelJob(id, listener);
             if (parts.Length == 2 && parts[1].Equals("resume", StringComparison.OrdinalIgnoreCase) && req.HttpMethod == "POST")
-                return ResumeJob(id);
+                return ResumeJob(id, listener);
             return Failure("NOT_FOUND", "Unknown jobs path");
         }
 
@@ -89,12 +89,17 @@ namespace YMM4McpPlugin
             }
         }
 
-        private object CancelJob(string id)
+        private static object JobListenerStopped()
+            => Failure("JOB_LISTENER_STOPPED", "要求を受信したMCPサーバーが停止したため、ジョブを変更しませんでした");
+
+        private object CancelJob(string id, HttpListener? listener)
         {
             McpJob? job;
             lock (_persistJobsLock)
             lock (_jobsLock)
             {
+                if (!ReferenceEquals(listener, _listener))
+                    return JobListenerStopped();
                 if (!_jobs.TryGetValue(id, out job))
                     return Failure("JOB_NOT_FOUND", "ジョブが見つかりません: " + id);
                 if (!IsActiveJob(job) || job.CancelRequested)
@@ -122,7 +127,7 @@ namespace YMM4McpPlugin
                 return DescribeJob(job);
         }
 
-        private object ResumeJob(string id)
+        private object ResumeJob(string id, HttpListener listener)
         {
             McpJob job;
             lock (_jobsLock)
@@ -136,7 +141,7 @@ namespace YMM4McpPlugin
                 if (job.Status is not ("failed" or "interrupted" or "cancelled"))
                     return Failure("JOB_NOT_RESUMABLE", "完了済みジョブは再開できません");
             }
-            return RestartExport(job);
+            return RestartExport(job, listener);
         }
 
         private void RestorePersistedJobs()
@@ -263,13 +268,20 @@ namespace YMM4McpPlugin
 
         private McpJob? CreateJob(string kind, Dictionary<string, object?> request, string? idempotencyKey,
             ExportProjectIdentity source,
-            out bool created, out string? errorCode, McpJob? resumedFrom = null)
+            out bool created, out string? errorCode, HttpListener? listener, McpJob? resumedFrom = null)
         {
             lock (_persistJobsLock)
             lock (_jobsLock)
             {
                 created = false;
                 errorCode = null;
+                // Stop clears the listener before inspecting active jobs under
+                // this lock. A write is either included in shutdown or refused.
+                if (!ReferenceEquals(listener, _listener))
+                {
+                    errorCode = "JOB_LISTENER_STOPPED";
+                    return null;
+                }
                 if (resumedFrom != null)
                 {
                     if (!_jobs.TryGetValue(resumedFrom.Id, out var previous) || !ReferenceEquals(previous, resumedFrom))

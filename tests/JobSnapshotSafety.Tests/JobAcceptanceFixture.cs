@@ -7,14 +7,21 @@ namespace YMM4McpPlugin
     public partial class McpHttpServer
     {
         private readonly SemaphoreSlim _editGate = new(1);
+        private HttpListener? _listener;
 
         private static object Failure(string code, string message) => new { code, message };
         private void Log(string message) { }
-        private Task<object> EnqueueExport(HttpListenerRequest request) => throw new NotSupportedException();
-        private object RestartExport(McpJob job) => throw new NotSupportedException();
+        private Task<object> EnqueueExport(HttpListenerRequest request, HttpListener listener) => throw new NotSupportedException();
+        private object RestartExport(McpJob job, HttpListener listener) => throw new NotSupportedException();
         private static bool SameJobRequest(McpJob job, string kind, Dictionary<string, object?> request,
             ExportProjectIdentity source) => job.Kind == kind && job.ExportSource == source
                 && job.Request["output_path"]?.ToString() == request["output_path"]?.ToString();
+
+        private McpJob? CreateJob(string kind, Dictionary<string, object?> request, string? key,
+            ExportProjectIdentity source, out bool created, out string? errorCode, McpJob? resumedFrom = null)
+            => CreateJob(kind, request, key, source, out created, out errorCode, _listener, resumedFrom);
+
+        private object CancelJob(string id) => CancelJob(id, _listener);
 
         internal static void CheckAcceptance(string directory, ExportProjectIdentity source, Action<bool, string> check)
         {
@@ -238,6 +245,46 @@ namespace YMM4McpPlugin
             inactive.CancelAndPersistJobs();
             check(File.ReadAllBytes(JobsFilePath).SequenceEqual(newer),
                 "Shutdown without active work must not write an older snapshot over a newer one");
+        }
+
+        internal static void CheckStoppedListenerRejectsDelayedWrites(string directory, ExportProjectIdentity source,
+            Action<bool, string> check)
+        {
+            McpSettings.DirectoryPath = directory;
+            using var oldListener = new HttpListener();
+            using var newListener = new HttpListener();
+            var registry = new McpHttpServer { _listener = oldListener };
+            var request = new Dictionary<string, object?> { ["output_path"] = Path.Combine(directory, "export.mp4") };
+            var original = registry.CreateJob("export", request, "original", source, out _, out _, oldListener)!;
+
+            registry._listener = null;
+            registry.CancelAndPersistJobs();
+            var stoppedState = File.ReadAllBytes(JobsFilePath);
+            var rejected = registry.CreateJob("export", request, "delayed", source, out bool created,
+                out string? code, oldListener);
+            check(rejected == null && !created && code == "JOB_LISTENER_STOPPED" &&
+                  File.ReadAllBytes(JobsFilePath).SequenceEqual(stoppedState),
+                "An enqueue that outlives stop must not modify the durable job state");
+
+            registry._listener = newListener;
+            var current = registry.CreateJob("export", request, "current", source, out _, out _, newListener)!;
+            var renewedState = File.ReadAllBytes(JobsFilePath);
+            string resumeKey = original.Id + ":resume";
+            rejected = registry.CreateJob("export", request, resumeKey, source, out created, out code,
+                oldListener, resumedFrom: original);
+            check(rejected == null && !created && code == "JOB_LISTENER_STOPPED" && original.ResumedJobId == null,
+                "A resume from the old listener must not create or link a successor after restart");
+            var cancellation = JsonSerializer.SerializeToElement(registry.CancelJob(current.Id, oldListener));
+            check(cancellation.GetProperty("code").GetString() == "JOB_LISTENER_STOPPED" &&
+                  !current.CancelRequested && File.ReadAllBytes(JobsFilePath).SequenceEqual(renewedState),
+                "An old cancellation must not change a current job or its snapshot");
+
+            var successor = registry.CreateJob("export", request, resumeKey, source, out created, out code,
+                newListener, resumedFrom: original);
+            check(created && code == null && successor?.Id == original.ResumedJobId,
+                "A resume from the current listener must work");
+            registry.CancelJob(current.Id, newListener);
+            check(current.CancelRequested, "A cancellation from the current listener must work");
         }
 
         internal static void CheckShutdownRetriesPendingJobState(string directory, ExportProjectIdentity source,

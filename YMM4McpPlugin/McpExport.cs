@@ -63,7 +63,7 @@ namespace YMM4McpPlugin
             return identity.IsKnown ? identity : null;
         }
 
-        private async Task<object> EnqueueExport(HttpListenerRequest req)
+        private async Task<object> EnqueueExport(HttpListenerRequest req, HttpListener listener)
         {
             var body = await ReadBody(req);
             var parsed = ParseExportRequest(body);
@@ -85,7 +85,9 @@ namespace YMM4McpPlugin
             if (ExportInvocationPolicy.CaptureOutputBaseline(parsed.path, parsed.overwrite, out _) is { } destinationError)
                 return Failure(destinationError, ExportDestinationFailureMessage(destinationError, parsed.path));
 
-            var job = CreateJob("export", request, parsed.key, source, out bool created, out string? errorCode);
+            var job = CreateJob("export", request, parsed.key, source, out bool created, out string? errorCode, listener);
+            if (errorCode == "JOB_LISTENER_STOPPED")
+                return JobListenerStopped();
             if (errorCode == "IDEMPOTENCY_KEY_CONFLICT")
                 return Failure("IDEMPOTENCY_KEY_CONFLICT", "idempotency_key は別の書き出し要求に使用されています");
             if (job == null)
@@ -95,7 +97,7 @@ namespace YMM4McpPlugin
             return DescribeJob(job);
         }
 
-        private object RestartExport(McpJob previous)
+        private object RestartExport(McpJob previous, HttpListener listener)
         {
             var source = previous.ExportSource;
             if (source == null || !source.IsKnown)
@@ -112,7 +114,9 @@ namespace YMM4McpPlugin
             // The predecessor ID makes repeated resume calls idempotent even when the
             // original request had no key. A failed successor can itself be resumed.
             var job = CreateJob("export", request, previous.Id + ":resume", source,
-                out bool created, out string? errorCode, resumedFrom: previous);
+                out bool created, out string? errorCode, listener, resumedFrom: previous);
+            if (errorCode == "JOB_LISTENER_STOPPED")
+                return JobListenerStopped();
             if (errorCode == "JOB_RESUME_HISTORY_EXPIRED")
                 return Failure(errorCode, "再開先の履歴が保持期間を過ぎました。同じジョブを再投入しません");
             if (errorCode == "JOB_NOT_FOUND")

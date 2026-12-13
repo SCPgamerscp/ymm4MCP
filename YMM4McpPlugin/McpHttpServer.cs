@@ -34,7 +34,7 @@ namespace YMM4McpPlugin
         const uint PW_RENDERFULLCONTENT = 2; // DirectX/OpenGL対応フラグ
 
         private readonly object _lifecycle = new();
-        private HttpListener? _listener;
+        private volatile HttpListener? _listener;
         private string _token = "";
         private bool _allowAdvanced;
         public McpSettings Settings { get; } = McpSettings.Load();
@@ -109,7 +109,7 @@ namespace YMM4McpPlugin
                 while (listener.IsListening)
                 {
                     var ctx = await listener.GetContextAsync();
-                    _ = HandleRequest(ctx);
+                    _ = HandleRequest(ctx, listener);
                 }
             }
             catch (HttpListenerException) { }
@@ -134,7 +134,7 @@ namespace YMM4McpPlugin
                 CryptographicOperations.FixedTimeEquals(Encoding.UTF8.GetBytes(expected), Encoding.UTF8.GetBytes(supplied));
         }
 
-        private async Task HandleRequest(HttpListenerContext context)
+        private async Task HandleRequest(HttpListenerContext context, HttpListener listener)
         {
             var req = context.Request;
             var res = context.Response;
@@ -167,7 +167,7 @@ namespace YMM4McpPlugin
                     }
                 }
                 Log($"{req.HttpMethod} {path}");
-                object? result = await TryRouteJobs(req, path);
+                object? result = await TryRouteJobs(req, path, listener);
                 result ??= await TryRouteEdits(req, path);
                 result ??= (req.HttpMethod, path) switch
                 {
