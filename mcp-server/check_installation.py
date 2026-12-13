@@ -229,13 +229,14 @@ def inspect_installation(local_appdata: Path, appdata: Path, *,
     if expected_port is not None and configured_ports - {expected_port}:
         raise InstallationError("Claude Desktop configured port differs from the expected port")
     descriptor = root.parent / "connection.json"
-    if expected_port is not None:
+    require_default_descriptor = expected_port is not None or expected_version is not None
+    if require_default_descriptor:
         descriptor_paths.add(descriptor)
     # A profile may use a different descriptor, or supply the token and URL
     # without a descriptor. Guard both existing files and expected absence.
     try:
         descriptor_signatures = {
-            path: _installation_file_signature(path, missing_ok=expected_port is None or path != descriptor)
+            path: _installation_file_signature(path, missing_ok=not require_default_descriptor or path != descriptor)
             for path in descriptor_paths
         }
     except InstallationError:
@@ -277,12 +278,12 @@ def inspect_installation(local_appdata: Path, appdata: Path, *,
         if report.get("status_version") != status.get("version"):
             raise InstallationError("Installed MCP server YMM4 status version differs from direct HTTP")
         mcp_tool_counts.append(report["tool_count"])
-    if expected_port is not None:
+    if require_default_descriptor:
         # Explicit profile overrides could otherwise hide a stale plugin descriptor.
         current = _authenticated_status_for_profile(status_check, {
             "LOCALAPPDATA": str(local_appdata), "YMM4_CONNECTION_FILE": str(descriptor)})
         if not isinstance(current, dict) or current.get("status") != "running" or \
-                type(current.get("port")) is not int or current["port"] != expected_port:
+                type(current.get("port")) is not int or current["port"] != status["port"]:
             raise InstallationError("Default YMM4 connection descriptor differs from the expected port")
         if current.get("version") != status.get("version"):
             raise InstallationError("Default YMM4 connection descriptor version differs from the installed profiles")
@@ -333,7 +334,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--expected-port", type=int,
                         help="verify that profiles and the default plugin connection use this port")
     parser.add_argument("--expected-version", metavar="MAJOR.MINOR.PATCH",
-                        help="verify that the running YMM4 plugin matches this release version")
+                        help="verify this release version in profiles and the default plugin connection")
     args = parser.parse_args(argv)
     if args.expected_port is not None and not 1024 <= args.expected_port <= 65535:
         parser.error("--expected-port must be in 1024..65535")

@@ -7,7 +7,7 @@
 3. YMM4を起動して「ツール」→「MCP連携サーバー」で自動起動・ポートを確認します。
 4. 展開したZIPフォルダーを削除しても構いません。インストール済みの `%LOCALAPPDATA%\YMM4MCP\mcp-server\check_installation.cmd` を、使用した `.ymme` のバージョンを `--expected-version` に指定して実行します。成功時は `success: true`、検証したClaudeプロファイル数、認証済みstatus、ポート、バージョンが表示されます。
 
-配布ファイルが `YMM4McpPlugin-1.5.0.ymme` の場合は、PowerShellで以下を実行します。すべてのプロファイルで、そのバージョンを認証付きHTTPとMCP経由のstatusで確認します。
+配布ファイルが `YMM4McpPlugin-1.5.0.ymme` の場合は、PowerShellで以下を実行します。すべてのプロファイルで、そのバージョンを認証付きHTTPとMCP経由のstatusで確認します。YMM4が生成した既定の `connection.json` でも認証し、同じポートとバージョンを確認します。
 
 ```powershell
 & "$env:LOCALAPPDATA\YMM4MCP\mcp-server\check_installation.cmd" --expected-version 1.5.0
@@ -40,4 +40,4 @@ YMM4の画面でポートを変更し、MCPサーバーを再起動します。C
 
 CIでは `python -m unittest -v test_check_mcp_stdio` により同じSDKを用いた実プロセスのMCP初期化と、ローカルのテスト用HTTPサーバーへのstatus呼び出しを確認します。これはWindows/YMM4実機での配布・プラグイン読み込み確認とは区別してください。
 
-直接のHTTP検査とMCP経由のstatusは、ポートとプラグインのバージョンが一致する必要があります。複数のClaudeプロファイルや `--expected-port` で確認する既定の接続も、同じバージョンであることを照合します。
+直接のHTTP検査とMCP経由のstatusは、ポートとプラグインのバージョンが一致する必要があります。複数のClaudeプロファイルや、`--expected-port` または `--expected-version` で確認する既定の接続も照合します。
