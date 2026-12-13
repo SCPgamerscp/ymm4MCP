@@ -145,6 +145,11 @@ namespace YMM4McpPlugin
             }
         }
 
+        internal static bool IsSameSaveTarget(string? beforePath, object? beforeTimeline,
+            string? currentPath, object? currentTimeline)
+            => ReferenceEquals(beforeTimeline, currentTimeline) &&
+                (beforePath == null ? currentPath == null : SameProject(beforePath, currentPath));
+
         // Reopening a project can replace its timelines, even at the same path.
         // Old records without a live identity remain readable for backup restore.
         internal static string? ItemRollbackTimelineError(string? expected, string? current)

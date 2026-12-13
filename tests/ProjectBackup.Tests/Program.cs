@@ -50,6 +50,13 @@ try
     {
         var expected = TemplateFileState.Parse(json.RootElement);
         Check(TemplateFileState.Read(template) == expected, "capture the exact saved size and UTC timestamp");
+        Check(TemplateFileState.CanOverwriteAfterBackup(expected, TemplateFileState.Read(template), "backup.ymmp"),
+            "an unchanged file with a completed backup may be overwritten");
+        Check(!TemplateFileState.CanOverwriteAfterBackup(expected, TemplateFileState.Read(template), null),
+            "an existing file without a backup must not be overwritten");
+        Check(!TemplateFileState.CanOverwriteAfterBackup(null, TemplateFileState.Read(template), null) &&
+              TemplateFileState.CanOverwriteAfterBackup(null, null, null),
+            "allow a new file only when the destination remained absent");
         Check(expected.Matches(template), "an unchanged source must still be usable");
         Check(TemplateFileState.ReadChanged(template, expected) == null,
             "an unchanged overwrite destination must not verify a new save");
@@ -57,6 +64,8 @@ try
             "a new nonempty destination must expose its saved metadata");
         File.AppendAllText(template, "-updated");
         File.SetLastWriteTimeUtc(template, expected.LastWriteUtc);
+        Check(!TemplateFileState.CanOverwriteAfterBackup(expected, TemplateFileState.Read(template), "backup.ymmp"),
+            "a file that changed during the backup must not be overwritten");
         Check(!expected.Matches(template), "a source with changed length must block opening");
         Check(TemplateFileState.ReadChanged(template, expected)?.Bytes > expected.Bytes,
             "a length change must verify an overwrite");

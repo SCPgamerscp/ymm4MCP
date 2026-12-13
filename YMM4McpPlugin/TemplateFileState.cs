@@ -32,6 +32,10 @@ namespace YMM4McpPlugin
 
         internal bool Matches(string path) => Read(path) == this;
 
+        internal static bool CanOverwriteAfterBackup(
+            TemplateFileState? original, TemplateFileState? current, string? backupPath)
+            => original == current && (current == null || backupPath != null);
+
         internal static TemplateFileState? ReadChanged(string path, TemplateFileState? previous)
         {
             var written = Read(path);

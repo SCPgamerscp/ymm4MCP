@@ -407,7 +407,7 @@ namespace YMM4McpPlugin
                     return Failure("FILE_EXISTS", "保存先に既存のファイルまたはフォルダがあります");
                 if (beforeSave == null && !ProjectBackup.IsNewSaveDestinationAvailable(path))
                     return Failure("SAVE_DESTINATION_UNAVAILABLE", "保存先に新しいプロジェクトを作成できることを確認できません");
-                if (overwrite && (beforeSave != originalDestination || (beforeSave != null && backupPath == null)))
+                if (overwrite && !TemplateFileState.CanOverwriteAfterBackup(originalDestination, beforeSave, backupPath))
                     return (object)new { success = false, error_code = "SAVE_DESTINATION_CHANGED",
                         error = "保存先がバックアップの前後で変更されたため、上書きせず停止しました",
                         retryable = false, outcome_unknown = false, path, backup_path = backupPath };
@@ -432,13 +432,32 @@ namespace YMM4McpPlugin
 
         private object SaveCurrentProject()
         {
+            var target = Application.Current.Dispatcher.Invoke(() =>
+                (path: CurrentProjectPath(), timeline: GetSaveTimeline(GetMainViewModel())));
+            var original = target.path == null ? (TemplateFileState?)null : TemplateFileState.Read(target.path);
             string? backupPath;
-            try { backupPath = BackupProjectFile(CurrentProjectPath()); }
+            try { backupPath = BackupProjectFile(target.path); }
             catch (Exception ex) { return Failure("BACKUP_FAILED", "既存プロジェクトを退避できません: " + ex.Message); }
             return Application.Current.Dispatcher.Invoke(() =>
             {
                 var vm = GetMainViewModel();
                 if (vm == null) return Failure("NO_MAIN_VIEW_MODEL", "MainViewModel取得失敗");
+                // Do not save a project that was selected or reopened while its
+                // predecessor's file was being backed up off the dispatcher.
+                if (!EditCheckpointSafety.IsSameSaveTarget(
+                    target.path, target.timeline, CurrentProjectPath(), GetSaveTimeline(vm)))
+                    return (object)new { success = false, error_code = "SAVE_PROJECT_CHANGED",
+                        error = "バックアップ中に保存対象のプロジェクトが切り替わったため、保存を中止しました",
+                        retryable = false, outcome_unknown = false, path = target.path, backup_path = backupPath };
+                if (target.path is string path)
+                {
+                    var beforeSave = TemplateFileState.Read(path);
+                    if (!TemplateFileState.CanOverwriteAfterBackup(original, beforeSave, backupPath) ||
+                        (beforeSave == null && !ProjectBackup.IsNewSaveDestinationAvailable(path)))
+                        return (object)new { success = false, error_code = "SAVE_DESTINATION_CHANGED",
+                            error = "バックアップ後の保存先ファイルを確認できないため、上書きせず停止しました",
+                            retryable = false, outcome_unknown = false, path, backup_path = backupPath };
+                }
                 if (vm.GetType().GetProperty("SaveProjectCommand")?.GetValue(vm) is not ICommand command)
                     return (object)new { success = false, error_code = "SAVE_COMMAND_UNAVAILABLE",
                         error = "SaveProjectCommand が見つかりません", retryable = false,
@@ -451,6 +470,12 @@ namespace YMM4McpPlugin
                 catch (Exception ex) { return Failure("SAVE_COMMAND_FAILED", ex.InnerException?.Message ?? ex.Message, true); }
                 return (object)new { success = true, action = "save", backup_path = backupPath };
             });
+        }
+
+        private static object? GetSaveTimeline(object? vm)
+        {
+            var timeline = vm == null ? null : GetPropObj(vm, "ActiveTimelineViewModel");
+            return timeline == null ? null : GetTimelineModel(timeline) ?? timeline;
         }
 
         private static string? BackupProjectFile(string? path)
