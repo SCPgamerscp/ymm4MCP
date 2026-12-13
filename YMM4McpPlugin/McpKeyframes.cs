@@ -589,9 +589,9 @@ namespace YMM4McpPlugin
                 int insertedIndex = currentFrames.IndexOf(frame);
                 int valueIndex = insertedIndex + valueCountBefore - before.Count;
                 if (keyFrames != null)
-                    TryInvokeNamed(keyFrames, new[] { "Remove", "RemoveKeyFrame", "RemoveKeyframe" }, frame);
+                    TryInvokeNamed(anim, keyFrames, new[] { "Remove", "RemoveKeyFrame", "RemoveKeyframe" }, frame);
                 if (KeyframeMutationVerification.ReadFrames(anim).Contains(frame))
-                    TryInvokeNamed(anim, KeyframeRemoveNames, frame);
+                    TryInvokeNamed(anim, anim, KeyframeRemoveNames, frame);
                 // A host Remove may remove the frame but leave the extra
                 // AnimationValue. Never retry with misaligned collections.
                 if (KeyframeMutationVerification.ReadFrames(anim).Contains(frame)) return false;
@@ -609,18 +609,18 @@ namespace YMM4McpPlugin
             }
 
             if (TrySetValueAt(anim, frame, value) && Complete()) return true;
-            if (TryInvokeNamed(anim, KeyframeMethodNames, frame, value) && Complete()) return true;
+            if (TryInvokeNamed(anim, anim, KeyframeMethodNames, frame, value) && Complete()) return true;
             if (!UndoIncomplete()) return false;
 
             if (!KeyframeMutationVerification.ReadFrames(anim).Contains(frame))
-                TryInvokeNamed(anim, KeyframeMethodNames, frame);
+                TryInvokeNamed(anim, anim, KeyframeMethodNames, frame);
             if (Complete() && TrySetValueAt(anim, frame, value)) return true;
             if (!UndoIncomplete(force: true)) return false;
 
             if (keyFrames != null)
             {
                 if (!KeyframeMutationVerification.ReadFrames(anim).Contains(frame))
-                    TryInvokeNamed(keyFrames, new[] { "Add", "AddKeyFrame", "Insert" }, frame);
+                    TryInvokeNamed(anim, keyFrames, new[] { "Add", "AddKeyFrame", "Insert" }, frame);
                 if (Complete() && TrySetValueAt(anim, frame, value)) return true;
                 if (!UndoIncomplete(force: true)) return false;
             }
@@ -631,9 +631,9 @@ namespace YMM4McpPlugin
 
         private static bool RemoveKeyframe(object anim, int frame)
         {
-            if (TryInvokeNamed(anim, KeyframeRemoveNames, frame)) return true;
+            if (TryInvokeNamed(anim, anim, KeyframeRemoveNames, frame)) return true;
             var keyFrames = GetPropObj(anim, "KeyFrames");
-            if (keyFrames != null && TryInvokeNamed(keyFrames, new[] { "Remove", "RemoveKeyFrame" }, frame)) return true;
+            if (keyFrames != null && TryInvokeNamed(anim, keyFrames, new[] { "Remove", "RemoveKeyFrame" }, frame)) return true;
             return KeyframeCollectionRemoval.TryRemove(anim, frame);
         }
 
@@ -693,7 +693,20 @@ namespace YMM4McpPlugin
             return false;
         }
 
-        private static bool TryInvokeNamed(object target, IEnumerable<string> names, params object[] args)
-            => KeyframeMethodInvoker.TryInvokeNamed(target, names, args);
+        private static bool TryInvokeNamed(object animation, object target, IEnumerable<string> names, params object[] args)
+        {
+            var frames = KeyframeMutationVerification.ReadFrames(animation);
+            var values = KeyframeMutationVerification.ReadValues(animation);
+            bool readDefault = frames.Count == 0 && values.Count == 0;
+            var defaultValue = readDefault ? KeyframeMutationVerification.ReadDefaultValue(animation) : null;
+            return KeyframeMethodInvoker.TryInvokeNamed(target, names, () =>
+            {
+                if (KeyframeMutationVerification.HasObservableChange(
+                        frames, values, KeyframeMutationVerification.ReadFrames(animation),
+                        KeyframeMutationVerification.ReadValues(animation)) ||
+                    (readDefault && defaultValue != KeyframeMutationVerification.ReadDefaultValue(animation)))
+                    throw new InvalidOperationException("A failed native keyframe call changed the animation.");
+            }, args);
+        }
     }
 }

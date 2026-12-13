@@ -12,6 +12,10 @@ namespace YMM4McpPlugin
     internal static class KeyframeMethodInvoker
     {
         public static bool TryInvokeNamed(object target, IEnumerable<string> names, params object[] args)
+            => TryInvokeNamed(target, names, null, args);
+
+        internal static bool TryInvokeNamed(
+            object target, IEnumerable<string> names, Action? verifyFailedCall, params object[] args)
         {
             if (target == null || names == null || args == null) return false;
             var methods = target.GetType().GetMethods(BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance);
@@ -48,15 +52,17 @@ namespace YMM4McpPlugin
                         }
                         if (!compatible) continue;
                         var result = method.Invoke(target, call);
-                        if ((method.ReturnType == typeof(bool) || method.ReturnType == typeof(bool?))
-                            && result is not true)
-                            continue;
-                        return true;
+                        if ((method.ReturnType != typeof(bool) && method.ReturnType != typeof(bool?))
+                            || result is true)
+                            return true;
                     }
                     catch
                     {
                         // A different YMM4 version may expose an incompatible overload.
                     }
+                    // A failed host call may still change the animation. The
+                    // verification exception must escape the overload loop.
+                    verifyFailedCall?.Invoke();
                 }
             }
             return false;
