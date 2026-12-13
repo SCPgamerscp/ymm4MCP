@@ -16,8 +16,8 @@ class StrictContainerCoverageTests(unittest.TestCase):
         self.path = Path(directory.name) / "export.mp4"
         self.path.write_bytes(b"fake media " * 16)
 
-    def inspect_tracks(self, streams, *, container_start="0", **options):
-        metadata = {"format": {"duration": "4", "start_time": container_start},
+    def inspect_tracks(self, streams, *, container_start="0", container_duration="4", **options):
+        metadata = {"format": {"duration": container_duration, "start_time": container_start},
                     "streams": streams}
 
         def fake_run(command, timeout):
@@ -128,6 +128,31 @@ class StrictContainerCoverageTests(unittest.TestCase):
             max_black_seconds=0.15)
         self.assertFalse(report["passed"], report)
         self.assertIn("EXPORT_VIDEO_TAIL_GAP_EXCEEDED", self.codes(report))
+
+    def test_tracks_touching_container_bounds_without_overlap_are_rejected(self):
+        cases = (
+            ("0.2", "0.1", "0.3", "0.04"),
+            ("0.3", "0.1", "0.1", "0.2"),
+        )
+        for origin, duration, track_start, track_length in cases:
+            for kind in ("video", "audio"):
+                with self.subTest(origin=origin, track_start=track_start, kind=kind):
+                    streams = [{"codec_type": kind, "start_time": track_start, "duration": track_length}]
+                    if kind == "audio":
+                        streams.insert(0, {"codec_type": "video", "start_time": origin,
+                                           "duration": duration})
+                    report = self.inspect_tracks(streams, container_start=origin, container_duration=duration)
+                    self.assertFalse(report["success"], report)
+                    self.assertEqual(report["error_code"], "EXPORT_PROBE_FAILED")
+
+    def test_tracks_overlapping_container_bounds_remain_valid(self):
+        for track_start, track_length in (("0.29", "0.02"), ("0.1", "0.11")):
+            with self.subTest(track_start=track_start):
+                report = self.inspect_tracks([
+                    {"codec_type": "video", "start_time": "0.2", "duration": "0.1"},
+                    {"codec_type": "audio", "start_time": track_start, "duration": track_length},
+                ], container_start="0.2", container_duration="0.1")
+                self.assertTrue(report["passed"], report)
 
 
     def test_video_gap_between_staggered_tracks_is_blocking(self):

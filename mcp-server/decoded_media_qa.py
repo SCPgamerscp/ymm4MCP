@@ -1112,6 +1112,8 @@ def inspect(path, *, require_audio=True, sample_seconds=8, full_decode=False,
             container_start = (min(known_starts) if known_starts
                                and all(value is not None for value in known_starts)
                                else 0.0)
+        exact_duration = Fraction(str(duration))
+        exact_container_start = Fraction(str(container_start))
         for stream in streams:
             if (stream["codec_type"] in ("video", "audio")
                     and stream.get("disposition", {}).get("attached_pic") != 1):
@@ -1120,7 +1122,10 @@ def inspect(path, *, require_audio=True, sample_seconds=8, full_decode=False,
                     relative_start = stream_start - container_start
                     if not math.isfinite(relative_start):
                         raise ValueError("stream start offset overflow")
-                    if relative_start >= duration:
+                    # Float subtraction can invent a tiny overlap for a track
+                    # that only touches the container's start or end.
+                    exact_relative_start = Fraction(str(stream_start)) - exact_container_start
+                    if exact_relative_start >= exact_duration:
                         raise ValueError("stream starts at or beyond container end")
                     # Finite individual timestamps can still overflow when
                     # added. Reject them before QA emits Infinity in JSON.
@@ -1129,7 +1134,7 @@ def inspect(path, *, require_audio=True, sample_seconds=8, full_decode=False,
                         relative_end = relative_start + track_length
                         if not math.isfinite(relative_end):
                             raise ValueError("stream end offset overflow")
-                        if relative_end <= 0:
+                        if exact_relative_start + Fraction(str(track_length)) <= 0:
                             raise ValueError("stream ends before container begins")
     except (ValueError, TypeError, KeyError, OverflowError, RecursionError):
         return failure("EXPORT_PROBE_FAILED", "動画の尺・ストリーム情報が不正です")
@@ -1254,7 +1259,6 @@ def inspect(path, *, require_audio=True, sample_seconds=8, full_decode=False,
     # explicit expected duration, with a bounded tolerance.
     # Compare the reported decimal times without binary float subtraction
     # so a difference exactly at the tolerance is accepted.
-    exact_duration = Fraction(str(duration))
     if expected_duration_seconds is not None:
         difference = exact_duration - Fraction(str(expected_duration_seconds))
         if abs(difference) > Fraction(str(duration_tolerance_seconds)):
@@ -1299,7 +1303,6 @@ def inspect(path, *, require_audio=True, sample_seconds=8, full_decode=False,
     # A successful tail decode only proves that some samples exist in the
     # final window. Track metadata can reveal an earlier end within it.
     tail_tolerance = Fraction("0.05") if require_tracks_to_end else 1
-    exact_container_start = Fraction(str(container_start))
     for kind, tracks in (("video", videos), ("audio", audios)):
         for ordinal, stream in enumerate(tracks):
             track_duration = _optional_stream_time(stream.get("duration"))
