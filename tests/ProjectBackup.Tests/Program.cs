@@ -62,6 +62,10 @@ try
             "an unchanged overwrite destination must not verify a new save");
         Check(TemplateFileState.ReadChanged(template, null) == expected,
             "a new nonempty destination must expose its saved metadata");
+        Check(TemplateFileState.VerifiesCurrentSave(template, expected, wasSaved: true, isSaved: true),
+            "a clean project with an existing file can report a successful no-op save");
+        Check(!TemplateFileState.VerifiesCurrentSave(template, expected, wasSaved: false, isSaved: true),
+            "an unchanged destination cannot verify saving dirty edits");
         File.AppendAllText(template, "-updated");
         File.SetLastWriteTimeUtc(template, expected.LastWriteUtc);
         Check(!TemplateFileState.CanOverwriteAfterBackup(expected, TemplateFileState.Read(template), "backup.ymmp"),
@@ -69,6 +73,13 @@ try
         Check(!expected.Matches(template), "a source with changed length must block opening");
         Check(TemplateFileState.ReadChanged(template, expected)?.Bytes > expected.Bytes,
             "a length change must verify an overwrite");
+        Check(TemplateFileState.VerifiesCurrentSave(template, expected, wasSaved: false, isSaved: true),
+            "a changed destination and a saved project verify an ordinary save");
+        Check(TemplateFileState.VerifiesCurrentSave(template, null, wasSaved: false, isSaved: true),
+            "a newly created nonempty destination can verify an ordinary save");
+        foreach (bool? isSaved in new bool?[] { false, null })
+            Check(!TemplateFileState.VerifiesCurrentSave(template, expected, wasSaved: false, isSaved),
+                "a changed file is insufficient when YMM4 cannot confirm that editing state was saved");
         File.WriteAllText(template, "replaced");
         File.SetLastWriteTimeUtc(template, expected.LastWriteUtc.AddSeconds(10));
         Check(!expected.Matches(template), "a same-size replacement must block opening");
@@ -78,6 +89,8 @@ try
         File.WriteAllText(template, "");
         Check(TemplateFileState.ReadChanged(template, expected) == null,
             "an overwrite leaving an empty file must not verify");
+        Check(!TemplateFileState.VerifiesCurrentSave(template, expected, wasSaved: true, isSaved: true),
+            "an empty destination cannot verify a save even if the host reports a saved project");
         File.Delete(template);
         Check(!expected.Matches(template), "a missing source must block opening");
         Check(TemplateFileState.ReadChanged(template, expected) == null,

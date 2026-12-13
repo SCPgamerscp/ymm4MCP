@@ -418,15 +418,23 @@ namespace YMM4McpPlugin
             });
         }
 
-        private object SaveCurrentProject()
+        private async Task<object> SaveCurrentProject()
         {
             var target = Application.Current.Dispatcher.Invoke(() =>
-                (path: CurrentProjectPath(), timeline: GetSaveTimeline(GetMainViewModel())));
-            var original = target.path == null ? (TemplateFileState?)null : TemplateFileState.Read(target.path);
+            {
+                var vm = GetMainViewModel();
+                return (path: CurrentProjectPath(), timeline: GetSaveTimeline(vm), hasViewModel: vm != null);
+            });
+            if (!target.hasViewModel)
+                return ProjectSaveFailure("NO_MAIN_VIEW_MODEL", "MainViewModel取得失敗", target.path, null);
+            if (target.path is not string path)
+                return ProjectSaveFailure("SAVE_PATH_REQUIRED",
+                    "保存先が未指定です。別名保存でプロジェクトのパスを指定してください", null, null);
+            var original = TemplateFileState.Read(path);
             string? backupPath;
-            try { backupPath = BackupProjectFile(target.path); }
+            try { backupPath = BackupProjectFile(path); }
             catch (Exception ex) { return Failure("BACKUP_FAILED", "既存プロジェクトを退避できません: " + ex.Message); }
-            return Application.Current.Dispatcher.Invoke(() =>
+            return await RunOnUi(async () =>
             {
                 var vm = GetMainViewModel();
                 if (vm == null)
@@ -438,31 +446,59 @@ namespace YMM4McpPlugin
                     return ProjectSaveFailure("SAVE_PROJECT_CHANGED",
                         "バックアップ中に保存対象のプロジェクトが切り替わったため、保存を中止しました",
                         target.path, backupPath);
-                if (target.path is string path)
-                {
-                    var beforeSave = TemplateFileState.Read(path);
-                    if (!TemplateFileState.CanOverwriteAfterBackup(original, beforeSave, backupPath) ||
-                        (beforeSave == null && !ProjectBackup.IsNewSaveDestinationAvailable(path)))
-                        return ProjectSaveFailure("SAVE_DESTINATION_CHANGED",
-                            "バックアップ後の保存先ファイルを確認できないため、上書きせず停止しました",
-                            path, backupPath);
-                }
+                var beforeSave = TemplateFileState.Read(path);
+                if (!TemplateFileState.CanOverwriteAfterBackup(original, beforeSave, backupPath) ||
+                    (beforeSave == null && !ProjectBackup.IsNewSaveDestinationAvailable(path)))
+                    return ProjectSaveFailure("SAVE_DESTINATION_CHANGED",
+                        "バックアップ後の保存先ファイルを確認できないため、上書きせず停止しました",
+                        path, backupPath);
                 if (vm.GetType().GetProperty("SaveProjectCommand")?.GetValue(vm) is not ICommand command)
                     return ProjectSaveFailure("SAVE_COMMAND_UNAVAILABLE",
                         "SaveProjectCommand が見つかりません", target.path, backupPath);
+                bool? wasSaved;
                 try
                 {
                     if (!command.CanExecute(null))
                         return ProjectSaveFailure("SAVE_COMMAND_UNAVAILABLE",
                             "保存コマンドを実行できません", target.path, backupPath);
-                    command.Execute(null);
+                    wasSaved = CurrentProjectSaveState();
+                    var executeAsync = ExportInvocationPolicy.FindAwaitableCommand(command);
+                    if (executeAsync == null)
+                    {
+                        command.Execute(null);
+                    }
+                    else
+                    {
+                        var task = ExportInvocationPolicy.GetCompletionTask(
+                            executeAsync.Invoke(command, new object?[] { null }));
+                        if (task == null)
+                            return ProjectSaveFailure("SAVE_UNVERIFIED",
+                                "YMM4の保存完了を確認できません。再実行せず保存先を確認してください",
+                                path, backupPath, outcomeUnknown: true);
+                        if (!await ExportInvocationPolicy.WaitForProjectOperation(task))
+                            return ProjectSaveFailure("SAVE_COMMAND_FAILED", "YMM4が保存の失敗を返しました",
+                                path, backupPath, outcomeUnknown: true);
+                    }
                 }
                 catch (Exception ex)
                 {
                     return ProjectSaveFailure("SAVE_COMMAND_FAILED", ex.InnerException?.Message ?? ex.Message,
                         target.path, backupPath, outcomeUnknown: true);
                 }
-                return (object)new { success = true, action = "save", backup_path = backupPath };
+                const string unverified = "対象プロジェクトの保存を確認できません。再実行せず保存先を確認してください";
+                try
+                {
+                    if (EditCheckpointSafety.IsSameSaveTarget(
+                            path, target.timeline, CurrentProjectPath(), GetSaveTimeline(GetMainViewModel())) &&
+                        TemplateFileState.VerifiesCurrentSave(path, beforeSave, wasSaved, CurrentProjectSaveState()))
+                        return (object)new { success = true, action = "save", path, backup_path = backupPath };
+                }
+                catch (Exception ex)
+                {
+                    return ProjectSaveFailure("SAVE_UNVERIFIED", unverified + " " + (ex.InnerException?.Message ?? ex.Message),
+                        path, backupPath, outcomeUnknown: true);
+                }
+                return ProjectSaveFailure("SAVE_UNVERIFIED", unverified, path, backupPath, outcomeUnknown: true);
             });
         }
 

@@ -59,5 +59,12 @@ namespace YMM4McpPlugin
             var written = Read(path);
             return written == previous ? null : written;
         }
+
+        internal static bool VerifiesCurrentSave(
+            string path, TemplateFileState? beforeSave, bool? wasSaved, bool? isSaved)
+        {
+            var written = Read(path);
+            return isSaved is true && written != null && (wasSaved is true || written != beforeSave);
+        }
     }
 }
