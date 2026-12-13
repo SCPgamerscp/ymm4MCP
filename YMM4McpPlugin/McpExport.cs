@@ -378,7 +378,18 @@ namespace YMM4McpPlugin
             string? backupPath;
             try { backupPath = overwrite ? BackupProjectFile(path) : null; }
             catch (Exception ex) { return Failure("BACKUP_FAILED", "既存プロジェクトを退避できません: " + ex.Message); }
-            return await RunOnUi(async () =>
+            bool saveAttempted = false;
+            try
+            {
+                return await RunOnUi(SaveOnUi);
+            }
+            catch (Exception ex)
+            {
+                return ProjectSaveFailure("SAVE_AS_FAILED", ex.InnerException?.Message ?? ex.Message,
+                    path, backupPath, outcomeUnknown: saveAttempted);
+            }
+
+            async Task<object> SaveOnUi()
             {
                 // The caller's earlier GET cannot prevent the active project
                 // changing before the save request reaches the dispatcher.
@@ -401,6 +412,7 @@ namespace YMM4McpPlugin
                     path, parent, overwrite, originalDestination, backupPath, out var beforeSave);
                 if (destinationError is { } rejected)
                     return ProjectSaveFailure(rejected.Code, rejected.Message, path, backupPath);
+                saveAttempted = true;
                 var invoked = InvokeNamed(SaveAsMethodHints, path);
                 if (!invoked.ok)
                     return ProjectSaveFailure("SAVE_AS_METHOD_UNAVAILABLE",
@@ -415,7 +427,7 @@ namespace YMM4McpPlugin
                 return (object)new { success = true, action = "save-as", path, method = invoked.method,
                     target = invoked.target, backup_path = backupPath,
                     saved_file = new { bytes = written.Bytes, last_write_utc = written.LastWriteUtc.ToString("O") } };
-            });
+            }
         }
 
         private async Task<object> SaveCurrentProject()
