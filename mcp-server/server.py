@@ -488,19 +488,22 @@ def require_edit_target(args: dict, *, item_id_allowed: bool = True, partial: bo
 
 
 async def _seek_visual_qa_frame(frame: int, timeline_id: str | None, *,
-                                expected_current_frame: int | None = None) -> dict | None:
+                                expected_current_frame: int | None = None,
+                                capture_image: bool = True) -> dict | None:
     payload = {"frame": frame, "verify_frame": True}
     if timeline_id is not None:
         payload["expected_preview_timeline_id"] = timeline_id
     if expected_current_frame is not None:
         payload["expected_current_frame"] = expected_current_frame
+    if not capture_image:
+        payload["capture_image"] = False
     try:
         capture = await ymm4_post("/preview/seek", payload, timeout=PREVIEW_OVERHEAD_SECONDS)
         if (expected_current_frame is not None and isinstance(capture, dict)
                 and capture.get("success") is False):
             if capture.get("error_code") == "PREVIEW_POSITION_CHANGED":
                 return capture
-            if (capture.get("error_code") == "PREVIEW_CAPTURE_FAILED"
+            if (capture_image and capture.get("error_code") == "PREVIEW_CAPTURE_FAILED"
                     and capture.get("seek_position_confirmed") is True
                     and capture.get("outcome_unknown", False) is False
                     and timeline_id is not None and capture.get("preview_timeline_id") == timeline_id
@@ -615,6 +618,8 @@ async def _run_visual_qa(args: dict, expected_timeline_id: str | None,
         return {"success": False, "passed": False, "error_code": "VISUAL_QA_CANCELLED"}
     samples = []
     last_confirmed_frame = original if position.get("supports_expected_current_frame") is True else None
+    restore_without_capture = (last_confirmed_frame is not None and timeline_id is not None
+                               and position.get("supports_seek_without_capture") is True)
     position_changed = False
     failure = None
     restoration = False
@@ -643,7 +648,8 @@ async def _run_visual_qa(args: dict, expected_timeline_id: str | None,
         if not position_changed:
             try:
                 restored = await _seek_visual_qa_frame(
-                    original, timeline_id, expected_current_frame=last_confirmed_frame)
+                    original, timeline_id, expected_current_frame=last_confirmed_frame,
+                    capture_image=not restore_without_capture)
                 if restored is not None:
                     position_changed = restored.get("error_code") == "PREVIEW_POSITION_CHANGED"
                     restoration = not position_changed

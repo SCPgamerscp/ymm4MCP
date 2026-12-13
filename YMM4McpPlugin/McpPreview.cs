@@ -175,12 +175,15 @@ namespace YMM4McpPlugin
                 var body = await ReadBody(req);
                 int frame = GetInt(body, "frame", 0);
                 bool verifyFrame = GetBool(body, "verify_frame", false);
+                bool captureImage = GetBool(body, "capture_image", true);
                 string? expectedTimelineId = body.ContainsKey("expected_preview_timeline_id")
                     ? GetStr(body, "expected_preview_timeline_id", "") : null;
                 if (expectedTimelineId != null && !Guid.TryParseExact(expectedTimelineId, "N", out _))
                     throw new ArgumentException("expected_preview_timeline_id must be a preview timeline identifier");
                 int? expectedCurrentFrame = body.ContainsKey("expected_current_frame")
                     ? NonNegative(body, "expected_current_frame") : null;
+                if (!captureImage && (expectedTimelineId == null || expectedCurrentFrame == null || frame < 0))
+                    throw new ArgumentException("A seek without capture requires a non-negative frame, expected_preview_timeline_id and expected_current_frame");
 
                 return await RunOnUi<object>(async () =>
                 {
@@ -198,6 +201,15 @@ namespace YMM4McpPlugin
                     catch (Exception ex)
                     {
                         return new { success = false, error = $"SeekAsync failed: {ex.Message}" };
+                    }
+                    if (!captureImage)
+                    {
+                        if (GetPreviewTimelineId() != expectedTimelineId ||
+                            !ReferenceEquals(GetPreviewViewModel(), preview))
+                            return Failure("PREVIEW_TIMELINE_CHANGED", "シーク中にプレビューのタイムラインが切り替わりました");
+                        if (!PreviewIsAtFrame(preview, frame))
+                            return Failure("PREVIEW_POSITION_UNVERIFIED", "シーク後の再生位置を確認できません");
+                        return new { success = true, currentFrame = frame, preview_timeline_id = expectedTimelineId };
                     }
                     await Task.Delay(300);
                     return CapturePreview(req, preview, verifyFrame || expectedTimelineId != null ? frame : null,
@@ -238,7 +250,7 @@ namespace YMM4McpPlugin
                     var timeline = GetPreviewTimelineModel();
                     return (object)new { success = true, currentFrame = frame, totalFrames,
                         timeline_id = GetTimelineId(timeline), preview_timeline_id = GetPreviewTimelineId(timeline),
-                        supports_expected_current_frame = true };
+                        supports_expected_current_frame = true, supports_seek_without_capture = true };
                 });
             }
             catch (Exception ex) { return new { success = false, error = ex.Message }; }
