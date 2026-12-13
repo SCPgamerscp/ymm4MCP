@@ -52,6 +52,10 @@ namespace YMM4McpPlugin
             return null;
         }
 
+        internal static double ReadRequiredDefaultValue(object animation)
+            => ReadDefaultValue(animation) ??
+               throw new InvalidOperationException("Animation has no readable standalone start value");
+
         // Do not silently omit malformed host entries during keyframe readback.
         // Dropping one Frame or Value can turn a partial native mutation into a
         // seemingly valid collection and cause the API to report false success.
@@ -189,8 +193,12 @@ namespace YMM4McpPlugin
                 return false;
             // A first insertion can move the standalone default into Values.
             // Treat it as the original frame-zero value in the comparison.
-            if (action == "set" && at > 0 && before.Count == 0 && standaloneStartBefore is double start)
+            if (action == "set" && at > 0 && before.Count == 0)
+            {
+                if (standaloneStartBefore is not double start || !double.IsFinite(start))
+                    return false;
                 before.Add(0, start);
+            }
             // Removing the last explicit key can move an implicit start
             // value from Values to the standalone default property.
             if (action == "remove" && at > 0 && beforeValues.Count == beforeFrames.Count + 1 &&

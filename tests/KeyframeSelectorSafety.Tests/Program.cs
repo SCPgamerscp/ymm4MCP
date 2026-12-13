@@ -233,7 +233,7 @@ Check(Preserved("set", 10, Array.Empty<int>(), new[] { 1.0 },
         new[] { 10 }, new[] { 1.0, 2.5 }),
     "new key insertion must preserve implicit base value");
 var defaultOnlyHost = new { DefaultValue = 1.25 };
-double? standaloneStart = KeyframeMutationVerification.ReadDefaultValue(defaultOnlyHost);
+double standaloneStart = KeyframeMutationVerification.ReadRequiredDefaultValue(defaultOnlyHost);
 static bool FirstKeyPreservesStart(int[] frames, double[] values, double? start)
     => KeyframeMutationVerification.Confirm("set", 10, 2.5, frames, values, null) &&
         KeyframeMutationVerification.PreservesUnrelatedKeys("set", 10,
@@ -247,6 +247,12 @@ Check(!FirstKeyPreservesStart(new[] { 10 }, new[] { 9.0, 2.5 }, standaloneStart)
     "correct target value cannot hide a changed starting value");
 Check(!FirstKeyPreservesStart(new[] { 10 }, new[] { 2.5 }, standaloneStart),
     "correct target value cannot hide a missing starting value");
+Check(!FirstKeyPreservesStart(new[] { 10 }, new[] { 2.5 }, null),
+    "first insertion cannot verify an unreadable original start value");
+Check(!FirstKeyPreservesStart(new[] { 10 }, new[] { 1.25, 2.5 }, double.NaN),
+    "a non-finite snapshot cannot verify the materialized start");
+Check(Preserved("set", 0, Array.Empty<int>(), Array.Empty<double>(), new[] { 0 }, new[] { 2.5 }),
+    "setting frame zero can directly provide a new start value");
 Check(!FirstKeyPreservesStart(new[] { 10, 20 }, new[] { 1.25, 2.5, 3.5 }, standaloneStart),
     "correct first key and start cannot hide an unrelated added key");
 Check(Preserved("set", 10, new[] { 0, 10, 20 }, new[] { 1.0, 2.0, 3.0 },
@@ -400,6 +406,12 @@ static void RejectObserved(Action read, string reason)
     catch (InvalidOperationException) { return; }
     throw new Exception("Unsafe keyframe readback was accepted: " + reason);
 }
+RejectObserved(() => KeyframeMutationVerification.ReadRequiredDefaultValue(new { Frames = Array.Empty<int>() }),
+    "an absent default cannot authorize first insertion");
+RejectObserved(() => KeyframeMutationVerification.ReadRequiredDefaultValue(new { DefaultValue = "unreadable" }),
+    "a malformed default cannot authorize first insertion");
+RejectObserved(() => KeyframeMutationVerification.ReadRequiredDefaultValue(new { DefaultValue = double.PositiveInfinity }),
+    "a non-finite default cannot authorize first insertion");
 var observedFrames = KeyframeMutationVerification.ParseObservedFrames(new object[] { 0, 12 });
 Check(observedFrames.SequenceEqual(new[] { 0, 12 }),
     "valid host frames must preserve their order and count");

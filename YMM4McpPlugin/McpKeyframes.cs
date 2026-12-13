@@ -249,14 +249,14 @@ namespace YMM4McpPlugin
                     valuesBefore = KeyframeMutationVerification.ReadValues(anim);
                     standaloneStartBefore = action == "set" && relativeFrame > 0 &&
                         framesBefore.Count == 0 && valuesBefore.Count == 0
-                        ? KeyframeMutationVerification.ReadDefaultValue(anim) : null;
+                        ? KeyframeMutationVerification.ReadRequiredDefaultValue(anim) : null;
                 }
                 catch (Exception)
                 {
                     // No native edit has started. Never mutate an animation
                     // whose initial state cannot be represented faithfully.
                     return Failure(voiceGuard != null ? "BGM_DUCKING_GUARD_UNAVAILABLE" : "KEYFRAME_READBACK_INVALID",
-                        "変更前のAnimationに読取不能なFrames/Valuesがあります。編集せず中止しました");
+                        "変更前のAnimationのFrames、Values、または開始値を読み取れないため、編集せず中止しました");
                 }
                 // Reject an already malformed or unordered host layout before
                 // binding a detached animation or calling a native mutation.
@@ -704,8 +704,9 @@ namespace YMM4McpPlugin
                 if (KeyframeMutationVerification.HasObservableChange(
                         frames, values, KeyframeMutationVerification.ReadFrames(animation),
                         KeyframeMutationVerification.ReadValues(animation)) ||
-                    (readDefault && defaultValue != KeyframeMutationVerification.ReadDefaultValue(animation)))
-                    throw new InvalidOperationException("A failed native keyframe call changed the animation.");
+                    (readDefault && (!defaultValue.HasValue ||
+                        defaultValue != KeyframeMutationVerification.ReadDefaultValue(animation))))
+                    throw new InvalidOperationException("A failed native keyframe call left the animation changed or unverified.");
             }, args);
         }
     }
