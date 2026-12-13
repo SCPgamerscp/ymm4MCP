@@ -295,6 +295,17 @@ Check(!KeyframeMutationVerification.PreservesUnrelatedKeys("remove", 10,
 Check(!KeyframeMutationVerification.PreservesUnrelatedKeys("remove", 10,
         new[] { 10, 20 }, new[] { 1.0, 2.5, 3.0 }, Array.Empty<int>(), Array.Empty<double>(), defaultAfter: 1.0),
     "preserving the default must not hide the removal of another key");
+Check(!KeyframeMutationVerification.RequiresMutation("clear", 0, Array.Empty<int>()),
+    "clearing an animation without explicit keys must leave its default untouched");
+Check(!KeyframeMutationVerification.RequiresMutation("remove", 0, new[] { 10 }),
+    "an implicit start value must not be passed to the native key removal method");
+Check(!KeyframeMutationVerification.RequiresMutation("remove", 12, new[] { 10 }),
+    "removing an absent frame must not call a native mutator");
+Check(KeyframeMutationVerification.RequiresMutation("remove", 0, new[] { 0, 10 }) &&
+      KeyframeMutationVerification.RequiresMutation("remove", 10, new[] { 10 }) &&
+      KeyframeMutationVerification.RequiresMutation("clear", 0, new[] { 10 }) &&
+      KeyframeMutationVerification.RequiresMutation("set", 0, Array.Empty<int>()),
+    "explicit keys and edits to the default must still reach mutation");
 Check(Verified("remove", 10, null, new[] { 0 }, new[] { 1.0 }),
     "native removal must confirm frame absence");
 Check(!Verified("remove", 10, null, new[] { 0, 10 }, new[] { 1.0, 2.5 }),

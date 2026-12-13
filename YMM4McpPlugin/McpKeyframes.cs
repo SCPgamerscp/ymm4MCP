@@ -284,18 +284,21 @@ namespace YMM4McpPlugin
                 if (action == "set" && !KeyframeHostBinding.CanSetAt(item, anim, relativeFrame))
                     return Failure("KEYFRAME_BINDING_UNAVAILABLE",
                         "Animationをアイテムの共有KeyFramesに接続できませんでした。未接続のキーを追加しないため処理を中止しました");
+                // A native clear or remove can reset the animation's base
+                // value even when there is no explicit key to delete.
+                bool editRequired = KeyframeMutationVerification.RequiresMutation(action, relativeFrame, framesBefore);
                 bool changed;
                 List<int> framesAfter;
                 List<double> valuesAfter;
                 double? defaultAfter;
                 try
                 {
-                    if (action == "clear")
-                        changed = ClearKeyframes(anim);
-                    else if (action == "remove")
-                        changed = RemoveKeyframe(anim, relativeFrame);
-                    else
-                        changed = UpsertKeyframe(anim, relativeFrame, value!.Value);
+                    changed = !editRequired || (action switch
+                    {
+                        "clear" => ClearKeyframes(anim),
+                        "remove" => RemoveKeyframe(anim, relativeFrame),
+                        _ => UpsertKeyframe(anim, relativeFrame, value!.Value)
+                    });
                     // Both readbacks must succeed before a native result is trusted.
                     framesAfter = KeyframeMutationVerification.ReadFrames(anim);
                     valuesAfter = KeyframeMutationVerification.ReadValues(anim);
@@ -311,6 +314,8 @@ namespace YMM4McpPlugin
                 }
                 catch (Exception)
                 {
+                    if (!editRequired)
+                        return Failure("KEYFRAME_READBACK_INVALID", "現在のキーフレームを読み取れません");
                     // A native call may have modified the animation before
                     // throwing, or the host may refuse to expose its new state.
                     // Fail closed and invalidate any optimistic revision.
@@ -342,6 +347,8 @@ namespace YMM4McpPlugin
                         action, relativeFrame, framesBefore, valuesBefore,
                         framesAfter, valuesAfter, defaultAfter))
                 {
+                    if (!editRequired)
+                        return Failure("KEYFRAME_READBACK_MISMATCH", "現在のキーフレームを確認できません");
                     MarkItemChanged(item);
                     return Failure("KEYFRAME_READBACK_MISMATCH",
                         "YMM4が操作成功を返しましたが、キーフレームの読戻しが一致しません。再試行前にinspectで状態を確認してください");
@@ -355,15 +362,17 @@ namespace YMM4McpPlugin
                 }
                 catch (Exception)
                 {
+                    if (!editRequired)
+                        return Failure("KEYFRAME_READBACK_INVALID", "現在のキーフレームを読み取れません");
                     MarkItemChanged(item);
                     return Failure("KEYFRAME_PARTIAL_MUTATION",
                         "編集後の一覧読戻しに失敗しました。変更済みの可能性があるため状態を再確認してください");
                 }
-                MarkItemChanged(item);
-                var vm = GetMainViewModel();
-                if (vm != null)
+                if (editRequired)
                 {
-                    var model = GetMainModel(vm);
+                    MarkItemChanged(item);
+                    var vm = GetMainViewModel();
+                    var model = vm == null ? null : GetMainModel(vm);
                     if (model != null) TryRecordHistory(model);
                 }
                 var identity = GetItemIdentity(item);
@@ -613,12 +622,6 @@ namespace YMM4McpPlugin
             // Otherwise a failure halfway through leaves an edited animation.
             if (KeyframeCollectionRemoval.TryClear(anim)) return true;
             var frames = KeyframeMutationVerification.ReadFrames(anim).OrderByDescending(f => f).ToArray();
-            if (frames.Length == 0)
-            {
-                foreach (var name in new[] { "ClearKeyFrames", "Clear", "ResetKeyFrames" })
-                    if (TryInvokeNamed(anim, new[] { name })) return true;
-                return false;
-            }
             bool any = false;
             foreach (var frame in frames)
             {

@@ -2,6 +2,7 @@ using System;
 using System.Collections;
 using System.Collections.Generic;
 using System.Globalization;
+using System.Linq;
 using System.Reflection;
 
 namespace YMM4McpPlugin
@@ -92,6 +93,14 @@ namespace YMM4McpPlugin
 
         internal static bool IsInItemRange(int relativeFrame, int length)
             => length > 0 && relativeFrame >= 0 && relativeFrame < length;
+
+        internal static bool RequiresMutation(string action, int at, IReadOnlyList<int> frames)
+            => action switch
+            {
+                "clear" => frames.Count > 0,
+                "remove" => frames.Contains(at),
+                _ => true
+            };
 
         internal static bool HasObservableChange(
             IReadOnlyList<int> beforeFrames, IReadOnlyList<double> beforeValues,
