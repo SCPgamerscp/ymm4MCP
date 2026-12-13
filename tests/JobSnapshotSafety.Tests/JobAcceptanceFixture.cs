@@ -73,7 +73,7 @@ namespace YMM4McpPlugin
             {
                 rows[pending.Id], malformed, JsonSerializer.SerializeToElement(42), rows[finished.Id]
             }), registry._jobSnapshotVersion);
-            check(version != null, "Test fixture must replace the original snapshot");
+            check(version.WrittenVersion != null, "Test fixture must replace the original snapshot");
 
             var restored = new McpHttpServer();
             restored.RestorePersistedJobs();
@@ -301,6 +301,34 @@ namespace YMM4McpPlugin
                   restored.FindIdempotentJob("second")?.Id == second.Id &&
                   restored.FindIdempotentJob("third")?.Id == third?.Id,
                 "every accepted job ID must still be available after restart");
+        }
+
+        internal static void CheckCorruptSnapshot(string directory, ExportProjectIdentity source,
+            Action<bool, string> check)
+        {
+            McpSettings.DirectoryPath = directory;
+            Directory.CreateDirectory(directory);
+            var request = new Dictionary<string, object?> { ["output_path"] = Path.Combine(directory, "export.mp4") };
+            var registry = new McpHttpServer();
+            foreach (var corrupt in new[] { "[", "{\"status\":\"running\"}" })
+            {
+                File.WriteAllText(JobsFilePath, corrupt);
+                registry.RestorePersistedJobs();
+                var rejected = registry.CreateJob("export", request, "corrupt", source, out bool created, out var code);
+                check(rejected == null && !created && code == "JOB_SNAPSHOT_CORRUPT" &&
+                      File.ReadAllText(JobsFilePath) == corrupt && registry.FindIdempotentJob("corrupt") == null,
+                    "malformed JSON and a wrong root type must be reported separately from stale snapshots");
+            }
+
+            File.Move(JobsFilePath, JobsFilePath + ".invalid");
+            registry.RestorePersistedJobs();
+            var job = registry.CreateJob("export", request, "recovered", source, out _, out _)!;
+            File.WriteAllText(JobsFilePath, "[");
+            var cancellation = JsonSerializer.SerializeToElement(registry.CancelJob(job.Id));
+            check(cancellation.GetProperty("code").GetString() == "JOB_SNAPSHOT_CORRUPT" &&
+                  job.Status == "queued" && !job.CancelRequested && !job.Cts.IsCancellationRequested &&
+                  File.ReadAllText(JobsFilePath) == "[",
+                "corruption after startup must preserve the file and reject cancellation before notifying the worker");
         }
 
         internal static void CheckStoppedListenerRejectsDelayedWrites(string directory, ExportProjectIdentity source,

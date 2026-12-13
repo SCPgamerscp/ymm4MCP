@@ -38,7 +38,8 @@ namespace YMM4McpPlugin
         private static string SnapshotVersion(string content) =>
             Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(content)));
 
-        internal static string? TryWriteAtomic(string path, string content, string? expectedVersion)
+        internal static (string? WrittenVersion, string? ConflictingContent) TryWriteAtomic(
+            string path, string content, string? expectedVersion)
         {
             string nextVersion = SnapshotVersion(content);
             // Unique temp files prevent a previous failed write from corrupting
@@ -47,14 +48,15 @@ namespace YMM4McpPlugin
             try
             {
                 File.WriteAllText(temp, content);
-                return WithSnapshotLock<string?>(path, () =>
+                return WithSnapshotLock<(string?, string?)>(path, () =>
                 {
                     // The current file must match the state used to build
                     // this registry. Serializing moves alone loses jobs.
-                    if (ReadSnapshotCore(path)?.Version != expectedVersion)
-                        return null;
+                    var current = ReadSnapshotCore(path);
+                    if (current?.Version != expectedVersion)
+                        return (null, current?.Content);
                     File.Move(temp, path, overwrite: true);
-                    return nextVersion;
+                    return (nextVersion, null);
                 });
             }
             finally
@@ -72,7 +74,12 @@ namespace YMM4McpPlugin
             if (OperatingSystem.IsWindows())
                 fullPath = fullPath.ToUpperInvariant();
             string mutexName = "YMM4McpJobSnapshot_" + SnapshotVersion(fullPath);
-            using var mutex = new Mutex(false, mutexName);
+            // Different login sessions of this user share the same jobs.json.
+            using var mutex = new Mutex(mutexName, new NamedWaitHandleOptions
+            {
+                CurrentUserOnly = true,
+                CurrentSessionOnly = false
+            });
             bool acquired = false;
             try
             {

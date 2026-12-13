@@ -155,7 +155,7 @@ namespace YMM4McpPlugin
                     if (_jobsNeedPersistence || _jobs.Values.Any(IsActiveJob)) return;
                     var saved = JobSnapshotSafety.ReadSnapshot(JobsFilePath);
                     if (saved is not { } snapshot || snapshot.Version == _jobSnapshotVersion) return;
-                    using var snapshots = JsonDocument.Parse(snapshot.Content);
+                    using var snapshots = ParseJobSnapshot(snapshot.Content);
                     IEnumerable<JsonElement> rows = snapshots.RootElement.ValueKind == JsonValueKind.Null
                         ? Enumerable.Empty<JsonElement>()
                         : snapshots.RootElement.EnumerateArray();
@@ -240,9 +240,23 @@ namespace YMM4McpPlugin
         }
 
         private static object JobPersistenceFailure(string errorCode, string message)
-            => errorCode == "JOB_SNAPSHOT_CHANGED"
-                ? Failure(errorCode, "ジョブ履歴が別のインスタンスで更新されました。使用中のジョブを確認し、YMM4を再起動してください")
-                : Failure(errorCode, message);
+            => Failure(errorCode, errorCode switch
+            {
+                "JOB_SNAPSHOT_CHANGED" =>
+                    "ジョブ履歴が別のインスタンスで更新されました。使用中のジョブを確認し、YMM4を再起動してください",
+                "JOB_SNAPSHOT_CORRUPT" =>
+                    "ジョブ履歴を読み取れません。YMM4を終了し、次のファイルをバックアップして修復するか、別名に移してから再起動してください: " + JobsFilePath,
+                _ => message
+            });
+
+        private static JsonDocument ParseJobSnapshot(string content)
+        {
+            var snapshot = JsonDocument.Parse(content);
+            if (snapshot.RootElement.ValueKind is JsonValueKind.Array or JsonValueKind.Null)
+                return snapshot;
+            snapshot.Dispose();
+            throw new JsonException("The job snapshot must contain a job array.");
+        }
 
         private string? WriteJobsSnapshot(IEnumerable<McpJob> jobs, McpJob? resumedFrom = null,
             string? resumedJobId = null)
@@ -257,14 +271,23 @@ namespace YMM4McpPlugin
                     .Select(job => JobSnapshot.From(job,
                         ReferenceEquals(job, resumedFrom) ? resumedJobId : job.ResumedJobId))
                     .ToArray();
-                var version = JobSnapshotSafety.TryWriteAtomic(
+                var write = JobSnapshotSafety.TryWriteAtomic(
                     JobsFilePath, JsonSerializer.Serialize(snapshots, JobJson), _jobSnapshotVersion);
-                if (version == null)
+                if (write.WrittenVersion == null)
                 {
+                    if (write.ConflictingContent is string current)
+                    {
+                        try { using var snapshot = ParseJobSnapshot(current); }
+                        catch (JsonException ex)
+                        {
+                            Log("ジョブ保存に失敗: 履歴ファイルを読み取れません: " + ex.Message);
+                            return "JOB_SNAPSHOT_CORRUPT";
+                        }
+                    }
                     Log("ジョブ保存に失敗: 別のインスタンスによって履歴が更新されています");
                     return "JOB_SNAPSHOT_CHANGED";
                 }
-                _jobSnapshotVersion = version;
+                _jobSnapshotVersion = write.WrittenVersion;
                 _jobsNeedPersistence = false;
                 return null;
             }

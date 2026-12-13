@@ -25,7 +25,7 @@ static void ReplaceSnapshot(string path, string content)
     do
     {
         var version = JobSnapshotSafety.ReadSnapshot(path)?.Version;
-        if (JobSnapshotSafety.TryWriteAtomic(path, content, version) != null)
+        if (JobSnapshotSafety.TryWriteAtomic(path, content, version).WrittenVersion != null)
             return;
     }
     while (deadline.Elapsed < TimeSpan.FromSeconds(30));
@@ -99,6 +99,7 @@ try
     await McpHttpServer.CheckCancellation(Path.Combine(directory, "cancellation"), originalExport, Check);
     McpHttpServer.CheckShutdownWithoutActiveJobs(Path.Combine(directory, "inactive-shutdown"), originalExport, Check);
     McpHttpServer.CheckConcurrentRegistryWrites(Path.Combine(directory, "concurrent-registry"), originalExport, Check);
+    McpHttpServer.CheckCorruptSnapshot(Path.Combine(directory, "corrupt-snapshot"), originalExport, Check);
     McpHttpServer.CheckStoppedListenerRejectsDelayedWrites(Path.Combine(directory, "stopped-listener"), originalExport, Check);
     McpHttpServer.CheckShutdownRetriesPendingJobState(Path.Combine(directory, "pending-shutdown"), originalExport, Check);
     McpHttpServer.CheckCancellationPersistence(Path.Combine(directory, "cancel-persistence"), originalExport, Check);
@@ -120,17 +121,20 @@ try
         "Successful snapshots must not leave temporary files");
 
     // Multiple YMM4 processes can share the same per-user snapshot directory.
-    // The static lock tested above does not protect this scenario.
+    // Where available, give each writer its own OS session as well.
     var children = new List<Process>();
+    bool separateSessions = OperatingSystem.IsLinux() && File.Exists("/usr/bin/setsid");
     try
     {
         for (int worker = 0; worker < 8; worker++)
         {
-            var start = new ProcessStartInfo("dotnet")
+            var start = new ProcessStartInfo(separateSessions ? "/usr/bin/setsid" : "dotnet")
             {
                 UseShellExecute = false,
                 RedirectStandardError = true
             };
+            if (separateSessions)
+                start.ArgumentList.Add("dotnet");
             start.ArgumentList.Add(Assembly.GetExecutingAssembly().Location);
             start.ArgumentList.Add("--snapshot-writer");
             start.ArgumentList.Add(path);
