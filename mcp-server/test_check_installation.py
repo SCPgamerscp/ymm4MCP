@@ -6,6 +6,7 @@ import tempfile
 import unittest
 from unittest.mock import Mock, patch
 
+import check_installation
 from check_installation import InstallationError, inspect_installation
 
 
@@ -545,6 +546,86 @@ class InstallationAcceptanceTests(unittest.TestCase):
                 else:
                     with self.assertRaisesRegex(InstallationError, "status version"):
                         self.inspect()
+
+    def test_expected_release_version_rejects_stale_or_missing_version(self):
+        (self.server.parent / "connection.json").write_text("{}")
+        for version in ("1.4.9", None):
+            with self.subTest(version=version):
+                self.status.return_value = {"status": "running", "port": 8765, "version": version}
+                self.mcp.side_effect = None
+                self.mcp.return_value = {"tool_count": 4, "status_port": 8765,
+                                         "status_version": version}
+                with self.assertRaisesRegex(InstallationError, "expected release version"):
+                    self.inspect(expected_version="1.5.0")
+                self.mcp.assert_not_called()
+
+    def test_expected_release_version_matches_all_profiles_and_stdio(self):
+        self.write_config(self.store)
+        (self.server.parent / "connection.json").write_text("{}")
+        self.status.return_value = {"status": "running", "port": 8765, "version": "1.5.0"}
+        self.mcp.side_effect = None
+        self.mcp.return_value = {"tool_count": 4, "status_port": 8765, "status_version": "1.5.0"}
+        self.assertEqual(self.inspect(expected_version="1.5.0")["version"], "1.5.0")
+        self.assertEqual(self.status.call_count, 3)
+        self.assertEqual(self.mcp.call_count, 2)
+
+    def test_version_check_requires_default_descriptor_despite_a_healthy_profile_override(self):
+        custom = self.root / "custom-connection.json"
+        custom.write_text("{}")
+        self.write_config(self.classic, env={"YMM4_CONNECTION_FILE": str(custom)})
+        self.status.return_value = {"status": "running", "port": 8765, "version": "1.5.0"}
+        self.mcp.side_effect = None
+        self.mcp.return_value = {"tool_count": 4, "status_port": 8765, "status_version": "1.5.0"}
+        with self.assertRaisesRegex(InstallationError, "descriptor is unavailable"):
+            self.inspect(expected_version="1.5.0")
+        self.status.assert_not_called()
+        self.mcp.assert_not_called()
+
+    def test_version_check_rejects_a_default_connection_hidden_by_profile_overrides(self):
+        descriptor = self.server.parent / "connection.json"
+        descriptor.write_text("{}")
+        self.write_config(self.classic, env={"YMM4_API_TOKEN": "profile-test-only",
+                                           "YMM4_API_BASE": "http://127.0.0.1:8765/api"})
+        self.mcp.side_effect = None
+        self.mcp.return_value = {"tool_count": 4, "status_port": 8765, "status_version": "1.5.0"}
+
+        for port, version, error in ((8766, "1.5.0", "descriptor differs from the expected port"),
+                                     (8765, "1.4.9", "descriptor version"),
+                                     (8765, "1.5.0", None)):
+            with self.subTest(port=port, version=version):
+                looked_up = []
+
+                def authenticate():
+                    looked_up.append(os.environ.get("YMM4_CONNECTION_FILE"))
+                    if looked_up[-1] == str(descriptor):
+                        self.assertNotIn("YMM4_API_BASE", os.environ)
+                        self.assertNotIn("YMM4_API_TOKEN", os.environ)
+                        return {"status": "running", "port": port, "version": version}
+                    return {"status": "running", "port": 8765, "version": "1.5.0"}
+
+                self.status.side_effect = authenticate
+                if error is None:
+                    self.assertTrue(self.inspect(expected_version="1.5.0")["success"])
+                else:
+                    with self.assertRaisesRegex(InstallationError, error):
+                        self.inspect(expected_version="1.5.0")
+                self.assertEqual(looked_up, [None, str(descriptor)])
+
+    def test_invalid_expected_version_fails_before_probing(self):
+        for version in ("v1.5.0", "1.5", "1.5.0\n", 150):
+            with self.subTest(version=version):
+                with self.assertRaisesRegex(InstallationError, "MAJOR.MINOR.PATCH"):
+                    self.inspect(expected_version=version)
+        self.status.assert_not_called()
+        self.mcp.assert_not_called()
+
+    def test_command_line_passes_expected_version_to_inspection(self):
+        with (patch.object(check_installation.sys, "platform", "win32"),
+              patch.dict(os.environ, LOCALAPPDATA=str(self.local), APPDATA=str(self.appdata)),
+              patch.object(check_installation, "inspect_installation", return_value={"success": True}) as inspect,
+              patch("builtins.print")):
+            self.assertEqual(check_installation.main(["--expected-version", "1.5.0"]), 0)
+        inspect.assert_called_once_with(self.local, self.appdata, expected_port=None, expected_version="1.5.0")
 
     def test_profiles_cannot_pass_with_different_versions_on_the_same_port(self):
         self.write_config(self.store)

@@ -5,7 +5,13 @@
 1. YMM4を終了し、正式Releaseの `.ymme` をダブルクリックしてインストールします。
 2. 同じReleaseのサーバーZIPをすべて展開し、`mcp-server/install.cmd` を実行します。管理者権限は不要です。
 3. YMM4を起動して「ツール」→「MCP連携サーバー」で自動起動・ポートを確認します。
-4. 展開したZIPフォルダーを削除しても構いません。インストール済みの `%LOCALAPPDATA%\YMM4MCP\mcp-server\check_installation.cmd` を実行します。成功時は `success: true`、検証したClaudeプロファイル数、認証済みstatus、ポート、バージョンが表示されます。
+4. 展開したZIPフォルダーを削除しても構いません。インストール済みの `%LOCALAPPDATA%\YMM4MCP\mcp-server\check_installation.cmd` を、使用した `.ymme` のバージョンを `--expected-version` に指定して実行します。成功時は `success: true`、検証したClaudeプロファイル数、認証済みstatus、ポート、バージョンが表示されます。
+
+配布ファイルが `YMM4McpPlugin-1.5.0.ymme` の場合は、PowerShellで以下を実行します。すべてのプロファイルで、そのバージョンを認証付きHTTPとMCP経由のstatusで確認します。YMM4が生成した既定の `connection.json` でも認証し、同じポートとバージョンを確認します。
+
+```powershell
+& "$env:LOCALAPPDATA\YMM4MCP\mcp-server\check_installation.cmd" --expected-version 1.5.0
+```
 
 `check_installation.cmd` は**読み取り専用**です。永続インストール先のPython・server.py・requirements.txt、通常版と初期化済みMicrosoft Store版のClaude Desktop設定、Pythonとserver.pyの絶対パス、設定されたループバックポートを検査します。さらに**初期化済みのClaude Desktopプロファイルごとに**、そのプロファイルの接続先・トークン・接続ディスクリプタで `check_connection.check()` を実行し、正しいトークンでstatusが成功し、不正なトークンではHTTP 401になることを確認します。プロファイル間で接続ポートが違う場合は失敗します。検証用ターミナルだけに設定された `YMM4_API_BASE`・`YMM4_API_TOKEN`・`YMM4_CONNECTION_FILE` は継承しません。APIトークンやClaudeの環境変数の値は表示しません。 Windowsの環境変数名は大文字・小文字を区別しないため、同じ名前を異なる表記で複数指定した設定は検査を中止します。
 
@@ -34,4 +40,4 @@ YMM4の画面でポートを変更し、MCPサーバーを再起動します。C
 
 CIでは `python -m unittest -v test_check_mcp_stdio` により同じSDKを用いた実プロセスのMCP初期化と、ローカルのテスト用HTTPサーバーへのstatus呼び出しを確認します。これはWindows/YMM4実機での配布・プラグイン読み込み確認とは区別してください。
 
-直接のHTTP検査とMCP経由のstatusは、ポートとプラグインのバージョンが一致する必要があります。複数のClaudeプロファイルや `--expected-port` で確認する既定の接続も、同じバージョンであることを照合します。
+直接のHTTP検査とMCP経由のstatusは、ポートとプラグインのバージョンが一致する必要があります。複数のClaudeプロファイルや、`--expected-port` または `--expected-version` で確認する既定の接続も照合します。
