@@ -7,14 +7,21 @@ namespace YMM4McpPlugin
     public partial class McpHttpServer
     {
         private readonly SemaphoreSlim _editGate = new(1);
+        private HttpListener? _listener;
 
         private static object Failure(string code, string message) => new { code, message };
         private void Log(string message) { }
-        private Task<object> EnqueueExport(HttpListenerRequest request) => throw new NotSupportedException();
-        private object RestartExport(McpJob job) => throw new NotSupportedException();
+        private Task<object> EnqueueExport(HttpListenerRequest request, HttpListener listener) => throw new NotSupportedException();
+        private object RestartExport(McpJob job, HttpListener listener) => throw new NotSupportedException();
         private static bool SameJobRequest(McpJob job, string kind, Dictionary<string, object?> request,
             ExportProjectIdentity source) => job.Kind == kind && job.ExportSource == source
                 && job.Request["output_path"]?.ToString() == request["output_path"]?.ToString();
+
+        private McpJob? CreateJob(string kind, Dictionary<string, object?> request, string? key,
+            ExportProjectIdentity source, out bool created, out string? errorCode, McpJob? resumedFrom = null)
+            => CreateJob(kind, request, key, source, out created, out errorCode, _listener, resumedFrom);
+
+        private object CancelJob(string id) => CancelJob(id, _listener);
 
         internal static void CheckAcceptance(string directory, ExportProjectIdentity source, Action<bool, string> check)
         {
@@ -62,10 +69,11 @@ namespace YMM4McpPlugin
                 id = "job_malformed1", kind = "export", status = "queued",
                 idempotencyKey = "malformed", progress = new { percent = 50 }
             });
-            JobSnapshotSafety.WriteAtomic(JobsFilePath, JsonSerializer.Serialize(new[]
+            var version = JobSnapshotSafety.TryWriteAtomic(JobsFilePath, JsonSerializer.Serialize(new[]
             {
                 rows[pending.Id], malformed, JsonSerializer.SerializeToElement(42), rows[finished.Id]
-            }));
+            }), registry._jobSnapshotVersion);
+            check(version.WrittenVersion != null, "Test fixture must replace the original snapshot");
 
             var restored = new McpHttpServer();
             restored.RestorePersistedJobs();
@@ -212,6 +220,185 @@ namespace YMM4McpPlugin
                     "Only the most recent thirty finished jobs should be kept in history");
                 restored.PersistJobs();
             }
+        }
+
+        internal static void CheckShutdownWithoutActiveJobs(string directory, ExportProjectIdentity source,
+            Action<bool, string> check)
+        {
+            McpSettings.DirectoryPath = directory;
+            var writer = new McpHttpServer();
+            var request = new Dictionary<string, object?> { ["output_path"] = Path.Combine(directory, "export.mp4") };
+            var queued = writer.CreateJob("export", request, "pending-export", source, out _, out _)!;
+            var saved = File.ReadAllBytes(JobsFilePath);
+
+            // With auto-start disabled, YMM4 can exit without ever loading jobs.
+            var neverStarted = new McpHttpServer();
+            neverStarted.CancelAndPersistJobs();
+            check(File.ReadAllBytes(JobsFilePath).SequenceEqual(saved),
+                "Shutdown without startup must not overwrite recoverable history");
+
+            var inactive = new McpHttpServer();
+            inactive.RestorePersistedJobs();
+            check(inactive.FindIdempotentJob("pending-export") is { Status: "interrupted" } restored &&
+                  restored.Id == queued.Id, "The original export must still be recoverable");
+            writer.CreateJob("export", request, "newer-export", source, out _, out _);
+            var newer = File.ReadAllBytes(JobsFilePath);
+            inactive.CancelAndPersistJobs();
+            check(File.ReadAllBytes(JobsFilePath).SequenceEqual(newer),
+                "Shutdown without active work must not write an older snapshot over a newer one");
+        }
+
+        internal static void CheckConcurrentRegistryWrites(string directory, ExportProjectIdentity source,
+            Action<bool, string> check)
+        {
+            McpSettings.DirectoryPath = directory;
+            var writer = new McpHttpServer();
+            var stale = new McpHttpServer();
+            var request = new Dictionary<string, object?> { ["output_path"] = Path.Combine(directory, "export.mp4") };
+            writer.RestorePersistedJobs();
+            stale.RestorePersistedJobs();
+            var first = writer.CreateJob("export", request, "first", source, out _, out _)!;
+            var rejected = stale.CreateJob("export", request, "stale", source, out bool created, out string? code);
+            check(rejected == null && !created && code == "JOB_SNAPSHOT_CHANGED",
+                "two registries starting with no file must not both replace the initial snapshot");
+
+            stale.RestorePersistedJobs();
+            check(stale.FindIdempotentJob("first")?.Status == "interrupted",
+                "a restart can load the first accepted job");
+            writer.UpdateJob(first, "completed", phase: "verify", progress: 100);
+            var second = writer.CreateJob("export", request, "second", source, out _, out _)!;
+            var newer = File.ReadAllBytes(JobsFilePath);
+            rejected = stale.CreateJob("export", request, "stale", source, out created, out code);
+            check(rejected == null && !created && code == "JOB_SNAPSHOT_CHANGED" &&
+                  stale.FindIdempotentJob("stale") == null && File.ReadAllBytes(JobsFilePath).SequenceEqual(newer),
+                "a loaded but older registry cannot acknowledge a write or drop a newer accepted job");
+            var interrupted = stale.FindIdempotentJob("first")!;
+            rejected = stale.CreateJob("export", request, interrupted.Id + ":resume", source,
+                out created, out code, resumedFrom: interrupted);
+            check(rejected == null && !created && code == "JOB_SNAPSHOT_CHANGED" &&
+                  interrupted.ResumedJobId == null && File.ReadAllBytes(JobsFilePath).SequenceEqual(newer),
+                "a stale resume must not record a successor or replace the completed job state");
+
+            stale.RestorePersistedJobs();
+            check(stale.FindIdempotentJob("first") is { Status: "completed", Progress: 100 } &&
+                  stale.FindIdempotentJob("second")?.Id == second.Id,
+                "reloading must refresh existing rows as well as loading new IDs");
+            var third = stale.CreateJob("export", request, "third", source, out created, out code);
+            check(created && code == null && third != null, "a refreshed registry can accept a new job");
+            var refreshed = File.ReadAllBytes(JobsFilePath);
+
+            var cancellation = JsonSerializer.SerializeToElement(writer.CancelJob(second.Id));
+            check(cancellation.GetProperty("code").GetString() == "JOB_SNAPSHOT_CHANGED" &&
+                  !second.CancelRequested && second.Status == "queued",
+                "a stale writer must roll back a cancellation that could not be persisted");
+            writer.CancelAndPersistJobs();
+            check(File.ReadAllBytes(JobsFilePath).SequenceEqual(refreshed),
+                "shutdown of a stale writer must keep jobs accepted by a newer writer");
+
+            var restored = new McpHttpServer();
+            restored.RestorePersistedJobs();
+            check(restored.FindIdempotentJob("first")?.Id == first.Id &&
+                  restored.FindIdempotentJob("second")?.Id == second.Id &&
+                  restored.FindIdempotentJob("third")?.Id == third?.Id,
+                "every accepted job ID must still be available after restart");
+        }
+
+        internal static void CheckCorruptSnapshot(string directory, ExportProjectIdentity source,
+            Action<bool, string> check)
+        {
+            McpSettings.DirectoryPath = directory;
+            Directory.CreateDirectory(directory);
+            var request = new Dictionary<string, object?> { ["output_path"] = Path.Combine(directory, "export.mp4") };
+            var registry = new McpHttpServer();
+            foreach (var corrupt in new[] { "[", "{\"status\":\"running\"}" })
+            {
+                File.WriteAllText(JobsFilePath, corrupt);
+                registry.RestorePersistedJobs();
+                var rejected = registry.CreateJob("export", request, "corrupt", source, out bool created, out var code);
+                check(rejected == null && !created && code == "JOB_SNAPSHOT_CORRUPT" &&
+                      File.ReadAllText(JobsFilePath) == corrupt && registry.FindIdempotentJob("corrupt") == null,
+                    "malformed JSON and a wrong root type must be reported separately from stale snapshots");
+            }
+
+            File.Move(JobsFilePath, JobsFilePath + ".invalid");
+            registry.RestorePersistedJobs();
+            var job = registry.CreateJob("export", request, "recovered", source, out _, out _)!;
+            File.WriteAllText(JobsFilePath, "[");
+            var cancellation = JsonSerializer.SerializeToElement(registry.CancelJob(job.Id));
+            check(cancellation.GetProperty("code").GetString() == "JOB_SNAPSHOT_CORRUPT" &&
+                  job.Status == "queued" && !job.CancelRequested && !job.Cts.IsCancellationRequested &&
+                  File.ReadAllText(JobsFilePath) == "[",
+                "corruption after startup must preserve the file and reject cancellation before notifying the worker");
+        }
+
+        internal static void CheckStoppedListenerRejectsDelayedWrites(string directory, ExportProjectIdentity source,
+            Action<bool, string> check)
+        {
+            McpSettings.DirectoryPath = directory;
+            using var oldListener = new HttpListener();
+            using var newListener = new HttpListener();
+            var registry = new McpHttpServer { _listener = oldListener };
+            var request = new Dictionary<string, object?> { ["output_path"] = Path.Combine(directory, "export.mp4") };
+            var original = registry.CreateJob("export", request, "original", source, out _, out _, oldListener)!;
+
+            registry._listener = null;
+            registry.CancelAndPersistJobs();
+            var stoppedState = File.ReadAllBytes(JobsFilePath);
+            var rejected = registry.CreateJob("export", request, "delayed", source, out bool created,
+                out string? code, oldListener);
+            check(rejected == null && !created && code == "JOB_LISTENER_STOPPED" &&
+                  File.ReadAllBytes(JobsFilePath).SequenceEqual(stoppedState),
+                "An enqueue that outlives stop must not modify the durable job state");
+
+            registry._listener = newListener;
+            var current = registry.CreateJob("export", request, "current", source, out _, out _, newListener)!;
+            var renewedState = File.ReadAllBytes(JobsFilePath);
+            string resumeKey = original.Id + ":resume";
+            rejected = registry.CreateJob("export", request, resumeKey, source, out created, out code,
+                oldListener, resumedFrom: original);
+            check(rejected == null && !created && code == "JOB_LISTENER_STOPPED" && original.ResumedJobId == null,
+                "A resume from the old listener must not create or link a successor after restart");
+            var cancellation = JsonSerializer.SerializeToElement(registry.CancelJob(current.Id, oldListener));
+            check(cancellation.GetProperty("code").GetString() == "JOB_LISTENER_STOPPED" &&
+                  !current.CancelRequested && File.ReadAllBytes(JobsFilePath).SequenceEqual(renewedState),
+                "An old cancellation must not change a current job or its snapshot");
+
+            var successor = registry.CreateJob("export", request, resumeKey, source, out created, out code,
+                newListener, resumedFrom: original);
+            check(created && code == null && successor?.Id == original.ResumedJobId,
+                "A resume from the current listener must work");
+            registry.CancelJob(current.Id, newListener);
+            check(current.CancelRequested, "A cancellation from the current listener must work");
+        }
+
+        internal static void CheckShutdownRetriesPendingJobState(string directory, ExportProjectIdentity source,
+            Action<bool, string> check)
+        {
+            McpSettings.DirectoryPath = directory;
+            var registry = new McpHttpServer();
+            var request = new Dictionary<string, object?> { ["output_path"] = Path.Combine(directory, "export.mp4") };
+            var job = registry.CreateJob("export", request, "finished-export", source, out _, out _)!;
+            registry.UpdateJob(job, "running", phase: "render");
+
+            var priorSnapshot = JobsFilePath + ".saved";
+            File.Move(JobsFilePath, priorSnapshot);
+            Directory.CreateDirectory(JobsFilePath);
+            registry.UpdateJob(job, "completed", phase: "verify", progress: 100, result: new { bytes = 123 });
+            Directory.Delete(JobsFilePath);
+            File.Move(priorSnapshot, JobsFilePath);
+
+            registry.CancelAndPersistJobs();
+            var restored = new McpHttpServer();
+            restored.RestorePersistedJobs();
+            check(restored.FindIdempotentJob("finished-export") is
+                  { Status: "completed", Progress: 100, Result: JsonElement result } &&
+                  result.GetProperty("bytes").GetInt32() == 123,
+                "Shutdown must retry a failed write of the last job's completed state");
+            restored.CreateJob("export", request, "newer-export", source, out _, out _);
+            var newer = File.ReadAllBytes(JobsFilePath);
+            registry.CancelAndPersistJobs();
+            check(File.ReadAllBytes(JobsFilePath).SequenceEqual(newer),
+                "A successful retry must leave a second idle shutdown with nothing to persist");
         }
 
         internal static void CheckCancellationPersistence(string directory, ExportProjectIdentity source,
