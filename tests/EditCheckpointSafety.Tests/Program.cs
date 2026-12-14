@@ -230,6 +230,15 @@ Check(!EditCheckpointSafety.SameProject("C:\\one.ymmp", "C:\\two.ymmp"),
     "different projects must not share checkpoints");
 Check(EditCheckpointSafety.SameProject("C:\\one.ymmp", "C:\\ONE.ymmp"),
     "Windows project path comparison should be case-insensitive");
+var saveTimeline = new object();
+Check(EditCheckpointSafety.IsSameSaveTarget("C:\\one.ymmp", saveTimeline, "C:\\ONE.ymmp", saveTimeline),
+    "the same saved path and active timeline must remain writable");
+Check(!EditCheckpointSafety.IsSameSaveTarget("C:\\one.ymmp", saveTimeline, "C:\\two.ymmp", saveTimeline) &&
+      !EditCheckpointSafety.IsSameSaveTarget("C:\\one.ymmp", saveTimeline, "C:\\one.ymmp", new object()),
+    "a changed path or replaced timeline must block a save after backup");
+Check(EditCheckpointSafety.IsSameSaveTarget(null, saveTimeline, null, saveTimeline) &&
+      !EditCheckpointSafety.IsSameSaveTarget(null, saveTimeline, null, new object()),
+    "an unchanged untitled project can save, but another untitled project cannot consume that request");
 
 string checkpointTimeline = "timeline:" + Guid.NewGuid().ToString("N");
 string otherTimeline = "timeline:" + Guid.NewGuid().ToString("N");

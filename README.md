@@ -125,9 +125,9 @@ PRではWindowsのGitHub Actionsが公式YMM4 LiteのDLLを参照して `.ymme` 
 | `GET  /api/project` | プロジェクト情報（FPS・解像度等） |
 | `GET  /api/items` | タイムラインの全アイテム取得。音声アイテムは `character` に実際の話者名を返す |
 | `GET  /api/media/assets` | YMM4側の素材フォルダ検索。`directory` 必須、`query`・`recursive`・`hash`・`max_results` を指定可能 |
-| `POST /api/project/save` | プロジェクト保存 |
-| `POST /api/project/open` | `.ymmp` をパス指定で開く |
-| `POST /api/project/save-as` | 別名保存（`overwrite`で上書き）。既存ファイルは先にバックアップ |
+| `POST /api/project/save` | プロジェクト保存。バックアップ後に保存先を照合し、保存後は対象プロジェクト・保存状態・ファイルを確認する。保存先が未指定なら `save_as` を使用する |
+| `POST /api/project/open` | `.ymmp` をパス指定で開き、YMM4でアクティブなプロジェクトのパスを照合する。照合できない場合は `OPEN_PROJECT_UNVERIFIED`（`outcome_unknown: true`） |
+| `POST /api/project/save-as` | 別名保存（`overwrite`で上書き）。既存ファイルは先にバックアップし、保存先の作成・更新を確認してから成功を返す |
 | `POST /api/project/save-template-as` | `expected_template_path` が保存済みのまま開かれていることを確認して別名保存。上書き不可 |
 | `POST /api/project/export` | 完成動画書き出しを**ジョブとして投入**。すぐ `job_id` を返す |
 | `GET  /api/jobs` | 復旧対象と最近のジョブ履歴 |
@@ -265,6 +265,8 @@ action="control", sub_action="save_as", path="C:/proj/b.ymmp", overwrite=True
 テンプレートから新しい制作を始める場合は `ymm4_interact(action="create_from_template", template_path="C:/projects/template.ymmp", path="C:/projects/new.ymmp")` を使います。元の `.ymmp` の存在、保存先が未使用であること、現在開いているプロジェクトに未保存変更がないことを確認してから、テンプレートを開き、別名保存し、開いているパスと保存状態、保存先に空でないファイルが作成されたことをYMM4側で再確認します。ファイルの確認後、保存先のプロジェクトが引き続き開かれ、保存済みであることも確認します。更新後のプラグインでは、保存完了直後に取得したファイルのサイズと更新時刻も照合します。開く操作や保存の結果が不明な場合は、編集を続行せず結果不明を返します。適用には `guarded_template_open` と `guarded_template_save` に対応したYMM4プラグインが必要です。テンプレートを開く直前に、事前確認時のプロジェクトパスと保存状態を再確認し、切り替えや未保存変更があれば `TEMPLATE_CURRENT_PROJECT_CHANGED` で停止します。保存直前にプロジェクトが切り替わっていたり、テンプレートに未保存変更があったりする場合は `TEMPLATE_SOURCE_CHANGED` で停止します。`dry_run=true` は事前確認のみです。保存エラーの後はYMM4で開いているプロジェクトとエラーを確認してください。保存先の上書きや未保存変更の強制破棄は行いません。YMM4 の起動は事前に必要です。
 
 `save` と `save_as` で既存の `.ymmp` を上書きする前に、以前の内容をローカルの `YMM4MCP/project-backups` にコピーします。応答の `backup_path` から退避先を確認できます。コピーに失敗した場合は `BACKUP_FAILED` で保存せず停止します。新規保存または現在のプロジェクトパスを取得できない場合はバックアップ先が `null` です。退避ファイルの整理は利用者が行ってください。
+
+`save_as` は保存先のサイズと更新日時を照合します。バックアップ後に保存先が空になったり消えたりした場合は `SAVE_DESTINATION_CHANGED` で停止します。YMM4の保存処理で例外が発生した場合は `SAVE_AS_FAILED` を返します。どちらの場合も、作成済みの復元用ファイルを応答の `backup_path` で確認できます。保存処理の完了後に非空ファイルの作成または更新を確認できない場合は `SAVE_AS_UNVERIFIED` を返します。
 
 `get_info/audio_qa` は YMM4 側の絶対パス `path` にある PCM 8/16/24/32-bit または IEEE float 32-bit WAV（モノラル/ステレオ、WAVE_FORMAT_EXTENSIBLE の PCM/float も対応）を検査します。`min_silence_seconds`（既定2秒）以上の無音、設定より短くてもファイル全体が無音の場合の `AUDIO_SILENT`、クリッピング、左右チャンネルの大きな RMS 差を `issues` に返します。フルスケール付近のサンプルがいずれかのチャンネルで5 ms以上連続した場合は、最長の発生区間を秒で返します。短いピークでも、浮動小数点 WAV で絶対値が 1 を超えるサンプルがあれば、最初に超えたフレームの開始・終了秒を返します。いずれかのチャンネルでフルスケール付近のサンプルが0.1%を超えた場合も、該当チャンネルをクリッピングとして報告します。拡張PCMの正側の最大値は有効ビット数に基づいて判定します。大きな直流成分と左右のほぼ逆位相は warning として報告します。 `channelLevels` ではチャンネル番号（1始まり）ごとに、フルスケールを 1 としたピーク値 `peak` と実効値 `rms` を返します。`passed` は error が無いときだけ true です。対応外の形式は `AUDIO_FORMAT_UNSUPPORTED` を返します。映像に埋め込まれた音声や MP3 はこの検査の対象外です。
 

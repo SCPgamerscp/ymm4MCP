@@ -50,15 +50,51 @@ try
     {
         var expected = TemplateFileState.Parse(json.RootElement);
         Check(TemplateFileState.Read(template) == expected, "capture the exact saved size and UTC timestamp");
+        Check(TemplateFileState.CanOverwriteAfterBackup(expected, TemplateFileState.Read(template), "backup.ymmp"),
+            "an unchanged file with a completed backup may be overwritten");
+        Check(!TemplateFileState.CanOverwriteAfterBackup(expected, TemplateFileState.Read(template), null),
+            "an existing file without a backup must not be overwritten");
+        Check(!TemplateFileState.CanOverwriteAfterBackup(null, TemplateFileState.Read(template), null) &&
+              TemplateFileState.CanOverwriteAfterBackup(null, null, null),
+            "allow a new file only when the destination remained absent");
         Check(expected.Matches(template), "an unchanged source must still be usable");
+        Check(TemplateFileState.ReadChanged(template, expected) == null,
+            "an unchanged overwrite destination must not verify a new save");
+        Check(TemplateFileState.ReadChanged(template, null) == expected,
+            "a new nonempty destination must expose its saved metadata");
+        Check(TemplateFileState.VerifiesCurrentSave(template, expected, wasSaved: true, isSaved: true),
+            "a clean project with an existing file can report a successful no-op save");
+        Check(!TemplateFileState.VerifiesCurrentSave(template, expected, wasSaved: false, isSaved: true),
+            "an unchanged destination cannot verify saving dirty edits");
         File.AppendAllText(template, "-updated");
         File.SetLastWriteTimeUtc(template, expected.LastWriteUtc);
+        Check(!TemplateFileState.CanOverwriteAfterBackup(expected, TemplateFileState.Read(template), "backup.ymmp"),
+            "a file that changed during the backup must not be overwritten");
         Check(!expected.Matches(template), "a source with changed length must block opening");
+        Check(TemplateFileState.ReadChanged(template, expected)?.Bytes > expected.Bytes,
+            "a length change must verify an overwrite");
+        Check(TemplateFileState.VerifiesCurrentSave(template, expected, wasSaved: false, isSaved: true),
+            "a changed destination and a saved project verify an ordinary save");
+        Check(TemplateFileState.VerifiesCurrentSave(template, null, wasSaved: false, isSaved: true),
+            "a newly created nonempty destination can verify an ordinary save");
+        foreach (bool? isSaved in new bool?[] { false, null })
+            Check(!TemplateFileState.VerifiesCurrentSave(template, expected, wasSaved: false, isSaved),
+                "a changed file is insufficient when YMM4 cannot confirm that editing state was saved");
         File.WriteAllText(template, "replaced");
         File.SetLastWriteTimeUtc(template, expected.LastWriteUtc.AddSeconds(10));
         Check(!expected.Matches(template), "a same-size replacement must block opening");
+        Check(TemplateFileState.ReadChanged(template, expected) is { } changed &&
+              changed.Bytes == expected.Bytes && changed.LastWriteUtc > expected.LastWriteUtc,
+            "a same-size overwrite with a different modification time must verify");
+        File.WriteAllText(template, "");
+        Check(TemplateFileState.ReadChanged(template, expected) == null,
+            "an overwrite leaving an empty file must not verify");
+        Check(!TemplateFileState.VerifiesCurrentSave(template, expected, wasSaved: true, isSaved: true),
+            "an empty destination cannot verify a save even if the host reports a saved project");
         File.Delete(template);
         Check(!expected.Matches(template), "a missing source must block opening");
+        Check(TemplateFileState.ReadChanged(template, expected) == null,
+            "an overwrite leaving no file must not verify");
     }
     Check(ProjectBackup.CanUseSaveDestination(source, overwrite: false),
         "a new destination must pass the initial save check");
@@ -96,16 +132,24 @@ try
     Check(ProjectBackup.BeforeOverwrite(source, backups) == null,
         "missing project must not create a backup");
     File.WriteAllText(source, "original project");
+    var original = TemplateFileState.Read(source);
     string? snapshot = ProjectBackup.BeforeOverwrite(source, backups);
     Check(snapshot != null && File.Exists(snapshot) && File.ReadAllText(snapshot) == "original project",
         "a completed backup must contain the original project bytes");
     Check(Directory.GetFiles(backups, "*.partial").Length == 0,
         "a successful backup must not leave a partial file");
+    Check(TemplateFileState.CheckSaveAsDestination(source, root, true, original, snapshot, out var ready) == null &&
+          ready == original, "an unchanged backed-up destination can proceed to Save As");
     File.WriteAllText(source, "modified project");
     Check(File.ReadAllText(snapshot!) == "original project",
         "later project edits must not mutate the recovery snapshot");
 
     File.WriteAllBytes(source, Array.Empty<byte>());
+    Check(TemplateFileState.CheckSaveAsDestination(source, root, true, original, snapshot, out var truncated)?.Code
+          == "SAVE_DESTINATION_CHANGED" && truncated == null,
+        "a destination truncated after backup must be treated as a changed overwrite");
+    Check(!TemplateFileState.CanOverwriteAfterBackup(null, truncated, snapshot),
+        "an existing backup must block overwriting an unverified destination");
     bool emptyRejected = false;
     try { ProjectBackup.BeforeOverwrite(source, backups); }
     catch (InvalidDataException) { emptyRejected = true; }
@@ -127,6 +171,17 @@ try
     Check(Directory.GetFiles(backups, "*.ymmp").Length == 1
         && Directory.GetFiles(backups, "*.partial").Length == 0,
         "a locked source must not leave a misleading recovery point");
+
+    File.Delete(source);
+    Check(TemplateFileState.CheckSaveAsDestination(source, root, true, original, snapshot, out _)?.Code
+          == "SAVE_DESTINATION_CHANGED",
+        "a destination deleted after backup must not be recreated by the pending overwrite");
+    Directory.CreateDirectory(source);
+    Check(TemplateFileState.CheckSaveAsDestination(source, root, true, original, snapshot, out _)?.Code
+          == "SAVE_DESTINATION_CHANGED",
+        "a directory replacing the backed-up file must block the overwrite");
+    Check(File.ReadAllText(snapshot!) == "original project",
+        "the backup remains available after the destination disappears");
 }
 finally { Directory.Delete(root, recursive: true); }
 

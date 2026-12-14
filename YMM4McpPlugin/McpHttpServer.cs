@@ -237,7 +237,7 @@ namespace YMM4McpPlugin
                     ("POST", "/api/timeline/duration") => await SetTimelineDuration(req),
                     ("POST", "/api/playback/play") => await PlaybackControl("play"),
                     ("POST", "/api/playback/stop") => await PlaybackControl("stop"),
-                    ("POST", "/api/project/save") => SaveCurrentProject(),
+                    ("POST", "/api/project/save") => await SaveCurrentProject(),
                     ("POST", "/api/project/open") => await OpenProject(req),
                     ("POST", "/api/project/open-template") => await OpenProject(req, templateOpen: true),
                     ("POST", "/api/project/save-as") => await SaveProjectAs(req),
