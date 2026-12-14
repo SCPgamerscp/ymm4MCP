@@ -2,6 +2,7 @@ using System;
 using System.Collections;
 using System.Collections.Generic;
 using System.Globalization;
+using System.Linq;
 using System.Reflection;
 
 namespace YMM4McpPlugin
@@ -51,6 +52,10 @@ namespace YMM4McpPlugin
             return null;
         }
 
+        internal static double ReadRequiredDefaultValue(object animation)
+            => ReadDefaultValue(animation) ??
+               throw new InvalidOperationException("Animation has no readable standalone start value");
+
         // Do not silently omit malformed host entries during keyframe readback.
         // Dropping one Frame or Value can turn a partial native mutation into a
         // seemingly valid collection and cause the API to report false success.
@@ -92,6 +97,14 @@ namespace YMM4McpPlugin
 
         internal static bool IsInItemRange(int relativeFrame, int length)
             => length > 0 && relativeFrame >= 0 && relativeFrame < length;
+
+        internal static bool RequiresMutation(string action, int at, IReadOnlyList<int> frames)
+            => action switch
+            {
+                "clear" => frames.Count > 0,
+                "remove" => frames.Contains(at),
+                _ => true
+            };
 
         internal static bool HasObservableChange(
             IReadOnlyList<int> beforeFrames, IReadOnlyList<double> beforeValues,
@@ -163,7 +176,7 @@ namespace YMM4McpPlugin
             string action, int at,
             IReadOnlyList<int> beforeFrames, IReadOnlyList<double> beforeValues,
             IReadOnlyList<int> afterFrames, IReadOnlyList<double> afterValues,
-            double? defaultAfter = null)
+            double? defaultAfter = null, double? standaloneStartBefore = null)
         {
             if (action == "clear")
             {
@@ -178,6 +191,19 @@ namespace YMM4McpPlugin
             if (!TrySnapshot(beforeFrames, beforeValues, out var before) ||
                 !TrySnapshot(afterFrames, afterValues, out var after))
                 return false;
+            // A first insertion can move the standalone default into Values.
+            // Treat it as the original frame-zero value in the comparison.
+            if (action == "set" && at > 0 && before.Count == 0)
+            {
+                if (standaloneStartBefore is not double start || !double.IsFinite(start))
+                    return false;
+                before.Add(0, start);
+            }
+            // Removing the last explicit key can move an implicit start
+            // value from Values to the standalone default property.
+            if (action == "remove" && at > 0 && beforeValues.Count == beforeFrames.Count + 1 &&
+                afterFrames.Count == 0 && afterValues.Count == 0 && defaultAfter.HasValue)
+                after.Add(0, defaultAfter.Value);
             foreach (var pair in before)
             {
                 if (pair.Key == at) continue;

@@ -232,6 +232,29 @@ static bool Preserved(string action, int at, int[] beforeFrames, double[] before
 Check(Preserved("set", 10, Array.Empty<int>(), new[] { 1.0 },
         new[] { 10 }, new[] { 1.0, 2.5 }),
     "new key insertion must preserve implicit base value");
+var defaultOnlyHost = new { DefaultValue = 1.25 };
+double standaloneStart = KeyframeMutationVerification.ReadRequiredDefaultValue(defaultOnlyHost);
+static bool FirstKeyPreservesStart(int[] frames, double[] values, double? start)
+    => KeyframeMutationVerification.Confirm("set", 10, 2.5, frames, values, null) &&
+        KeyframeMutationVerification.PreservesUnrelatedKeys("set", 10,
+            Array.Empty<int>(), Array.Empty<double>(), frames, values, standaloneStartBefore: start);
+Check(standaloneStart == 1.25 &&
+      FirstKeyPreservesStart(new[] { 10 }, new[] { 1.25, 2.5 }, standaloneStart),
+    "first insertion may move the standalone default into the implicit start slot");
+Check(FirstKeyPreservesStart(new[] { 0, 10 }, new[] { 1.25, 2.5 }, standaloneStart),
+    "first insertion may represent the original default as an explicit zero key");
+Check(!FirstKeyPreservesStart(new[] { 10 }, new[] { 9.0, 2.5 }, standaloneStart),
+    "correct target value cannot hide a changed starting value");
+Check(!FirstKeyPreservesStart(new[] { 10 }, new[] { 2.5 }, standaloneStart),
+    "correct target value cannot hide a missing starting value");
+Check(!FirstKeyPreservesStart(new[] { 10 }, new[] { 2.5 }, null),
+    "first insertion cannot verify an unreadable original start value");
+Check(!FirstKeyPreservesStart(new[] { 10 }, new[] { 1.25, 2.5 }, double.NaN),
+    "a non-finite snapshot cannot verify the materialized start");
+Check(Preserved("set", 0, Array.Empty<int>(), Array.Empty<double>(), new[] { 0 }, new[] { 2.5 }),
+    "setting frame zero can directly provide a new start value");
+Check(!FirstKeyPreservesStart(new[] { 10, 20 }, new[] { 1.25, 2.5, 3.5 }, standaloneStart),
+    "correct first key and start cannot hide an unrelated added key");
 Check(Preserved("set", 10, new[] { 0, 10, 20 }, new[] { 1.0, 2.0, 3.0 },
         new[] { 0, 10, 20 }, new[] { 1.0, 2.5, 3.0 }),
     "editing a key may change only the requested value");
@@ -280,6 +303,32 @@ Check(KeyframeMutationVerification.PreservesUnrelatedKeys("clear", 0,
 Check(!KeyframeMutationVerification.PreservesUnrelatedKeys("clear", 0,
         new[] { 10 }, new[] { 1.0, 2.5 }, Array.Empty<int>(), Array.Empty<double>(), defaultAfter: 0.0),
     "clear must reject a changed default property");
+Check(KeyframeMutationVerification.PreservesUnrelatedKeys("remove", 10,
+        new[] { 10 }, new[] { 1.0, 2.5 }, Array.Empty<int>(), Array.Empty<double>(), defaultAfter: 1.0),
+    "removing the last key may expose the same implicit start via the default property");
+Check(!KeyframeMutationVerification.PreservesUnrelatedKeys("remove", 10,
+        new[] { 10 }, new[] { 1.0, 2.5 }, Array.Empty<int>(), Array.Empty<double>(), defaultAfter: 0.0),
+    "removing the last key must reject a changed default property");
+Check(!Preserved("remove", 10, new[] { 10 }, new[] { 1.0, 2.5 },
+        Array.Empty<int>(), Array.Empty<double>()),
+    "removing the last key must reject a missing default property");
+Check(!KeyframeMutationVerification.PreservesUnrelatedKeys("remove", 10,
+        new[] { 10, 20 }, new[] { 1.0, 2.5, 3.0 }, new[] { 20 }, new[] { 3.0 }, defaultAfter: 1.0),
+    "the standalone default must not hide a missing start in an animated layout");
+Check(!KeyframeMutationVerification.PreservesUnrelatedKeys("remove", 10,
+        new[] { 10, 20 }, new[] { 1.0, 2.5, 3.0 }, Array.Empty<int>(), Array.Empty<double>(), defaultAfter: 1.0),
+    "preserving the default must not hide the removal of another key");
+Check(!KeyframeMutationVerification.RequiresMutation("clear", 0, Array.Empty<int>()),
+    "clearing an animation without explicit keys must leave its default untouched");
+Check(!KeyframeMutationVerification.RequiresMutation("remove", 0, new[] { 10 }),
+    "an implicit start value must not be passed to the native key removal method");
+Check(!KeyframeMutationVerification.RequiresMutation("remove", 12, new[] { 10 }),
+    "removing an absent frame must not call a native mutator");
+Check(KeyframeMutationVerification.RequiresMutation("remove", 0, new[] { 0, 10 }) &&
+      KeyframeMutationVerification.RequiresMutation("remove", 10, new[] { 10 }) &&
+      KeyframeMutationVerification.RequiresMutation("clear", 0, new[] { 10 }) &&
+      KeyframeMutationVerification.RequiresMutation("set", 0, Array.Empty<int>()),
+    "explicit keys and edits to the default must still reach mutation");
 Check(Verified("remove", 10, null, new[] { 0 }, new[] { 1.0 }),
     "native removal must confirm frame absence");
 Check(!Verified("remove", 10, null, new[] { 0, 10 }, new[] { 1.0, 2.5 }),
@@ -357,6 +406,12 @@ static void RejectObserved(Action read, string reason)
     catch (InvalidOperationException) { return; }
     throw new Exception("Unsafe keyframe readback was accepted: " + reason);
 }
+RejectObserved(() => KeyframeMutationVerification.ReadRequiredDefaultValue(new { Frames = Array.Empty<int>() }),
+    "an absent default cannot authorize first insertion");
+RejectObserved(() => KeyframeMutationVerification.ReadRequiredDefaultValue(new { DefaultValue = "unreadable" }),
+    "a malformed default cannot authorize first insertion");
+RejectObserved(() => KeyframeMutationVerification.ReadRequiredDefaultValue(new { DefaultValue = double.PositiveInfinity }),
+    "a non-finite default cannot authorize first insertion");
 var observedFrames = KeyframeMutationVerification.ParseObservedFrames(new object[] { 0, 12 });
 Check(observedFrames.SequenceEqual(new[] { 0, 12 }),
     "valid host frames must preserve their order and count");

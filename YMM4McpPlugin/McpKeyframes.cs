@@ -242,17 +242,21 @@ namespace YMM4McpPlugin
                 // native methods. They can partially mutate then return false.
                 List<int> framesBefore;
                 List<double> valuesBefore;
+                double? standaloneStartBefore;
                 try
                 {
                     framesBefore = KeyframeMutationVerification.ReadFrames(anim);
                     valuesBefore = KeyframeMutationVerification.ReadValues(anim);
+                    standaloneStartBefore = action == "set" && relativeFrame > 0 &&
+                        framesBefore.Count == 0 && valuesBefore.Count == 0
+                        ? KeyframeMutationVerification.ReadRequiredDefaultValue(anim) : null;
                 }
                 catch (Exception)
                 {
                     // No native edit has started. Never mutate an animation
                     // whose initial state cannot be represented faithfully.
                     return Failure(voiceGuard != null ? "BGM_DUCKING_GUARD_UNAVAILABLE" : "KEYFRAME_READBACK_INVALID",
-                        "変更前のAnimationに読取不能なFrames/Valuesがあります。編集せず中止しました");
+                        "変更前のAnimationのFrames、Values、または開始値を読み取れないため、編集せず中止しました");
                 }
                 // Reject an already malformed or unordered host layout before
                 // binding a detached animation or calling a native mutation.
@@ -284,18 +288,21 @@ namespace YMM4McpPlugin
                 if (action == "set" && !KeyframeHostBinding.CanSetAt(item, anim, relativeFrame))
                     return Failure("KEYFRAME_BINDING_UNAVAILABLE",
                         "Animationをアイテムの共有KeyFramesに接続できませんでした。未接続のキーを追加しないため処理を中止しました");
+                // A native clear or remove can reset the animation's base
+                // value even when there is no explicit key to delete.
+                bool editRequired = KeyframeMutationVerification.RequiresMutation(action, relativeFrame, framesBefore);
                 bool changed;
                 List<int> framesAfter;
                 List<double> valuesAfter;
                 double? defaultAfter;
                 try
                 {
-                    if (action == "clear")
-                        changed = ClearKeyframes(anim);
-                    else if (action == "remove")
-                        changed = RemoveKeyframe(anim, relativeFrame);
-                    else
-                        changed = UpsertKeyframe(anim, relativeFrame, value!.Value);
+                    changed = !editRequired || (action switch
+                    {
+                        "clear" => ClearKeyframes(anim),
+                        "remove" => RemoveKeyframe(anim, relativeFrame),
+                        _ => UpsertKeyframe(anim, relativeFrame, value!.Value, standaloneStartBefore)
+                    });
                     // Both readbacks must succeed before a native result is trusted.
                     framesAfter = KeyframeMutationVerification.ReadFrames(anim);
                     valuesAfter = KeyframeMutationVerification.ReadValues(anim);
@@ -303,12 +310,16 @@ namespace YMM4McpPlugin
                     // too: it executes after the host has already mutated.
                     // Some hosts expose the surviving start value as a
                     // standalone property rather than as a Values entry.
-                    bool readDefault = action == "set" || (action == "clear" &&
-                        valuesAfter.Count == 0 && valuesBefore.Count == framesBefore.Count + 1);
+                    bool readDefault = framesAfter.Count == 0 && valuesAfter.Count == 0 &&
+                        (action == "set" ||
+                         ((action == "clear" || (action == "remove" && relativeFrame > 0)) &&
+                          valuesBefore.Count == framesBefore.Count + 1));
                     defaultAfter = readDefault ? KeyframeMutationVerification.ReadDefaultValue(anim) : null;
                 }
                 catch (Exception)
                 {
+                    if (!editRequired)
+                        return Failure("KEYFRAME_READBACK_INVALID", "現在のキーフレームを読み取れません");
                     // A native call may have modified the animation before
                     // throwing, or the host may refuse to expose its new state.
                     // Fail closed and invalidate any optimistic revision.
@@ -319,7 +330,8 @@ namespace YMM4McpPlugin
                 if (!changed)
                 {
                     if (KeyframeMutationVerification.HasObservableChange(
-                            framesBefore, valuesBefore, framesAfter, valuesAfter))
+                            framesBefore, valuesBefore, framesAfter, valuesAfter) ||
+                        (standaloneStartBefore.HasValue && standaloneStartBefore != defaultAfter))
                     {
                         // Even a failed call can have changed the host model.
                         // Invalidate optimistic revisions and require inspection.
@@ -338,8 +350,10 @@ namespace YMM4McpPlugin
                         valuesAfter, defaultAfter) ||
                     !KeyframeMutationVerification.PreservesUnrelatedKeys(
                         action, relativeFrame, framesBefore, valuesBefore,
-                        framesAfter, valuesAfter, defaultAfter))
+                        framesAfter, valuesAfter, defaultAfter, standaloneStartBefore))
                 {
+                    if (!editRequired)
+                        return Failure("KEYFRAME_READBACK_MISMATCH", "現在のキーフレームを確認できません");
                     MarkItemChanged(item);
                     return Failure("KEYFRAME_READBACK_MISMATCH",
                         "YMM4が操作成功を返しましたが、キーフレームの読戻しが一致しません。再試行前にinspectで状態を確認してください");
@@ -353,15 +367,17 @@ namespace YMM4McpPlugin
                 }
                 catch (Exception)
                 {
+                    if (!editRequired)
+                        return Failure("KEYFRAME_READBACK_INVALID", "現在のキーフレームを読み取れません");
                     MarkItemChanged(item);
                     return Failure("KEYFRAME_PARTIAL_MUTATION",
                         "編集後の一覧読戻しに失敗しました。変更済みの可能性があるため状態を再確認してください");
                 }
-                MarkItemChanged(item);
-                var vm = GetMainViewModel();
-                if (vm != null)
+                if (editRequired)
                 {
-                    var model = GetMainModel(vm);
+                    MarkItemChanged(item);
+                    var vm = GetMainViewModel();
+                    var model = vm == null ? null : GetMainModel(vm);
                     if (model != null) TryRecordHistory(model);
                 }
                 var identity = GetItemIdentity(item);
@@ -531,7 +547,7 @@ namespace YMM4McpPlugin
             return result;
         }
 
-        private static bool UpsertKeyframe(object anim, int frame, double value)
+        private static bool UpsertKeyframe(object anim, int frame, double value, double? standaloneStartBefore)
         {
             var before = KeyframeMutationVerification.ReadFrames(anim);
             var valuesBefore = KeyframeMutationVerification.ReadValues(anim);
@@ -543,23 +559,39 @@ namespace YMM4McpPlugin
             // AnimationValue. In that state Values.Count == Frames.Count can
             // look like a valid no-implicit-start layout, and TrySetValueAt
             // would overwrite the *original* start value and claim success.
-            bool Complete() => !isNew || KeyframeInsertionSafety.IsComplete(
-                before, valueCountBefore, KeyframeMutationVerification.ReadFrames(anim), KeyframeMutationVerification.ReadValues(anim).Count, frame);
+            bool materializesStart = before.Count == 0 && valueCountBefore == 0 && standaloneStartBefore.HasValue;
+            bool Complete()
+            {
+                if (!isNew) return true;
+                var currentFrames = KeyframeMutationVerification.ReadFrames(anim);
+                var currentValues = KeyframeMutationVerification.ReadValues(anim);
+                if (materializesStart)
+                    return currentFrames.Contains(frame) && KeyframeMutationVerification.PreservesUnrelatedKeys(
+                        "set", frame, before, valuesBefore, currentFrames, currentValues,
+                        standaloneStartBefore: standaloneStartBefore);
+                return KeyframeInsertionSafety.IsComplete(
+                    before, valueCountBefore, currentFrames, currentValues.Count, frame);
+            }
 
             bool UndoIncomplete(bool force = false)
             {
-                var currentFrames = KeyframeMutationVerification.ReadFrames(anim);
                 if (!isNew) return true;
+                var currentFrames = KeyframeMutationVerification.ReadFrames(anim);
+                if (!force && Complete()) return true;
+                // The single-insertion rollback cannot restore a standalone
+                // default that has already moved into the keyframe collection.
+                if (materializesStart)
+                    return currentFrames.Count == 0 && KeyframeMutationVerification.ReadValues(anim).Count == 0
+                        && KeyframeMutationVerification.ReadDefaultValue(anim) == standaloneStartBefore;
                 if (!currentFrames.Contains(frame))
                     return currentFrames.SequenceEqual(before)
                         && KeyframeMutationVerification.ReadValues(anim).SequenceEqual(valuesBefore);
-                if (!force && Complete()) return true;
                 int insertedIndex = currentFrames.IndexOf(frame);
                 int valueIndex = insertedIndex + valueCountBefore - before.Count;
                 if (keyFrames != null)
-                    TryInvokeNamed(keyFrames, new[] { "Remove", "RemoveKeyFrame", "RemoveKeyframe" }, frame);
+                    TryInvokeNamed(anim, keyFrames, new[] { "Remove", "RemoveKeyFrame", "RemoveKeyframe" }, frame);
                 if (KeyframeMutationVerification.ReadFrames(anim).Contains(frame))
-                    TryInvokeNamed(anim, KeyframeRemoveNames, frame);
+                    TryInvokeNamed(anim, anim, KeyframeRemoveNames, frame);
                 // A host Remove may remove the frame but leave the extra
                 // AnimationValue. Never retry with misaligned collections.
                 if (KeyframeMutationVerification.ReadFrames(anim).Contains(frame)) return false;
@@ -577,18 +609,18 @@ namespace YMM4McpPlugin
             }
 
             if (TrySetValueAt(anim, frame, value) && Complete()) return true;
-            if (TryInvokeNamed(anim, KeyframeMethodNames, frame, value) && Complete()) return true;
+            if (TryInvokeNamed(anim, anim, KeyframeMethodNames, frame, value) && Complete()) return true;
             if (!UndoIncomplete()) return false;
 
             if (!KeyframeMutationVerification.ReadFrames(anim).Contains(frame))
-                TryInvokeNamed(anim, KeyframeMethodNames, frame);
+                TryInvokeNamed(anim, anim, KeyframeMethodNames, frame);
             if (Complete() && TrySetValueAt(anim, frame, value)) return true;
             if (!UndoIncomplete(force: true)) return false;
 
             if (keyFrames != null)
             {
                 if (!KeyframeMutationVerification.ReadFrames(anim).Contains(frame))
-                    TryInvokeNamed(keyFrames, new[] { "Add", "AddKeyFrame", "Insert" }, frame);
+                    TryInvokeNamed(anim, keyFrames, new[] { "Add", "AddKeyFrame", "Insert" }, frame);
                 if (Complete() && TrySetValueAt(anim, frame, value)) return true;
                 if (!UndoIncomplete(force: true)) return false;
             }
@@ -599,9 +631,9 @@ namespace YMM4McpPlugin
 
         private static bool RemoveKeyframe(object anim, int frame)
         {
-            if (TryInvokeNamed(anim, KeyframeRemoveNames, frame)) return true;
+            if (TryInvokeNamed(anim, anim, KeyframeRemoveNames, frame)) return true;
             var keyFrames = GetPropObj(anim, "KeyFrames");
-            if (keyFrames != null && TryInvokeNamed(keyFrames, new[] { "Remove", "RemoveKeyFrame" }, frame)) return true;
+            if (keyFrames != null && TryInvokeNamed(anim, keyFrames, new[] { "Remove", "RemoveKeyFrame" }, frame)) return true;
             return KeyframeCollectionRemoval.TryRemove(anim, frame);
         }
 
@@ -611,12 +643,6 @@ namespace YMM4McpPlugin
             // Otherwise a failure halfway through leaves an edited animation.
             if (KeyframeCollectionRemoval.TryClear(anim)) return true;
             var frames = KeyframeMutationVerification.ReadFrames(anim).OrderByDescending(f => f).ToArray();
-            if (frames.Length == 0)
-            {
-                foreach (var name in new[] { "ClearKeyFrames", "Clear", "ResetKeyFrames" })
-                    if (TryInvokeNamed(anim, new[] { name })) return true;
-                return false;
-            }
             bool any = false;
             foreach (var frame in frames)
             {
@@ -667,7 +693,21 @@ namespace YMM4McpPlugin
             return false;
         }
 
-        private static bool TryInvokeNamed(object target, IEnumerable<string> names, params object[] args)
-            => KeyframeMethodInvoker.TryInvokeNamed(target, names, args);
+        private static bool TryInvokeNamed(object animation, object target, IEnumerable<string> names, params object[] args)
+        {
+            var frames = KeyframeMutationVerification.ReadFrames(animation);
+            var values = KeyframeMutationVerification.ReadValues(animation);
+            bool readDefault = frames.Count == 0 && values.Count == 0;
+            var defaultValue = readDefault ? KeyframeMutationVerification.ReadDefaultValue(animation) : null;
+            return KeyframeMethodInvoker.TryInvokeNamed(target, names, () =>
+            {
+                if (KeyframeMutationVerification.HasObservableChange(
+                        frames, values, KeyframeMutationVerification.ReadFrames(animation),
+                        KeyframeMutationVerification.ReadValues(animation)) ||
+                    (readDefault && (!defaultValue.HasValue ||
+                        defaultValue != KeyframeMutationVerification.ReadDefaultValue(animation))))
+                    throw new InvalidOperationException("A failed native keyframe call left the animation changed or unverified.");
+            }, args);
+        }
     }
 }

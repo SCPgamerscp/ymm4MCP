@@ -34,6 +34,33 @@ Check(KeyframeMethodInvoker.TryInvokeNamed(throws, new[] { "AddKeyFrame", "SetKe
     "throwing overload should allow a later method");
 Check(throws.Applied == 1, "later method should run after exception");
 
+foreach (bool throwsAfterWrite in new[] { false, true })
+{
+    var partial = new PartiallyMutatingAnimation(throwsAfterWrite);
+    bool blocked = false;
+    try
+    {
+        KeyframeMethodInvoker.TryInvokeNamed(partial, new[] { "AddKeyFrame", "SetKeyFrame" }, () =>
+        {
+            if (partial.Frames.Count != 0)
+                throw new InvalidOperationException("The rejected call changed the animation");
+        }, 10, 1.5);
+    }
+    catch (InvalidOperationException)
+    {
+        blocked = true;
+    }
+    Check(blocked && partial.Frames.SequenceEqual(new[] { 10 }) && partial.Fallbacks == 0,
+        "a reflected method that changes state before refusing or throwing must stop the fallback");
+}
+
+var guardedFallback = new FallbackAnimation();
+int failureChecks = 0;
+Check(KeyframeMethodInvoker.TryInvokeNamed(guardedFallback, new[] { "AddKeyFrame", "SetKeyFrame" },
+        () => { failureChecks++; }, 10, 1.5) &&
+      failureChecks == 1 && guardedFallback.Applied == 1,
+    "an unchanged failed invocation should still allow a compatible fallback");
+
 Check(!KeyframeMethodInvoker.TryInvokeNamed(legacy, new[] { "MissingMethod" }, 10),
     "missing method must fail");
 var shared = new MockKeyFrames();
@@ -216,6 +243,19 @@ internal sealed class FallbackAnimation
     public int Applied { get; private set; }
     public bool AddKeyFrame(int frame, double value) { Rejected++; return false; }
     public bool SetKeyFrame(int frame, double value) { Applied++; return true; }
+}
+
+internal sealed class PartiallyMutatingAnimation(bool throwsAfterWrite)
+{
+    public List<int> Frames { get; } = new();
+    public int Fallbacks { get; private set; }
+    public bool AddKeyFrame(int frame, double value)
+    {
+        Frames.Add(frame);
+        if (throwsAfterWrite) throw new InvalidOperationException("YMM4 failed after inserting the frame");
+        return false;
+    }
+    public void SetKeyFrame(int frame, double value) => Fallbacks++;
 }
 
 internal sealed class AcceptingAnimation
