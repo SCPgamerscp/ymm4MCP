@@ -106,6 +106,202 @@ class VisualQaTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(result["passed"])
         self.assertEqual(post.await_count, 2)
 
+    async def test_cancelled_visual_qa_waits_for_the_inflight_seek_and_restores(self):
+        for cancelled_during in (12, 8):
+            for seek_without_capture in (False, True):
+                with self.subTest(cancelled_during=cancelled_during, seek_without_capture=seek_without_capture):
+                    await self._check_cancelled_visual_qa(cancelled_during, seek_without_capture)
+
+    async def _check_cancelled_visual_qa(self, cancelled_during, seek_without_capture):
+        current_frame = 8
+        seeks = []
+        started = asyncio.Event()
+        finish = asyncio.Event()
+        image = png("white")
+        preview_id = "c" * 32
+
+        async def position(_path):
+            data = {"success": True, "currentFrame": current_frame, "totalFrames": 100}
+            if seek_without_capture:
+                data.update(preview_timeline_id=preview_id, supports_expected_current_frame=True,
+                            supports_seek_without_capture=True)
+            return data
+
+        async def seek(_path, body, **_kwargs):
+            nonlocal current_frame
+            frame = body["frame"]
+            seeks.append(frame)
+            if seek_without_capture:
+                self.assertEqual(body.get("expected_current_frame"), current_frame)
+                self.assertEqual(body.get("expected_preview_timeline_id"), preview_id)
+                self.assertEqual(body.get("capture_image") is False, frame == 8)
+            if frame == cancelled_during and not started.is_set():
+                started.set()
+                await finish.wait()
+            current_frame = frame
+            data = {"success": True, "currentFrame": frame}
+            if seek_without_capture:
+                data["preview_timeline_id"] = preview_id
+            if body.get("capture_image") is not False:
+                data["image"] = image
+            return data
+
+        end_frame = 13 if cancelled_during == 12 else 12
+        request = {"action": "visual_qa", "start_frame": 12, "end_frame": end_frame}
+        retry = {"action": "visual_qa", "start_frame": 20, "end_frame": 20}
+        with (patch.object(server, "ymm4_get", AsyncMock(side_effect=position)),
+              patch.object(server, "ymm4_post", AsyncMock(side_effect=seek))):
+            caller = asyncio.create_task(server.dispatch(request))
+            worker = None
+            try:
+                await asyncio.wait_for(started.wait(), timeout=5)
+                worker = getattr(server, "_active_visual_qa", None)
+                caller.cancel()
+                with self.assertRaises(asyncio.CancelledError):
+                    await asyncio.wait_for(caller, timeout=5)
+                overlap = await asyncio.wait_for(server.dispatch(retry), timeout=5)
+                self.assertEqual(overlap.get("error_code"), "VISUAL_QA_IN_PROGRESS")
+                self.assertEqual(seeks, [12] if cancelled_during == 12 else [12, 8])
+            finally:
+                finish.set()
+                if worker is not None:
+                    await asyncio.wait_for(worker, timeout=5)
+                if not caller.done():
+                    caller.cancel()
+                    await asyncio.gather(caller, return_exceptions=True)
+            self.assertEqual(seeks, [12, 8])
+            self.assertEqual(current_frame, 8)
+            self.assertTrue((await server.dispatch(retry))["restored_position"])
+
+    async def test_guarded_visual_qa_preserves_playhead_if_someone_moves_it(self):
+        for moved_before in (None, 13, 8):
+            with self.subTest(moved_before=moved_before):
+                current = 8
+                requests = []
+                image = png("white")
+
+                async def seek(_path, body, **_kwargs):
+                    nonlocal current
+                    target = body["frame"]
+                    requests.append((target, body.get("expected_current_frame")))
+                    if target == moved_before:
+                        # The new position can even match the sample target.
+                        current = 13 if moved_before == 13 else 21
+                    if body.get("expected_current_frame") != current:
+                        return {"success": False, "error_code": "PREVIEW_POSITION_CHANGED"}
+                    current = target
+                    return {"success": True, "currentFrame": current, "image": image}
+
+                position = {"success": True, "currentFrame": 8, "totalFrames": 100,
+                            "supports_expected_current_frame": True}
+                with (patch.object(server, "ymm4_get", AsyncMock(return_value=position)),
+                      patch.object(server, "ymm4_post", AsyncMock(side_effect=seek))):
+                    result = await server.dispatch({"action": "visual_qa",
+                                                    "start_frame": 12, "end_frame": 13})
+                if moved_before is None:
+                    self.assertTrue(result["restored_position"])
+                    self.assertEqual(current, 8)
+                else:
+                    self.assertEqual(result.get("error_code"), "PREVIEW_POSITION_CHANGED", result)
+                    self.assertFalse(result["restored_position"])
+                    self.assertEqual(current, 13 if moved_before == 13 else 21)
+                expected = [(12, 8), (13, 12)]
+                if moved_before != 13:
+                    expected.append((8, 13))
+                self.assertEqual(requests, expected)
+
+    async def test_visual_qa_restoration_does_not_capture_an_image_when_supported(self):
+        preview_id = "d" * 32
+        position = {"success": True, "currentFrame": 8, "preview_timeline_id": preview_id,
+                    "supports_expected_current_frame": True, "supports_seek_without_capture": True}
+        sample = {"success": True, "currentFrame": 12, "preview_timeline_id": preview_id,
+                  "image": png("white")}
+        for acknowledgement in (
+                {"success": True, "currentFrame": 8, "preview_timeline_id": preview_id},
+                {"success": True, "currentFrame": 9, "preview_timeline_id": preview_id},
+                {"success": False, "error_code": "PREVIEW_POSITION_CHANGED"}):
+            with self.subTest(acknowledgement=acknowledgement):
+                async def seek(_path, body, **_kwargs):
+                    if body["frame"] == 12:
+                        self.assertIsNot(body.get("capture_image"), False)
+                        return sample
+                    if body.get("capture_image") is not False:
+                        return {"success": False, "error": "image capture unavailable during restoration"}
+                    return acknowledgement
+
+                with (patch.object(server, "ymm4_get", AsyncMock(return_value=position)),
+                      patch.object(server, "ymm4_post", AsyncMock(side_effect=seek)) as post):
+                    result = await server.dispatch({"action": "visual_qa", "start_frame": 12, "end_frame": 12})
+                restored = acknowledgement.get("currentFrame") == 8
+                self.assertEqual(result["restored_position"], restored, result)
+                self.assertEqual(result["passed"], restored, result)
+                if acknowledgement.get("error_code"):
+                    self.assertEqual(result.get("error_code"), "PREVIEW_POSITION_CHANGED")
+                self.assertEqual(post.await_args.args[1], {
+                    "frame": 8, "verify_frame": True, "expected_preview_timeline_id": preview_id,
+                    "expected_current_frame": 12, "capture_image": False})
+
+    async def test_failed_capture_uses_verified_seek_position_to_restore(self):
+        preview_id = "c" * 32
+        position = {"success": True, "currentFrame": 8, "preview_timeline_id": preview_id,
+                    "supports_expected_current_frame": True}
+        for later_frame in (12, 27):
+            with self.subTest(later_frame=later_frame):
+                current = 8
+
+                async def seek(_path, payload, **_kwargs):
+                    nonlocal current
+                    if payload["expected_current_frame"] != current:
+                        return {"success": False, "error_code": "PREVIEW_POSITION_CHANGED"}
+                    target = payload["frame"]
+                    # The image fails for both requests. Only the sample can
+                    # lose ownership of the playhead before the next request.
+                    current = later_frame if target == 12 else target
+                    return {"success": False, "error_code": "PREVIEW_CAPTURE_FAILED",
+                            "seek_position_confirmed": True, "currentFrame": target,
+                            "preview_timeline_id": preview_id}
+
+                with (patch.object(server, "ymm4_get", AsyncMock(return_value=position)),
+                      patch.object(server, "ymm4_post", AsyncMock(side_effect=seek)) as post):
+                    result = await server.dispatch({"action": "visual_qa",
+                                                    "start_frame": 12, "end_frame": 13})
+                self.assertEqual([call.args[1]["frame"] for call in post.await_args_list], [12, 8])
+                self.assertEqual(post.await_args.args[1]["expected_current_frame"], 12)
+                self.assertFalse(result["passed"])
+                self.assertEqual(result["sample_count"], 0)
+                self.assertEqual(result["restored_position"], later_frame == 12)
+                self.assertEqual(current, 8 if later_frame == 12 else 27)
+                if later_frame == 27:
+                    self.assertEqual(result.get("error_code"), "PREVIEW_POSITION_CHANGED")
+
+    async def test_failed_capture_cannot_claim_an_unverified_seek(self):
+        preview_id = "c" * 32
+        position = {"success": True, "currentFrame": 8, "preview_timeline_id": preview_id,
+                    "supports_expected_current_frame": True}
+        failed = {"success": False, "error_code": "PREVIEW_CAPTURE_FAILED",
+                  "seek_position_confirmed": True, "currentFrame": 12,
+                  "preview_timeline_id": preview_id}
+        for invalid in ({"currentFrame": 13}, {"preview_timeline_id": "d" * 32},
+                        {"seek_position_confirmed": 1}, {"outcome_unknown": True}):
+            restoration = {"success": True, "currentFrame": 8, "preview_timeline_id": preview_id}
+            with (self.subTest(invalid=invalid),
+                  patch.object(server, "ymm4_get", AsyncMock(return_value=position)),
+                  patch.object(server, "ymm4_post",
+                               AsyncMock(side_effect=[{**failed, **invalid}, restoration])) as post):
+                result = await server.dispatch({"action": "visual_qa", "start_frame": 12, "end_frame": 12})
+            self.assertFalse(result["passed"])
+            self.assertEqual(result["sample_count"], 0)
+            self.assertEqual(post.await_args.args[1]["expected_current_frame"], 8)
+
+    async def test_unrestorable_original_frame_prevents_seeking(self):
+        position = {"success": True, "currentFrame": 2_147_483_648,
+                    "supports_expected_current_frame": True}
+        with (patch.object(server, "ymm4_get", AsyncMock(return_value=position)),
+              patch.object(server, "ymm4_post", AsyncMock()) as post):
+            result = await server.dispatch({"action": "visual_qa", "end_frame": 12})
+        self.assertFalse(result["success"])
+        post.assert_not_awaited()
+
     async def test_wrong_or_uncertain_captured_position_does_not_count_as_a_sample(self):
         image = {"success": True, "image": png("white")}
         for invalid in ({"currentFrame": 1}, {"currentFrame": False},

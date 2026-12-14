@@ -487,12 +487,28 @@ def require_edit_target(args: dict, *, item_id_allowed: bool = True, partial: bo
         raise ValueError("frame and layer are required when item_id is not specified")
 
 
-async def _seek_visual_qa_frame(frame: int, timeline_id: str | None) -> dict | None:
+async def _seek_visual_qa_frame(frame: int, timeline_id: str | None, *,
+                                expected_current_frame: int | None = None,
+                                capture_image: bool = True) -> dict | None:
     payload = {"frame": frame, "verify_frame": True}
     if timeline_id is not None:
         payload["expected_preview_timeline_id"] = timeline_id
+    if expected_current_frame is not None:
+        payload["expected_current_frame"] = expected_current_frame
+    if not capture_image:
+        payload["capture_image"] = False
     try:
         capture = await ymm4_post("/preview/seek", payload, timeout=PREVIEW_OVERHEAD_SECONDS)
+        if (expected_current_frame is not None and isinstance(capture, dict)
+                and capture.get("success") is False):
+            if capture.get("error_code") == "PREVIEW_POSITION_CHANGED":
+                return capture
+            if (capture_image and capture.get("error_code") == "PREVIEW_CAPTURE_FAILED"
+                    and capture.get("seek_position_confirmed") is True
+                    and capture.get("outcome_unknown", False) is False
+                    and timeline_id is not None and capture.get("preview_timeline_id") == timeline_id
+                    and type(capture.get("currentFrame")) is int and capture["currentFrame"] == frame):
+                return capture
         if not editing.qa_result_confirmed(capture):
             return None
         if timeline_id is not None and (capture.get("preview_timeline_id") != timeline_id
@@ -510,19 +526,41 @@ async def _seek_visual_qa_frame(frame: int, timeline_id: str | None) -> dict | N
     return None
 
 
-_visual_qa_lock = asyncio.Lock()
+_active_visual_qa: asyncio.Task[dict] | None = None
 
 
 async def run_visual_qa(args: dict, *, expected_timeline_id: str | None = None) -> dict:
     """Keep another visual QA from sampling or resetting a temporary playhead."""
-    if _visual_qa_lock.locked():
+    global _active_visual_qa
+    if _active_visual_qa is not None:
         return {"success": False, "passed": False, "error_code": "VISUAL_QA_IN_PROGRESS",
                 "error": "プレビュー検品中です。先に開始した検品の完了後に再試行してください"}
-    async with _visual_qa_lock:
-        return await _run_visual_qa(args, expected_timeline_id)
+    # Caller cancellation marks this future immediately. The independent
+    # worker waits for the sent seek to return, then restores the playhead.
+    completion = asyncio.get_running_loop().create_future()
+
+    def finish(finished: asyncio.Task[dict]) -> None:
+        global _active_visual_qa
+        _active_visual_qa = None
+        if finished.cancelled():
+            completion.cancel()
+            return
+        error = finished.exception()
+        if completion.done():
+            return
+        if error is not None:
+            completion.set_exception(error)
+        else:
+            completion.set_result(finished.result())
+
+    worker = asyncio.create_task(_run_visual_qa(args, expected_timeline_id, completion.cancelled))
+    _active_visual_qa = worker
+    worker.add_done_callback(finish)
+    return await completion
 
 
-async def _run_visual_qa(args: dict, expected_timeline_id: str | None) -> dict:
+async def _run_visual_qa(args: dict, expected_timeline_id: str | None,
+                         stop_requested: Callable[[], bool]) -> dict:
     scene_id = args.get("scene_id")
     if scene_id is not None:
         if "start_frame" in args or "end_frame" in args:
@@ -572,18 +610,34 @@ async def _run_visual_qa(args: dict, expected_timeline_id: str | None) -> dict:
         if observed_timeline_id != expected_timeline_id:
             return {"success": False, "passed": False, "error_code": "PREVIEW_TIMELINE_CHANGED",
                     "error": "タイムライン一覧とプレビューの対象が一致しません"}
-    if not isinstance(original, int) or isinstance(original, bool) or original < 0:
+    if type(original) is not int or not 0 <= original <= editing.MAX_FRAME:
         return {"success": False, "passed": False, "error": "元のプレビュー位置が不明です"}
     if isinstance(total, int) and not isinstance(total, bool) and total > 0 and end >= total:
         raise ValueError("end_frame is outside the preview")
+    if stop_requested():
+        return {"success": False, "passed": False, "error_code": "VISUAL_QA_CANCELLED"}
     samples = []
+    last_confirmed_frame = original if position.get("supports_expected_current_frame") is True else None
+    restore_without_capture = (last_confirmed_frame is not None and timeline_id is not None
+                               and position.get("supports_seek_without_capture") is True)
+    position_changed = False
     failure = None
-    restoration = None
+    restoration = False
     try:
         for frame in frames:
-            data = await _seek_visual_qa_frame(frame, timeline_id)
+            if stop_requested():
+                return {"success": False, "passed": False, "error_code": "VISUAL_QA_CANCELLED"}
+            data = await _seek_visual_qa_frame(frame, timeline_id, expected_current_frame=last_confirmed_frame)
             if data is None:
                 failure = f"frame {frame}: 指定位置のプレビューを確認できません"
+                break
+            if data.get("error_code") == "PREVIEW_POSITION_CHANGED":
+                position_changed = True
+                break
+            if last_confirmed_frame is not None:
+                last_confirmed_frame = frame
+            if data.get("success") is False:
+                failure = f"frame {frame}: 指定位置への移動を確認しましたが、画像を取得できません"
                 break
             try:
                 samples.append((frame, visual_qa.thumbnail(data.get("image"))))
@@ -591,10 +645,20 @@ async def _run_visual_qa(args: dict, expected_timeline_id: str | None) -> dict:
                 failure = f"frame {frame}: {exc}"
                 break
     finally:
-        try:
-            restoration = await _seek_visual_qa_frame(original, timeline_id) is not None
-        except Exception:
-            restoration = False
+        if not position_changed:
+            try:
+                restored = await _seek_visual_qa_frame(
+                    original, timeline_id, expected_current_frame=last_confirmed_frame,
+                    capture_image=not restore_without_capture)
+                if restored is not None:
+                    position_changed = restored.get("error_code") == "PREVIEW_POSITION_CHANGED"
+                    restoration = not position_changed
+            except Exception:
+                restoration = False
+    if position_changed:
+        return {"success": False, "passed": False, "error_code": "PREVIEW_POSITION_CHANGED",
+                "error": "再生位置の変更を検出したため、検品を停止しました",
+                "restored_position": False, "sample_count": len(samples)}
     if failure or not restoration:
         return {"success": False, "passed": False, "error": failure or "プレビュー位置を復元できません",
                 "restored_position": restoration, "sample_count": len(samples)}
