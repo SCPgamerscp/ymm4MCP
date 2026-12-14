@@ -413,6 +413,65 @@ class DiffAndReplayTests(unittest.TestCase):
 
 
 class EditPlanDispatchTests(unittest.IsolatedAsyncioTestCase):
+    async def test_edit_plan_and_script_share_the_write_reservation(self):
+        script = {
+            "action": "add_script",
+            "append_after_existing": True,
+            "lines": [{"character": "ゆっくり霊夢", "text": "script line", "layer": 7}],
+        }
+        plan = one_voice_plan(frame=0)
+        edit = {"action": "apply_edit", **plan}
+        for first, second, preview, busy in (
+            (script, edit, {"action": "plan_edit", **plan}, "EDIT_PLAN_IN_PROGRESS"),
+            (edit, script, {**script, "dry_run": True}, "SCRIPT_IN_PROGRESS"),
+        ):
+            with self.subTest(first=first["action"]):
+                await self._check_script_and_edit_plan_overlap(first, second, preview, busy)
+
+    async def _check_script_and_edit_plan_overlap(self, first, second, preview, busy):
+        writing = asyncio.Event()
+        finish_write = asyncio.Event()
+        items = []
+        writes = []
+
+        async def get(path):
+            if path == "/characters":
+                return {"success": True, "characters": [{"name": "ゆっくり霊夢"}]}
+            self.assertEqual(path, "/items")
+            return {"success": True, "items": list(items), "count": len(items),
+                    "timeline_id": ROLLBACK_TIMELINE_ID}
+
+        async def post(path, body, **_options):
+            self.assertEqual(path, "/items/voice")
+            writes.append(body)
+            item = {**body, "type": "VoiceItem", "item_id": f"native:{len(writes)}",
+                    "revision": "r1", "length": 20}
+            if len(writes) == 1:
+                writing.set()
+                await finish_write.wait()
+            items.append(item)
+            return {"success": True, **item}
+
+        with (patch.object(server, "ymm4_get", AsyncMock(side_effect=get)),
+              patch.object(server, "ymm4_post", AsyncMock(side_effect=post))):
+            pending = asyncio.create_task(server.dispatch(first))
+            try:
+                await asyncio.wait_for(writing.wait(), timeout=5)
+                result = await asyncio.wait_for(server.dispatch(second), timeout=5)
+                self.assertEqual(result.get("error_code"), busy, result)
+                self.assertEqual(result["added"], 0)
+                self.assertTrue((await server.dispatch(preview))["dry_run"])
+                self.assertEqual(len(writes), 1)
+            finally:
+                finish_write.set()
+                completed = await asyncio.wait_for(pending, timeout=5)
+
+            self.assertTrue(completed["success"], completed)
+            if second["action"] == "add_script":
+                retried = await server.dispatch(second)
+                self.assertTrue(retried["verified"], retried)
+                self.assertEqual([(item["frame"], item["layer"]) for item in items], [(0, 7), (20, 7)])
+
     async def test_concurrent_apply_and_reconcile_share_the_edit_key_until_binding_is_saved(self):
         save_started = asyncio.Event()
         finish_save = asyncio.Event()
@@ -573,6 +632,37 @@ class EditPlanDispatchTests(unittest.IsolatedAsyncioTestCase):
                 self.assertTrue(recovered["success"], recovered)
                 self.assertEqual((recovered["added"], recovered["kept"]), (0, 1))
                 self.assertEqual([call.args[0] for call in writes.await_args_list].count("/items/text"), 1)
+
+    async def test_cancelled_edit_before_write_wins_when_last_preflight_read_finishes_first(self):
+        binding_started = asyncio.Event()
+        binding = asyncio.get_running_loop().create_future()
+
+        async def load_binding(_key):
+            binding_started.set()
+            return await binding
+
+        request = {"action": "apply_edit", **one_text_plan()}
+        with (patch.object(server, "ymm4_get", AsyncMock(side_effect=[
+                  {"characters": []}, {"items": []}])),
+              patch.object(server, "_load_edit_binding", side_effect=load_binding),
+              patch.object(server, "ymm4_post", AsyncMock(return_value={
+                  "success": False, "error_code": "TEST_UNEXPECTED_WRITE"})) as post):
+            pending = asyncio.create_task(server.dispatch(request))
+            try:
+                await asyncio.wait_for(binding_started.wait(), timeout=5)
+                worker = server._active_edit_plan
+                # Queue the worker's continuation before the caller can resume.
+                binding.set_result(None)
+                pending.cancel()
+                with self.assertRaises(asyncio.CancelledError):
+                    await pending
+                await asyncio.wait_for(worker, timeout=5)
+            finally:
+                if not pending.done():
+                    pending.cancel()
+                    await asyncio.gather(pending, return_exceptions=True)
+            post.assert_not_awaited()
+            self.assertIsNone(server._active_edit_plan)
 
     async def test_cancelled_edit_before_the_first_write_releases_the_key(self):
         host_started = asyncio.Event()

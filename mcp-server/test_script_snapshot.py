@@ -1,4 +1,5 @@
 """Guard script placement against edits between preview and apply."""
+import asyncio
 import unittest
 from unittest.mock import AsyncMock, call, patch
 
@@ -38,6 +39,77 @@ class ScriptSnapshotTests(unittest.IsolatedAsyncioTestCase):
             })
         self.assertEqual(result["error_code"], "ITEMS_UNAVAILABLE")
         post.assert_not_awaited()
+
+    async def test_overlapping_appends_cannot_use_the_same_start_frame(self):
+        for cancel_first, response_ready in ((False, False), (True, False), (True, True)):
+            with self.subTest(cancel_first=cancel_first, response_ready=response_ready):
+                await self._check_overlapping_appends(cancel_first, response_ready)
+
+    async def _check_overlapping_appends(self, cancel_first, response_ready):
+        items = []
+        synthesis_started = asyncio.Event()
+        allow_synthesis = asyncio.Event()
+        timeline_id = "timeline:" + "a" * 32
+
+        async def get(path):
+            if path == "/characters":
+                return {"characters": [{"name": "A"}]}
+            self.assertEqual(path, "/items")
+            return {"items": list(items), "count": len(items), "timeline_id": timeline_id}
+
+        async def post(path, payload, **_kwargs):
+            self.assertEqual(path, "/items/voice")
+            text = payload["text"]
+            if text == "first":
+                synthesis_started.set()
+                await allow_synthesis.wait()
+            item = {"success": True, **payload, "type": "VoiceItem",
+                    "item_id": "native:" + text, "revision": "r1", "length": 10}
+            items.append(item)
+            return item
+
+        first_lines = [{"character": "A", "text": "first"}]
+        if cancel_first:
+            first_lines.append({"character": "A", "text": "should not be added"})
+        append = {"action": "add_script", "append_after_existing": True}
+        second = {**append, "lines": [{"character": "A", "text": "second"}]}
+        with patch.object(server, "ymm4_get", AsyncMock(side_effect=get)), \
+             patch.object(server, "ymm4_post", AsyncMock(side_effect=post)) as host:
+            first = asyncio.create_task(server.dispatch({**append, "lines": first_lines}))
+            worker = None
+            try:
+                await asyncio.wait_for(synthesis_started.wait(), timeout=5)
+                if cancel_first:
+                    worker = server._active_script
+                    if response_ready:
+                        # Wake the worker before queuing caller cancellation.
+                        allow_synthesis.set()
+                    first.cancel()
+                    with self.assertRaises(asyncio.CancelledError):
+                        await first
+                dry_run = await server.dispatch({**second, "dry_run": True})
+                self.assertTrue(dry_run["success"])
+                if not response_ready:
+                    overlap = await asyncio.wait_for(server.dispatch(second), timeout=5)
+                    self.assertEqual(overlap.get("error_code"), "SCRIPT_IN_PROGRESS")
+                    self.assertEqual(overlap["added"], 0)
+                host.assert_awaited_once()
+            finally:
+                allow_synthesis.set()
+                if not first.cancelled():
+                    completed = await asyncio.wait_for(first, timeout=5)
+                elif worker is not None:
+                    completed = await asyncio.wait_for(worker, timeout=5)
+            if cancel_first:
+                self.assertEqual(completed["error_code"], "SCRIPT_CANCELLED")
+                self.assertEqual(completed["added"], 1)
+            else:
+                self.assertTrue(completed["verified"])
+
+            retried = await server.dispatch(second)
+            self.assertTrue(retried["verified"])
+            self.assertEqual([(item["text"], item["frame"]) for item in items],
+                             [("first", 0), ("second", 10)])
 
     async def test_append_preview_hash_cannot_be_used_on_a_different_empty_timeline(self):
         original = {"items": [], "count": 0, "timeline_id": "timeline:" + "a" * 32}
