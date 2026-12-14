@@ -384,17 +384,24 @@ def _silence_filter(seconds, *, compensate_timestamps):
 
 
 def _optional_stream_time(value, *, signed=False):
-    """Parse optional ffprobe stream times without accepting ambiguous values."""
+    """Keep ffprobe's decimal timestamps exact until conversion for decoding."""
     if value is None or value == "N/A":
         return None
+    if type(value) is not str or len(value) > 64:
+        raise ValueError("invalid stream time")
     sign = r"[+-]?" if signed else ""
-    if (type(value) is not str or not re.fullmatch(
-            sign + r"(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?",
-            value)):
+    match = re.fullmatch(
+        sign + r"(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE]([+-]?[0-9]+))?",
+        value)
+    # Bound exponent expansion before constructing a rational denominator.
+    if not match or (match[1] is not None and abs(int(match[1])) > 384):
         raise ValueError("invalid stream time")
-    seconds = float(value)
-    if not math.isfinite(seconds) or (not signed and seconds < 0):
+    approximate = float(value)
+    if not math.isfinite(approximate):
         raise ValueError("invalid stream time")
+    seconds = Fraction(value)
+    if approximate == 0 and seconds != 0:
+        raise ValueError("stream time is too small to decode")
     return seconds
 
 
@@ -405,9 +412,9 @@ def _stream_timing_details(stream, container_start):
     length = _optional_stream_time(stream.get("duration"))
     relative = start - container_start if start is not None else None
     return {
-        "start_seconds": round(relative, 6) if relative is not None else None,
-        "duration_seconds": round(length, 6) if length is not None else None,
-        "end_seconds": (round(relative + length, 6)
+        "start_seconds": round(float(relative), 6) if relative is not None else None,
+        "duration_seconds": round(float(length), 6) if length is not None else None,
+        "end_seconds": (round(float(relative + length), 6)
                         if relative is not None and length is not None else None),
     }
 
@@ -417,11 +424,10 @@ def _sample_seek_offset(seek_seconds, container_start, time_base):
     if time_base is None:
         return float(seek_seconds)
     tick = Fraction(time_base)
-    origin = Fraction(str(container_start))
-    ticks = (Fraction(seek_seconds) + origin) / tick
+    ticks = (Fraction(seek_seconds) + container_start) / tick
     # FFmpeg rounds to the nearest stream tick, with ties away from zero.
     rounded_ticks = math.floor(abs(ticks) + Fraction(1, 2))
-    return float((-rounded_ticks if ticks < 0 else rounded_ticks) * tick - origin)
+    return float((-rounded_ticks if ticks < 0 else rounded_ticks) * tick - container_start)
 
 
 def _frame_rate(value):
@@ -973,14 +979,9 @@ def inspect(path, *, require_audio=True, sample_seconds=8, full_decode=False,
                     or int(reported_size) != initial_stat.st_size):
                 raise ValueError("ffprobe file size disagrees with disk")
         raw_duration = info["format"]["duration"]
-        # Python float() accepts underscores, Unicode digits, and whitespace,
-        # none of which is an unambiguous ffprobe decimal duration.
-        if (type(raw_duration) not in (int, float, str)
-                or (isinstance(raw_duration, str) and not re.fullmatch(
-                    r"(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?",
-                    raw_duration))):
-            raise ValueError("invalid duration syntax")
-        duration = float(raw_duration)
+        if type(raw_duration) in (int, float):
+            raw_duration = str(raw_duration)
+        exact_duration = _optional_stream_time(raw_duration)
         # Transport streams can start at a nonzero presentation timestamp.
         # Compare track positions to the container origin, not wall-clock zero.
         container_start = _optional_stream_time(
@@ -989,8 +990,10 @@ def inspect(path, *, require_audio=True, sample_seconds=8, full_decode=False,
         # A/V stream timestamps below instead of assuming wall-clock zero.
         # The FFmpeg command uses microsecond precision; smaller durations
         # would round -t to zero and could falsely pass an empty sample.
-        if not isinstance(streams, list) or not math.isfinite(duration) or duration < 0.000001:
+        if (not isinstance(streams, list) or exact_duration is None
+                or exact_duration < Fraction("0.000001")):
             raise ValueError("invalid metadata")
+        duration = float(exact_duration)
         # The A/V cap below does not cover subtitle/data/attachment tracks.
         # Bound the entire stream table before iterating over untrusted metadata.
         if len(streams) > 128:
@@ -1079,8 +1082,6 @@ def inspect(path, *, require_audio=True, sample_seconds=8, full_decode=False,
                     # decoding some other stream or a permissive FFmpeg build.
                     if stream_duration == 0:
                         raise ValueError("zero-duration audio/video stream")
-                if "start_time" in stream:
-                    _optional_stream_time(stream["start_time"], signed=True)
             if stream["codec_type"] == "audio":
                 if "sample_rate" in stream:
                     rate = stream["sample_rate"]
@@ -1111,7 +1112,7 @@ def inspect(path, *, require_audio=True, sample_seconds=8, full_decode=False,
             # Do not shift the timeline using only a late-starting audio track.
             container_start = (min(known_starts) if known_starts
                                and all(value is not None for value in known_starts)
-                               else 0.0)
+                               else Fraction(0))
         for stream in streams:
             if (stream["codec_type"] in ("video", "audio")
                     and stream.get("disposition", {}).get("attached_pic") != 1):
@@ -1120,7 +1121,9 @@ def inspect(path, *, require_audio=True, sample_seconds=8, full_decode=False,
                     relative_start = stream_start - container_start
                     if not math.isfinite(relative_start):
                         raise ValueError("stream start offset overflow")
-                    if relative_start >= duration:
+                    # Float subtraction can invent a tiny overlap for a track
+                    # that only touches the container's start or end.
+                    if relative_start >= exact_duration:
                         raise ValueError("stream starts at or beyond container end")
                     # Finite individual timestamps can still overflow when
                     # added. Reject them before QA emits Infinity in JSON.
@@ -1136,12 +1139,12 @@ def inspect(path, *, require_audio=True, sample_seconds=8, full_decode=False,
 
     # Huge or pathological durations lose the precision needed to sample the
     # tail reliably. Refuse to certify a video whose end cannot be checked.
-    if duration > 7 * 24 * 60 * 60:
+    if exact_duration > 7 * 24 * 60 * 60:
         return failure("EXPORT_DURATION_LIMIT", "動画の長さが検証上限（7日）を超えています")
 
     # Full decode is intentionally bounded: it is opt-in, not a background job.
     # Reject oversized work rather than silently claiming a full verification.
-    if full_decode and duration > 900:
+    if full_decode and exact_duration > 900:
         return failure("EXPORT_FULL_DECODE_DURATION_LIMIT",
                        "全尺デコードは15分以内の動画に限定しています")
 
@@ -1254,7 +1257,6 @@ def inspect(path, *, require_audio=True, sample_seconds=8, full_decode=False,
     # explicit expected duration, with a bounded tolerance.
     # Compare the reported decimal times without binary float subtraction
     # so a difference exactly at the tolerance is accepted.
-    exact_duration = Fraction(str(duration))
     if expected_duration_seconds is not None:
         difference = exact_duration - Fraction(str(expected_duration_seconds))
         if abs(difference) > Fraction(str(duration_tolerance_seconds)):
@@ -1299,14 +1301,13 @@ def inspect(path, *, require_audio=True, sample_seconds=8, full_decode=False,
     # A successful tail decode only proves that some samples exist in the
     # final window. Track metadata can reveal an earlier end within it.
     tail_tolerance = Fraction("0.05") if require_tracks_to_end else 1
-    exact_container_start = Fraction(str(container_start))
     for kind, tracks in (("video", videos), ("audio", audios)):
         for ordinal, stream in enumerate(tracks):
             track_duration = _optional_stream_time(stream.get("duration"))
             track_start = _optional_stream_time(stream.get("start_time"), signed=True)
             # An unknown track origin is not evidence that the track starts
             # at the container origin. Avoid invented end/gap warnings.
-            offset = (Fraction(str(track_start)) - exact_container_start
+            offset = (track_start - container_start
                       if track_start is not None else None)
             if require_tracks_to_end and (offset is None or track_duration is None):
                 issues.append({"code": "EXPORT_STREAM_TAIL_UNVERIFIABLE",
@@ -1325,7 +1326,7 @@ def inspect(path, *, require_audio=True, sample_seconds=8, full_decode=False,
                                "stream_ordinal": ordinal,
                                "preroll_seconds": round(float(-offset), 3)})
             if track_duration is not None and offset is not None:
-                missing = exact_duration - offset - Fraction(str(track_duration))
+                missing = exact_duration - offset - track_duration
                 if missing < -1:
                     issues.append({"code": "EXPORT_STREAM_EXCEEDS_CONTAINER",
                                    "severity": "warning", "stream_type": kind,
@@ -1352,15 +1353,18 @@ def inspect(path, *, require_audio=True, sample_seconds=8, full_decode=False,
             ("audio", audios, max_silence_seconds, "EXPORT_AUDIO")):
         if limit is None or not tracks:
             continue
+        # Use the same exact decimal comparisons as the track-tail check.
+        # Binary subtraction can put a gap exactly at the limit above it.
+        gap_tolerance = Fraction(str(limit)) + Fraction("0.05")
         starts_known = [
             _optional_stream_time(track.get("start_time"), signed=True)
             for track in tracks]
         if all(start is not None for start in starts_known):
             missing_head = min(starts_known) - container_start
-            if missing_head > limit + 0.05:
+            if missing_head > gap_tolerance:
                 issues.append({"code": code_prefix + "_HEAD_GAP_EXCEEDED",
                                "severity": "error",
-                               "missing_head_seconds": round(missing_head, 6),
+                               "missing_head_seconds": round(float(missing_head), 6),
                                "max_seconds": limit})
         ends_known = [
             _optional_stream_time(track.get("duration"))
@@ -1379,31 +1383,30 @@ def inspect(path, *, require_audio=True, sample_seconds=8, full_decode=False,
                                length is None for length in ends_known)})
         if (all(start is not None for start in starts_known)
                 and all(length is not None for length in ends_known)):
-            last_end = max(start - container_start + length
-                           for start, length in zip(starts_known, ends_known))
-            missing_tail = duration - last_end
-            if missing_tail > limit + 0.05:
+            offsets = [start - container_start for start in starts_known]
+            ends = [start + length for start, length in zip(offsets, ends_known)]
+            missing_tail = exact_duration - max(ends)
+            if missing_tail > gap_tolerance:
                 issues.append({"code": code_prefix + "_TAIL_GAP_EXCEEDED",
                                "severity": "error",
-                               "missing_tail_seconds": round(missing_tail, 6),
+                               "missing_tail_seconds": round(float(missing_tail), 6),
                                "max_seconds": limit})
             # Head/tail checks alone miss an empty interval *between*
             # staggered tracks. Merge overlapping track intervals and reject
             # uncovered interior gaps; a different track covering the gap
             # is sufficient, so intentional overlays are not penalized.
             intervals = sorted(
-                (max(0.0, start - container_start),
-                 min(duration, start - container_start + length))
-                for start, length in zip(starts_known, ends_known))
+                (max(0, start), min(exact_duration, end))
+                for start, end in zip(offsets, ends))
             covered_until = intervals[0][1]
             for next_start, next_end in intervals[1:]:
                 gap = next_start - covered_until
-                if gap > limit + 0.05:
+                if gap > gap_tolerance:
                     issues.append({"code": code_prefix + "_INTERNAL_GAP_EXCEEDED",
                                    "severity": "error",
-                                   "gap_start_seconds": round(covered_until, 6),
-                                   "gap_end_seconds": round(next_start, 6),
-                                   "gap_seconds": round(gap, 6),
+                                   "gap_start_seconds": round(float(covered_until), 6),
+                                   "gap_end_seconds": round(float(next_start), 6),
+                                   "gap_seconds": round(float(gap), 6),
                                    "max_seconds": limit})
                 covered_until = max(covered_until, next_end)
     if not videos:
@@ -1434,8 +1437,9 @@ def inspect(path, *, require_audio=True, sample_seconds=8, full_decode=False,
         track_duration = _optional_stream_time(stream.get("duration"))
         if track_start is None or track_duration is None:
             continue
-        left = max(0.0, track_start - container_start)
-        right = min(duration, track_start - container_start + track_duration)
+        offset = track_start - container_start
+        left = float(max(0, offset))
+        right = float(min(exact_duration, offset + track_duration))
         if right <= left:
             continue
         # A few milliseconds of overlap at a window boundary do not
@@ -1538,6 +1542,8 @@ def inspect(path, *, require_audio=True, sample_seconds=8, full_decode=False,
             continue
         seek_seconds = format(start, ".6f")
         sample_length = format(length, ".6f")
+        window_start = Fraction(seek_seconds)
+        window_length = Fraction(sample_length)
         samples.append({"start_seconds": round(start, 6), "duration_seconds": round(length, 6)})
         # A successful first track cannot certify another broken track.
         for kind, ordinal, stream in (
@@ -1550,21 +1556,21 @@ def inspect(path, *, require_audio=True, sample_seconds=8, full_decode=False,
             track_duration = _optional_stream_time(stream.get("duration"))
             if track_start is not None:
                 relative_start = track_start - container_start
-                if start + length <= relative_start or (
+                if window_start + window_length <= relative_start or (
                         track_duration is not None
-                        and start >= relative_start + track_duration):
+                        and window_start >= relative_start + track_duration):
                     continue
             # A stream can end inside the requested sample window. FFmpeg
             # then emits no *_end event, but the missing media after its end
             # must not be counted as observed black/silent/frozen content.
             signal_window_length = length
             if track_start is not None and track_duration is not None:
-                signal_window_length = min(
-                    length, max(0.0, relative_start + track_duration - start))
+                signal_window_length = float(min(
+                    window_length, max(0, relative_start + track_duration - window_start)))
             # Stream timestamps are absolute, but FFmpeg filter timestamps
             # are relative to this sample. Never report preroll before the
             # known stream start as black/silent/frozen media.
-            signal_active_start = (max(0.0, relative_start - start)
+            signal_active_start = (float(max(0, relative_start - window_start))
                                    if track_start is not None else 0.0)
             sample_silence_seconds = silence_detect_seconds
             if kind == "audio":
@@ -2063,8 +2069,8 @@ def inspect(path, *, require_audio=True, sample_seconds=8, full_decode=False,
                                    "stream_ordinal": ordinal,
                                    "details": (scanned.stderr or "")[-500:]})
                     continue
-                offset = track_start - container_start
-                active_duration = track_duration
+                offset = float(track_start - container_start)
+                active_duration = float(track_duration)
                 diagnostics = (scanned.stderr or "")
                 if measure_peaks:
                     channels = audio_details[ordinal]["channels"]
