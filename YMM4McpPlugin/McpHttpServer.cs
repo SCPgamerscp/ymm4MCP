@@ -365,6 +365,8 @@ namespace YMM4McpPlugin
                         endFrame = (long)info.frame + info.length,
                         type = info.type,
                         text = info.text,
+                        character = AddedItemVerification.IsExpectedType(info.item, "VoiceItem")
+                            ? ReadVoiceCharacterName(info.item) : null,
                         source_path = GetPropObj(info.item, "FilePath")?.ToString(),
                     });
                 }

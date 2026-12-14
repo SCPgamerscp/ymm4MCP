@@ -66,7 +66,12 @@ def _kind(type_name):
 
 def host_kind(type_name):
     name = type_name.lower() if isinstance(type_name, str) else ""
-    for key in ("voice", "video", "audio", "image", "subtitle", "text", "tachie", "face"):
+    # The native face type contains "Tachie", but cannot stand in for a portrait.
+    if is_known_item_type(type_name, ("face", "faceitem", "tachiefaceitem")):
+        return "face"
+    if is_known_item_type(type_name, ("tachie", "tachieitem")):
+        return "tachie"
+    for key in ("voice", "video", "audio", "image", "subtitle", "text"):
         if key in name:
             return "text" if key == "subtitle" else key
     return name or "unknown"
@@ -440,8 +445,10 @@ def pick_binding(bindings, key):
     return record
 
 
-def text_item_mismatches(kind, expected_text, observed):
-    """Check the native kind and visible text, allowing Windows line endings."""
+def item_content_mismatches(kind, expected_text, observed, *, expected_character=None):
+    """Check portrait and face types, and verify text and available dialogue speakers."""
+    if kind in ("face", "tachie"):
+        return [] if host_kind(observed.get("type")) == kind else ["type"]
     if expected_text is None:
         return []
     fields = []
@@ -450,6 +457,9 @@ def text_item_mismatches(kind, expected_text, observed):
     actual = observed.get("text")
     if not isinstance(actual, str) or actual.replace("\r\n", "\n") != expected_text.replace("\r\n", "\n"):
         fields.append("text")
+    # Older hosts omit character; an explicit unknown or different value cannot verify a speaker.
+    if expected_character is not None and "character" in observed and observed["character"] != expected_character:
+        fields.append("character")
     return fields
 
 
@@ -521,10 +531,12 @@ def binding_conflict(plan, current_items, record):
                     reason = "MEDIA_TIMING_UNVERIFIED"
             if reason is not None:
                 changed.append({"id": item["id"], "item_id": bound["item_id"], "reason": reason})
-        elif fields := text_item_mismatches(item["kind"], item.get("text"), current):
+        elif fields := item_content_mismatches(item["kind"], item.get("text"), current,
+                                                expected_character=item.get("character")):
+            reason = "ITEM_TYPE_UNVERIFIED" if item["kind"] in ("face", "tachie") else "TEXT_CONTENT_UNVERIFIED"
             changed.append({"id": item["id"], "item_id": bound["item_id"],
-                            "reason": "TEXT_CONTENT_UNVERIFIED", "fields": fields})
-        elif "text" in item:
+                            "reason": reason, "fields": fields})
+        elif item["kind"] in ("text", "voice", "face", "tachie"):
             try:
                 observed_next_frame(current, plan["gap"])
                 layer = integer(current.get("layer"), "actual layer")
@@ -538,8 +550,9 @@ def binding_conflict(plan, current_items, record):
             if layer != item["layer"]:
                 fields.append("layer")
             if fields:
+                reason = "TEXT_PLACEMENT_MISMATCH" if "text" in item else "ITEM_PLACEMENT_MISMATCH"
                 changed.append({"id": item["id"], "item_id": bound["item_id"],
-                                "reason": "TEXT_PLACEMENT_MISMATCH", "fields": fields})
+                                "reason": reason, "fields": fields})
     if changed:
         return {
             "success": False, "error_code": "EDIT_STATE_CONFLICT",
@@ -602,7 +615,8 @@ def verify_applied_items(details, current_items):
                 mismatches.append("type")
             if not _matches_media_source(current, source):
                 mismatches.append("source_path")
-        mismatches.extend(text_item_mismatches(detail.get("kind"), detail.get("requested_text"), current))
+        mismatches.extend(item_content_mismatches(detail.get("kind"), detail.get("requested_text"), current,
+                                                  expected_character=detail.get("requested_character")))
         if mismatches:
             failures.append({"id": detail["id"], "item_id": item_id,
                              "reason": "STATE_MISMATCH", "fields": mismatches})

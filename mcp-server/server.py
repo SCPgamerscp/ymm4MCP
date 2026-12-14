@@ -3122,14 +3122,14 @@ async def _run_edit_plan(
                 next_frame = editplan.observed_next_frame(current, gap)
                 cursor[scene_id] = max(cursor[scene_id], next_frame)
                 row = {"id": op["id"], "op": "keep", "item_id": op.get("item_id"),
-                       "revision": op.get("revision"), "scene_id": scene_id,
+                       "revision": op.get("revision"), "scene_id": scene_id, "kind": op["kind"],
                        "frame": current["frame"], "layer": current["layer"], "length": current["length"]}
                 if "source" in op:
                     row["requested_source_path"] = op["source"]
-                    row["kind"] = op["kind"]
                 if "text" in op:
                     row["requested_text"] = op["text"]
-                    row["kind"] = op["kind"]
+                if op["kind"] == "voice":
+                    row["requested_character"] = op["character"]
                 scene_bindings.append({"id": op["id"], "item_id": op.get("item_id"), "revision": op.get("revision")})
                 scene_details.append(row)
                 scene_kept += 1
@@ -3197,8 +3197,9 @@ async def _run_edit_plan(
                     mismatches.append("timing")
             if res.get("verified", True) is not True:
                 mismatches.append("verified")
-            content_mismatches = editplan.text_item_mismatches(
-                op["kind"], op.get("text"), res) if "verified" in res else []
+            content_mismatches = editplan.item_content_mismatches(
+                op["kind"], op.get("text"), res,
+                expected_character=op.get("character")) if "verified" in res else []
             if content_mismatches:
                 mismatches.extend(content_mismatches)
             if mismatches:
@@ -3237,6 +3238,8 @@ async def _run_edit_plan(
                 scene_details[-1]["requested_source_path"] = media[op["id"]]
             if "text" in op:
                 scene_details[-1]["requested_text"] = op["text"]
+            if op["kind"] == "voice":
+                scene_details[-1]["requested_character"] = op["character"]
         bindings.extend(scene_bindings)
         if scene_id in explicit_ends:
             for index, detail in enumerate(scene_details):

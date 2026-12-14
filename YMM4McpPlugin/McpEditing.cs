@@ -234,6 +234,8 @@ namespace YMM4McpPlugin
             catch { }
         }
 
+        private static string? ReadVoiceCharacterName(object item) => GetPropObj(item, "CharacterName") as string;
+
         private object DescribeAddedItem(object item, string? warning, bool verified, int requestedFrame, int requestedLayer, string? character)
         {
             var info = ReadItemInfo(item);
@@ -241,6 +243,13 @@ namespace YMM4McpPlugin
             long end = (long)info.frame + Math.Max(info.length, 0);
             if (end > int.MaxValue) warning = JoinWarning(warning, "endFrame が Int32 範囲を超えています");
             if (info.length <= 0) warning = JoinWarning(warning, "追加アイテムの実長が未確定です。再追加せず items で確認してください");
+            bool isVoice = AddedItemVerification.IsExpectedType(info.item, "VoiceItem");
+            string? observedCharacter = isVoice ? ReadVoiceCharacterName(info.item) : character;
+            if (isVoice && !string.Equals(observedCharacter, character, StringComparison.Ordinal))
+            {
+                verified = false;
+                warning = JoinWarning(warning, "追加音声の話者が要求と一致することを確認できません。再追加せず items で確認してください");
+            }
             return new
             {
                 success = true,
@@ -255,7 +264,8 @@ namespace YMM4McpPlugin
                 length = info.length,
                 endFrame = end <= int.MaxValue ? (int)end : info.frame,
                 text = info.text,
-                character,
+                character = observedCharacter,
+                requestedCharacter = character,
                 requestedFrame,
                 requestedLayer
             };
